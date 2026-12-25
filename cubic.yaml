@@ -1,0 +1,5 @@
+version: 1
+reviews:
+  enabled: true
+  check_drafts: true
+  incremental_commits: true
