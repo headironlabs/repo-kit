@@ -7,120 +7,230 @@ import test from "node:test";
 import { defineRepoKitConfig } from "../config.ts";
 import { collectTrackedRepositoryFiles, runCoreGuardrails } from "./index.ts";
 
-test("collectTrackedRepositoryFiles skips symlinks, symlinked parents, and deleted files", () => {
-  const root = mkdtempSync(join(tmpdir(), "repo-kit-runner-"));
-  const outside = mkdtempSync(join(tmpdir(), "repo-kit-outside-"));
+function makeConfig() {
+  return defineRepoKitConfig({
+    identity: {
+      repository: "acme/ledger",
+      repositoryId: 1,
+      organizationId: 2,
+      operatorActorIds: [3],
+    },
+    guardrails: {
+      limits: { mode: "zero-debt" },
+      naming: { forbiddenRepoTerms: ["secret-word"] },
+      rust: { enforceModuleLayout: true },
+    },
+  });
+}
+
+function initTempGitRepo(prefix: string): string {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  execFileSync("git", ["init", "-q"], { cwd: root });
+  return root;
+}
+
+function writeBlob(root: string, content: string): string {
+  return execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: root, input: content })
+    .toString("utf8")
+    .trim();
+}
+
+test("collectTrackedRepositoryFiles accepts symlinked repoRoot and rejects subdirectories", () => {
+  const root = initTempGitRepo("repo-kit-root-");
+  const aliasParent = mkdtempSync(join(tmpdir(), "repo-kit-alias-"));
+  const rootAlias = join(aliasParent, "repo-alias");
   try {
-    execFileSync("git", ["init", "-q"], { cwd: root });
-    mkdirSync(join(root, "real"), { recursive: true });
+    mkdirSync(join(root, "sub"), { recursive: true });
     writeFileSync(join(root, "ok.ts"), "export const answer = 42;\n", "utf8");
-    writeFileSync(join(root, "deleted.ts"), "export const gone = 1;\n", "utf8");
-    writeFileSync(join(outside, "escape.ts"), "export const escape = 1;\n", "utf8");
-    symlinkSync(join(root, "ok.ts"), join(root, "link.ts"));
-    symlinkSync(outside, join(root, "linked-dir"));
-    execFileSync("git", ["add", "ok.ts", "deleted.ts", "link.ts"], { cwd: root });
-    const emptyBlob = execFileSync("git", ["hash-object", "-w", "--stdin"], {
-      cwd: root,
-      input: "",
-    })
-      .toString("utf8")
-      .trim();
+    writeFileSync(join(root, "sub/helper.ts"), "export const helper = 1;\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: root });
+    symlinkSync(root, rootAlias);
+
+    const tracked = collectTrackedRepositoryFiles(rootAlias);
+    assert.deepEqual(
+      tracked.textFiles.map((file) => file.path),
+      ["ok.ts", "sub/helper.ts"],
+    );
+    assert.deepEqual(runCoreGuardrails({ repoRoot: rootAlias, config: makeConfig() }), []);
+    assert.throws(
+      () => collectTrackedRepositoryFiles(join(root, "sub")),
+      /Repository root must match Git worktree top-level/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(aliasParent, { recursive: true, force: true });
+  }
+});
+
+test("collectTrackedRepositoryFiles rejects tracked symlinks, gitlinks, and unmerged entries", () => {
+  const symlinkRepo = initTempGitRepo("repo-kit-symlink-mode-");
+  const gitlinkRepo = initTempGitRepo("repo-kit-gitlink-");
+  const unmergedRepo = initTempGitRepo("repo-kit-unmerged-");
+  try {
+    const targetOid = writeBlob(symlinkRepo, "payload.dat");
     execFileSync(
       "git",
-      ["update-index", "--add", "--cacheinfo", `100644,${emptyBlob},linked-dir/escape.ts`],
-      { cwd: root },
+      ["update-index", "--add", "--cacheinfo", `120000,${targetOid},crates/leaf/src/lib.rs`],
+      { cwd: symlinkRepo },
     );
-    unlinkSync(join(root, "deleted.ts"));
-
-    const tracked = collectTrackedRepositoryFiles(root);
-    assert.deepEqual(
-      tracked.textFiles.map((file) => file.path),
-      ["ok.ts"],
+    if (process.platform !== "win32") {
+      mkdirSync(join(symlinkRepo, "real"), { recursive: true });
+      writeFileSync(join(symlinkRepo, "real/payload.dat"), "fn f() {}\n", "utf8");
+      symlinkSync("real/payload.dat", join(symlinkRepo, "link.rs"));
+      execFileSync("git", ["add", "real/payload.dat", "link.rs"], { cwd: symlinkRepo });
+    }
+    assert.throws(
+      () => collectTrackedRepositoryFiles(symlinkRepo),
+      /Unsupported git index entry mode 120000/,
     );
 
-    const config = defineRepoKitConfig({
-      identity: {
-        repository: "acme/ledger",
-        repositoryId: 1,
-        organizationId: 2,
-        operatorActorIds: [3],
-      },
-      guardrails: {
-        limits: { mode: "zero-debt" },
-        naming: { forbiddenRepoTerms: ["secret-word"] },
-        rust: { enforceModuleLayout: true },
-      },
-    });
-    assert.deepEqual(runCoreGuardrails({ repoRoot: root, config }), []);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-    rmSync(outside, { recursive: true, force: true });
-  }
-});
+    const commitOid = writeBlob(gitlinkRepo, "sub\n");
+    execFileSync(
+      "git",
+      ["update-index", "--add", "--cacheinfo", `160000,${commitOid},vendor/sub`],
+      { cwd: gitlinkRepo },
+    );
+    assert.throws(
+      () => collectTrackedRepositoryFiles(gitlinkRepo),
+      /Unsupported git index entry mode 160000/,
+    );
 
-test("collectTrackedRepositoryFiles rejects invalid UTF-8 tracked filenames fail-closed", () => {
-  if (process.platform === "win32") return;
-  const root = mkdtempSync(join(tmpdir(), "repo-kit-utf8-"));
-  try {
-    execFileSync("git", ["init", "-q"], { cwd: root });
-    const emptyBlob = execFileSync("git", ["hash-object", "-w", "--stdin"], {
-      cwd: root,
-      input: "",
-    })
-      .toString("utf8")
-      .trim();
-    const invalidEntry = Buffer.concat([
-      Buffer.from(`100644 ${emptyBlob}\tbad-`),
-      Buffer.from([0xff, 0xfe]),
-      Buffer.from(".ts\0"),
-    ]);
+    const conflictOid = writeBlob(unmergedRepo, "export const conflict = 1;\n");
     execFileSync("git", ["update-index", "-z", "--index-info"], {
-      cwd: root,
-      input: invalidEntry,
+      cwd: unmergedRepo,
+      input: Buffer.from(`100644 ${conflictOid} 1\tconflict.ts\0`),
     });
-    assert.throws(() => collectTrackedRepositoryFiles(root));
+    assert.throws(
+      () => collectTrackedRepositoryFiles(unmergedRepo),
+      /Unmerged git index entry \(stage 1\)/,
+    );
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(symlinkRepo, { recursive: true, force: true });
+    rmSync(gitlinkRepo, { recursive: true, force: true });
+    rmSync(unmergedRepo, { recursive: true, force: true });
   }
 });
 
-test("collectTrackedRepositoryFiles preserves BOM filenames and rejects unsafe backslash paths", () => {
-  if (process.platform === "win32") return;
-  const root = mkdtempSync(join(tmpdir(), "repo-kit-bom-"));
+test("collectTrackedRepositoryFiles rejects symlinked parents, replaced files, and deletions", () => {
+  const outside = mkdtempSync(join(tmpdir(), "repo-kit-outside-"));
+  const parentLinkRepo = initTempGitRepo("repo-kit-parent-link-");
+  const replacedRepo = initTempGitRepo("repo-kit-replaced-");
+  const deletedRepo = initTempGitRepo("repo-kit-deleted-");
   try {
-    execFileSync("git", ["init", "-q"], { cwd: root });
+    writeFileSync(join(outside, "escape.ts"), "export const escape = 1;\n", "utf8");
+    symlinkSync(outside, join(parentLinkRepo, "linked-dir"));
+    const escapeOid = writeBlob(parentLinkRepo, "");
+    execFileSync(
+      "git",
+      ["update-index", "--add", "--cacheinfo", `100644,${escapeOid},linked-dir/escape.ts`],
+      { cwd: parentLinkRepo },
+    );
+    assert.throws(
+      () => collectTrackedRepositoryFiles(parentLinkRepo),
+      /symlink|regular directory/i,
+    );
+
+    if (process.platform !== "win32") {
+      writeFileSync(join(replacedRepo, "ok.ts"), "export const ok = 1;\n", "utf8");
+      writeFileSync(join(replacedRepo, "other.ts"), "export const other = 2;\n", "utf8");
+      execFileSync("git", ["add", "ok.ts", "other.ts"], { cwd: replacedRepo });
+      unlinkSync(join(replacedRepo, "ok.ts"));
+      symlinkSync(join(replacedRepo, "other.ts"), join(replacedRepo, "ok.ts"));
+      assert.throws(
+        () => collectTrackedRepositoryFiles(replacedRepo),
+        /not a regular file on disk/,
+      );
+    }
+
+    writeFileSync(join(deletedRepo, "deleted.ts"), "export const gone = 1;\n", "utf8");
+    execFileSync("git", ["add", "deleted.ts"], { cwd: deletedRepo });
+    unlinkSync(join(deletedRepo, "deleted.ts"));
+    assert.throws(() => collectTrackedRepositoryFiles(deletedRepo), /ENOENT/);
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+    rmSync(parentLinkRepo, { recursive: true, force: true });
+    rmSync(replacedRepo, { recursive: true, force: true });
+    rmSync(deletedRepo, { recursive: true, force: true });
+  }
+});
+
+test("collectTrackedRepositoryFiles rejects invalid UTF-8, unsafe paths, and path collisions", () => {
+  if (process.platform === "win32") return;
+  const utf8Repo = initTempGitRepo("repo-kit-utf8-");
+  const pathRepo = initTempGitRepo("repo-kit-paths-");
+  const caseRepo = initTempGitRepo("repo-kit-case-");
+  const nfcRepo = initTempGitRepo("repo-kit-nfc-");
+  try {
+    const utf8Oid = writeBlob(utf8Repo, "");
+    execFileSync("git", ["update-index", "-z", "--index-info"], {
+      cwd: utf8Repo,
+      input: Buffer.concat([
+        Buffer.from(`100644 ${utf8Oid} 0\tbad-`),
+        Buffer.from([0xff, 0xfe]),
+        Buffer.from(".ts\0"),
+      ]),
+    });
+    assert.throws(() => collectTrackedRepositoryFiles(utf8Repo), TypeError);
+
     const bomName = "\uFEFFleading-bom.ts";
-    writeFileSync(join(root, bomName), "export const ok = 1;\n", "utf8");
-    execFileSync("git", ["add", "."], { cwd: root });
-    const tracked = collectTrackedRepositoryFiles(root);
+    writeFileSync(join(pathRepo, bomName), "export const ok = 1;\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: pathRepo });
     assert.deepEqual(
-      tracked.textFiles.map((file) => file.path),
+      collectTrackedRepositoryFiles(pathRepo).textFiles.map((file) => file.path),
       [bomName],
     );
+    const pathOid = writeBlob(pathRepo, "");
+    for (const unsafe of ["dir\\unsafe.ts", "dir/bad\nname.ts"]) {
+      execFileSync("git", ["update-index", "-z", "--index-info"], {
+        cwd: pathRepo,
+        input: Buffer.from(`100644 ${pathOid} 0\t${unsafe}\0`),
+      });
+      assert.throws(
+        () => collectTrackedRepositoryFiles(pathRepo),
+        /Unsafe tracked repository path/,
+      );
+      execFileSync("git", ["update-index", "--force-remove", "--", unsafe], { cwd: pathRepo });
+    }
 
-    const emptyBlob = execFileSync("git", ["hash-object", "-w", "--stdin"], {
-      cwd: root,
-      input: "",
-    })
-      .toString("utf8")
-      .trim();
+    const caseOid = writeBlob(caseRepo, "export const x = 1;\n");
     execFileSync("git", ["update-index", "-z", "--index-info"], {
-      cwd: root,
-      input: Buffer.from(`100644 ${emptyBlob}\tdir\\unsafe.ts\0`),
+      cwd: caseRepo,
+      input: Buffer.from(
+        `100644 ${caseOid} 0\tsrc/Evil.ts\x00100644 ${caseOid} 0\tsrc/evil.ts\x00`,
+      ),
     });
-    assert.throws(() => collectTrackedRepositoryFiles(root), /Unsafe tracked repository path/);
+    assert.throws(
+      () => collectTrackedRepositoryFiles(caseRepo),
+      /Colliding tracked repository paths/,
+    );
+
+    const nfcOid = writeBlob(nfcRepo, "export const x = 1;\n");
+    execFileSync("git", ["update-index", "-z", "--index-info"], {
+      cwd: nfcRepo,
+      input: Buffer.from(
+        `100644 ${nfcOid} 0\tcaf\u00e9.ts\x00100644 ${nfcOid} 0\tcafe\u0301.ts\x00`,
+      ),
+    });
+    assert.throws(
+      () => collectTrackedRepositoryFiles(nfcRepo),
+      /Colliding tracked repository paths/,
+    );
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(utf8Repo, { recursive: true, force: true });
+    rmSync(pathRepo, { recursive: true, force: true });
+    rmSync(caseRepo, { recursive: true, force: true });
+    rmSync(nfcRepo, { recursive: true, force: true });
   }
 });
 
-test("runCoreGuardrails rejects NUL-bearing files unless listed in binaryAssetPaths", () => {
-  const root = mkdtempSync(join(tmpdir(), "repo-kit-nul-"));
+test("runCoreGuardrails enforces NUL/UTF-8 checks and rejects source paths in binaryAssetPaths", () => {
+  const root = initTempGitRepo("repo-kit-nul-");
   try {
-    execFileSync("git", ["init", "-q"], { cwd: root });
     mkdirSync(join(root, "assets"), { recursive: true });
     writeFileSync(join(root, "assets/fixture.bin"), Buffer.from([0x01, 0x00, 0x02]));
+    writeFileSync(join(root, "assets/non-utf8.bin"), Buffer.from([0x80, 0xfe, 0xff]));
     writeFileSync(join(root, "payload.dat"), Buffer.from([0x01, 0x00, 0x02]));
+    writeFileSync(join(root, "bad-encoding.ts"), Buffer.from([0xff, 0xfe]));
     writeFileSync(join(root, "clippy.toml"), "too-many-lines-threshold = 150\n", "utf8");
     const nulLine = Buffer.concat([
       Buffer.from("// comment with "),
@@ -132,45 +242,46 @@ test("runCoreGuardrails rejects NUL-bearing files unless listed in binaryAssetPa
     writeFileSync(join(root, "README.md"), nulLine);
     writeFileSync(join(root, "notes.txt"), nulLine);
     execFileSync("git", ["add", "."], { cwd: root });
-    const config = defineRepoKitConfig({
-      identity: {
-        repository: "acme/ledger",
-        repositoryId: 1,
-        organizationId: 2,
-        operatorActorIds: [3],
-      },
-      guardrails: {
-        limits: { mode: "zero-debt" },
-        naming: { forbiddenRepoTerms: ["secret-word"] },
-      },
-    });
+
+    const config = makeConfig();
     const defaultViolations = runCoreGuardrails({ repoRoot: root, config });
     assert.deepEqual(
-      defaultViolations.map((item) => item.file),
-      [".dockerignore", "README.md", "assets/fixture.bin", "lib.rs", "notes.txt", "payload.dat"],
+      defaultViolations.map((item) => [item.file, item.rule]),
+      [
+        [".dockerignore", "nul-byte-in-source"],
+        ["README.md", "nul-byte-in-source"],
+        ["assets/fixture.bin", "nul-byte-in-source"],
+        ["assets/non-utf8.bin", "invalid-utf8-in-source"],
+        ["bad-encoding.ts", "invalid-utf8-in-source"],
+        ["lib.rs", "nul-byte-in-source"],
+        ["notes.txt", "nul-byte-in-source"],
+        ["payload.dat", "nul-byte-in-source"],
+      ],
     );
-    assert.ok(defaultViolations.every((item) => item.rule === "nul-byte-in-source"));
 
     const exemptedViolations = runCoreGuardrails({
       repoRoot: root,
       config,
-      binaryAssetPaths: ["assets/fixture.bin"],
+      binaryAssetPaths: ["assets/fixture.bin", "assets/non-utf8.bin"],
     });
     assert.deepEqual(
-      exemptedViolations.map((item) => item.file),
-      [".dockerignore", "README.md", "lib.rs", "notes.txt", "payload.dat"],
+      exemptedViolations.map((item) => [item.file, item.rule]),
+      [
+        [".dockerignore", "nul-byte-in-source"],
+        ["README.md", "nul-byte-in-source"],
+        ["bad-encoding.ts", "invalid-utf8-in-source"],
+        ["lib.rs", "nul-byte-in-source"],
+        ["notes.txt", "nul-byte-in-source"],
+        ["payload.dat", "nul-byte-in-source"],
+      ],
     );
-    assert.ok(exemptedViolations.every((item) => item.rule === "nul-byte-in-source"));
 
-    assert.throws(
-      () =>
-        runCoreGuardrails({
-          repoRoot: root,
-          config,
-          binaryAssetPaths: ["../escape.bin"],
-        }),
-      /Invalid binaryAssetPaths entry/,
-    );
+    for (const invalid of ["../escape.bin", "lib.rs", ".dockerignore"]) {
+      assert.throws(
+        () => runCoreGuardrails({ repoRoot: root, config, binaryAssetPaths: [invalid] }),
+        /Invalid binaryAssetPaths entry/,
+      );
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

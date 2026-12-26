@@ -8,7 +8,7 @@ import {
   readFileSync,
   realpathSync,
 } from "node:fs";
-import { isAbsolute, dirname, join, posix, resolve } from "node:path";
+import { dirname, isAbsolute, join, posix, resolve } from "node:path";
 import type { RepoKitConfig } from "../config.ts";
 import { assertExistingAncestorDirectories } from "../deps/fs-guards.ts";
 import {
@@ -37,11 +37,85 @@ export interface CoreGuardrailRunOptions extends CoreGuardrailOptions {
   readonly repoRoot: string;
 }
 
+const NON_BINARY_SOURCE_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".cjs",
+  ".css",
+  ".cts",
+  ".js",
+  ".json",
+  ".jsonc",
+  ".jsx",
+  ".lock",
+  ".md",
+  ".mjs",
+  ".mts",
+  ".rs",
+  ".sh",
+  ".sql",
+  ".toml",
+  ".ts",
+  ".tsx",
+  ".txt",
+  ".yaml",
+  ".yml",
+]);
+
+const NON_BINARY_SOURCE_BASENAMES: ReadonlySet<string> = new Set([
+  ".clippy.toml",
+  ".dockerignore",
+  ".gitattributes",
+  ".gitignore",
+  ".npmrc",
+  ".nvmrc",
+  ".tool-versions",
+  "agents.md",
+  "cargo.lock",
+  "cargo.toml",
+  "clippy.toml",
+  "dockerfile",
+  "makefile",
+  "procfile",
+]);
+
+const GIT_INDEX_HEADER_PATTERN = /^[0-7]{6} [0-9a-f]{40,64} [0-3]$/;
+const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:/;
+const ASCII_CONTROL_PATTERN = /[\x00-\x1f\x7f]/;
+
+const cmpAscii = (left: string, right: string): number =>
+  left < right ? -1 : left > right ? 1 : 0;
+
+function isSafeTrackedRelativePath(relPath: string): boolean {
+  if (
+    !relPath ||
+    relPath === "." ||
+    relPath.endsWith("/") ||
+    isAbsolute(relPath) ||
+    posix.isAbsolute(relPath) ||
+    WINDOWS_DRIVE_PREFIX_PATTERN.test(relPath) ||
+    relPath.includes("\\") ||
+    ASCII_CONTROL_PATTERN.test(relPath)
+  ) {
+    return false;
+  }
+  const segments = relPath.split("/");
+  if (segments.some((segment) => segment.length === 0 || segment === "." || segment === "..")) {
+    return false;
+  }
+  return posix.normalize(relPath) === relPath;
+}
+
+function isNonBinarySourceOrManifestPath(relPath: string): boolean {
+  const base = posix.basename(relPath).toLowerCase();
+  if (NON_BINARY_SOURCE_BASENAMES.has(base)) return true;
+  const ext = posix.extname(base);
+  return ext.length > 0 && NON_BINARY_SOURCE_EXTENSIONS.has(ext);
+}
+
 function buildBinaryAssetPathSet(paths?: readonly string[]): ReadonlySet<string> {
   const allowed = new Set<string>();
   if (!paths || paths.length === 0) return allowed;
   for (const entry of paths) {
-    if (!isSafeTrackedRelativePath(entry)) {
+    if (!isSafeTrackedRelativePath(entry) || isNonBinarySourceOrManifestPath(entry)) {
       throw new Error(`Invalid binaryAssetPaths entry: ${JSON.stringify(entry)}`);
     }
     allowed.add(entry);
@@ -49,41 +123,107 @@ function buildBinaryAssetPathSet(paths?: readonly string[]): ReadonlySet<string>
   return allowed;
 }
 
-const cmpAscii = (left: string, right: string): number =>
-  left < right ? -1 : left > right ? 1 : 0;
-
-function isSafeTrackedRelativePath(relPath: string): boolean {
-  if (!relPath || isAbsolute(relPath) || relPath.includes("\\") || relPath.includes("\0")) {
-    return false;
-  }
-  const normalized = posix.normalize(relPath);
-  return normalized === relPath && normalized !== ".." && !normalized.startsWith("../");
+function stripSingleTrailingNewline(value: string): string {
+  if (value.endsWith("\r\n")) return value.slice(0, -2);
+  if (value.endsWith("\n")) return value.slice(0, -1);
+  return value;
 }
 
-function readRegularBufferNoFollow(fullPath: string): Buffer | null {
-  let fd: number;
-  try {
-    fd = openSync(
-      fullPath,
-      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+function assertGitWorktreeRoot(
+  resolvedRoot: string,
+  originalRoot: string,
+  strictUtf8: TextDecoder,
+): void {
+  const topLevelBuffer = execFileSync(
+    "git",
+    ["--no-optional-locks", "rev-parse", "--show-toplevel"],
+    {
+      cwd: resolvedRoot,
+      encoding: "buffer",
+      maxBuffer: 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  const topLevelText = stripSingleTrailingNewline(strictUtf8.decode(topLevelBuffer));
+  const resolvedTopLevel = realpathSync(resolve(resolvedRoot, topLevelText));
+  if (resolvedTopLevel !== resolvedRoot) {
+    throw new Error(
+      `Repository root must match Git worktree top-level (${resolvedTopLevel}): ${originalRoot}`,
     );
-  } catch (error) {
-    const code =
-      typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-    if (
-      code === "ENOENT" ||
-      code === "ELOOP" ||
-      code === "EMLINK" ||
-      code === "EFTYPE" ||
-      code === "ENXIO" ||
-      code === "EISDIR"
-    ) {
-      return null;
-    }
-    throw error;
   }
+}
+
+function parseGitIndexPaths(output: Buffer, strictUtf8: TextDecoder): string[] {
+  const trackedPaths: string[] = [];
+  let start = 0;
+  while (start < output.length) {
+    const nulIndex = output.indexOf(0, start);
+    const end = nulIndex === -1 ? output.length : nulIndex;
+    if (end > start) {
+      const record = strictUtf8.decode(output.subarray(start, end));
+      const tabIndex = record.indexOf("\t");
+      if (tabIndex === -1) {
+        throw new Error(`Malformed git ls-files stage entry: ${JSON.stringify(record)}`);
+      }
+      const header = record.slice(0, tabIndex);
+      if (!GIT_INDEX_HEADER_PATTERN.test(header)) {
+        throw new Error(`Malformed git ls-files stage header: ${JSON.stringify(header)}`);
+      }
+      const [mode, , stage] = header.split(" ");
+      const relPath = record.slice(tabIndex + 1);
+      if (stage !== "0") {
+        throw new Error(`Unmerged git index entry (stage ${stage}): ${JSON.stringify(relPath)}`);
+      }
+      if (mode !== "100644" && mode !== "100755") {
+        throw new Error(
+          `Unsupported git index entry mode ${mode} for ${JSON.stringify(relPath)} (tracked symlinks and submodules are forbidden)`,
+        );
+      }
+      if (!isSafeTrackedRelativePath(relPath)) {
+        throw new Error(`Unsafe tracked repository path: ${JSON.stringify(relPath)}`);
+      }
+      trackedPaths.push(relPath);
+    }
+    if (nulIndex === -1) break;
+    start = nulIndex + 1;
+  }
+  trackedPaths.sort(cmpAscii);
+  const canonicalPaths = new Map<string, string>();
+  for (const relPath of trackedPaths) {
+    const foldKey = relPath.normalize("NFC").toLowerCase();
+    const existing = canonicalPaths.get(foldKey);
+    if (existing !== undefined) {
+      throw new Error(
+        `Colliding tracked repository paths under Unicode NFC / case folding: ${JSON.stringify(existing)} vs ${JSON.stringify(relPath)}`,
+      );
+    }
+    canonicalPaths.set(foldKey, relPath);
+  }
+  return trackedPaths;
+}
+
+function readRegularTrackedFileNoFollow(fullPath: string, relPath: string): Buffer {
+  const linkStat = lstatSync(fullPath);
+  if (linkStat.isSymbolicLink() || !linkStat.isFile()) {
+    throw new Error(
+      `Tracked repository path is not a regular file on disk: ${JSON.stringify(relPath)}`,
+    );
+  }
+  const fd = openSync(
+    fullPath,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+  );
   try {
-    if (!fstatSync(fd).isFile()) return null;
+    const openedStat = fstatSync(fd);
+    if (
+      !openedStat.isFile() ||
+      openedStat.dev !== linkStat.dev ||
+      openedStat.ino !== linkStat.ino
+    ) {
+      throw new Error(
+        `Tracked repository path changed or is not a regular file: ${JSON.stringify(relPath)}`,
+      );
+    }
     return readFileSync(fd);
   } finally {
     closeSync(fd);
@@ -95,63 +235,28 @@ export function collectTrackedRepositoryFiles(repoRoot: string): TrackedReposito
   if (!lstatSync(resolvedRoot).isDirectory()) {
     throw new Error(`Repository root is not a directory: ${repoRoot}`);
   }
-  const output = execFileSync("git", ["ls-files", "-z", "--cached"], {
+  const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  assertGitWorktreeRoot(resolvedRoot, repoRoot, strictUtf8);
+  const output = execFileSync("git", ["--no-optional-locks", "ls-files", "-z", "-s", "--cached"], {
     cwd: resolvedRoot,
     encoding: "buffer",
     maxBuffer: 64 * 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
   });
-  const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-  const trackedPaths: string[] = [];
-  let start = 0;
-  while (start < output.length) {
-    const nulIndex = output.indexOf(0, start);
-    const end = nulIndex === -1 ? output.length : nulIndex;
-    if (end > start) {
-      trackedPaths.push(strictUtf8.decode(output.subarray(start, end)));
-    }
-    if (nulIndex === -1) break;
-    start = nulIndex + 1;
-  }
-  trackedPaths.sort(cmpAscii);
+  const trackedPaths = parseGitIndexPaths(output, strictUtf8);
   const rawFiles: TrackedRawFile[] = [];
   const textFiles: TrackedTextFile[] = [];
   for (const relPath of trackedPaths) {
-    if (!isSafeTrackedRelativePath(relPath)) {
-      throw new Error(`Unsafe tracked repository path: ${JSON.stringify(relPath)}`);
-    }
     const fullPath = join(resolvedRoot, relPath);
-    try {
-      assertExistingAncestorDirectories(dirname(fullPath), resolvedRoot);
-    } catch (error) {
-      const code =
-        typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-      const message = error instanceof Error ? error.message : "";
-      if (
-        code === "ENOENT" ||
-        code === "ELOOP" ||
-        code === "ENOTDIR" ||
-        /symlink|regular directory/i.test(message)
-      ) {
-        continue;
-      }
-      throw error;
-    }
-    let info;
-    try {
-      info = lstatSync(fullPath);
-    } catch (error) {
-      const code =
-        typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-      if (code === "ENOENT" || code === "ELOOP" || code === "ENOTDIR") continue;
-      throw error;
-    }
-    if (info.isSymbolicLink() || !info.isFile()) continue;
-    const raw = readRegularBufferNoFollow(fullPath);
-    if (raw === null) continue;
+    assertExistingAncestorDirectories(dirname(fullPath), resolvedRoot);
+    const raw = readRegularTrackedFileNoFollow(fullPath, relPath);
     rawFiles.push({ path: relPath, raw });
     if (!raw.includes(0)) {
-      textFiles.push({ path: relPath, content: raw.toString("utf8") });
+      try {
+        textFiles.push({ path: relPath, content: strictUtf8.decode(raw) });
+      } catch {
+        // Leave invalid UTF-8 entries in rawFiles so evaluateCoreGuardrails reports them.
+      }
     }
   }
   return { repoRoot: resolvedRoot, rawFiles, textFiles };
@@ -167,40 +272,85 @@ export function evaluateCoreGuardrails(
     repoRoot: options.repoRoot ?? files.repoRoot,
   };
   const allowedBinaryPaths = buildBinaryAssetPathSet(options.binaryAssetPaths);
+  const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const reportedEncodingPaths = new Set<string>();
   const { guardrails } = config;
   const violations: GuardrailViolation[] = [];
   for (const file of files.rawFiles) {
-    if (file.raw.includes(0) && !allowedBinaryPaths.has(file.path)) {
+    if (!isSafeTrackedRelativePath(file.path)) {
+      throw new Error(`Unsafe tracked repository path: ${JSON.stringify(file.path)}`);
+    }
+    if (allowedBinaryPaths.has(file.path)) continue;
+    if (file.raw.includes(0)) {
       violations.push({
         file: file.path,
         line: 1,
         rule: "nul-byte-in-source",
         message: "Source or manifest file contains a NUL byte and cannot be safely skipped.",
       });
+      reportedEncodingPaths.add(file.path);
+    } else {
+      try {
+        strictUtf8.decode(file.raw);
+      } catch {
+        violations.push({
+          file: file.path,
+          line: 1,
+          rule: "invalid-utf8-in-source",
+          message:
+            "Source or manifest file contains invalid UTF-8 bytes and cannot be safely skipped.",
+        });
+        reportedEncodingPaths.add(file.path);
+      }
     }
   }
+  for (const file of files.textFiles) {
+    if (!isSafeTrackedRelativePath(file.path)) {
+      throw new Error(`Unsafe tracked repository path: ${JSON.stringify(file.path)}`);
+    }
+    if (
+      !allowedBinaryPaths.has(file.path) &&
+      file.content.includes("\0") &&
+      !reportedEncodingPaths.has(file.path)
+    ) {
+      violations.push({
+        file: file.path,
+        line: 1,
+        rule: "nul-byte-in-source",
+        message: "Source or manifest file contains a NUL byte and cannot be safely skipped.",
+      });
+      reportedEncodingPaths.add(file.path);
+    }
+  }
+  const scannedTextFiles = files.textFiles.filter(
+    (file) => !allowedBinaryPaths.has(file.path) && !file.content.includes("\0"),
+  );
+  const scannedRawFiles = files.rawFiles.filter((file) => !allowedBinaryPaths.has(file.path));
   violations.push(
-    ...checkFileLineLimits(files.textFiles, guardrails.limits, effectiveOptions),
-    ...checkFunctionLineLimits(files.textFiles, guardrails.limits, effectiveOptions),
-    ...checkClippyThreshold(files.textFiles, guardrails.limits.maxFunctionLines),
-    ...checkIdentifierNaming(files.textFiles, guardrails.naming),
+    ...checkFileLineLimits(scannedTextFiles, guardrails.limits, effectiveOptions),
+    ...checkFunctionLineLimits(scannedTextFiles, guardrails.limits, effectiveOptions),
+    ...checkClippyThreshold(scannedTextFiles, guardrails.limits.maxFunctionLines),
+    ...checkIdentifierNaming(scannedTextFiles, guardrails.naming),
   );
   if (guardrails.naming?.forbiddenRepoTerms && guardrails.naming.forbiddenRepoTerms.length > 0) {
     violations.push(
-      ...checkForbiddenRepoTerms(files.rawFiles, guardrails.naming.forbiddenRepoTerms),
+      ...checkForbiddenRepoTerms(scannedRawFiles, guardrails.naming.forbiddenRepoTerms),
     );
   }
   if (guardrails.rust !== undefined) {
     if (guardrails.rust.enforceModuleLayout) {
-      violations.push(...checkRustModuleLayout(files.textFiles));
+      violations.push(...checkRustModuleLayout(scannedTextFiles));
     }
-    violations.push(...checkRustTooManyLinesAllow(files.textFiles));
-    violations.push(...checkRustCrateGraph(files.textFiles, guardrails.rust));
+    violations.push(...checkRustTooManyLinesAllow(scannedTextFiles));
+    violations.push(...checkRustCrateGraph(scannedTextFiles, guardrails.rust));
   }
   return violations.sort(compareViolations);
 }
 
 export function runCoreGuardrails(options: CoreGuardrailRunOptions): GuardrailViolation[] {
   const files = collectTrackedRepositoryFiles(options.repoRoot);
-  return evaluateCoreGuardrails(files, options.config, options);
+  return evaluateCoreGuardrails(files, options.config, {
+    ...options,
+    repoRoot: files.repoRoot,
+  });
 }
