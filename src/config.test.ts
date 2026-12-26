@@ -191,6 +191,51 @@ test("defineRepoKitConfig validates SQL, OpenAPI, and reviewApproval constraints
         ...cfg,
         guardrails: {
           ...cfg.guardrails,
+          openapi: {
+            specGlobs: ["api.yaml"],
+            requiredPathPrefixes: ["/api/v1"],
+            extraBannedActionSegments: ["Delete"],
+          },
+        },
+      }),
+    /lowercase kebab-case/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        guardrails: {
+          ...cfg.guardrails,
+          openapi: {
+            specGlobs: ["api.yaml"],
+            requiredPathPrefixes: ["/api/v1"],
+            frozenCompatExemptions: { pathPrefixes: ["api/v0"] },
+          },
+        },
+      }),
+    /must start with \//,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        guardrails: {
+          ...cfg.guardrails,
+          openapi: {
+            specGlobs: ["api.yaml"],
+            requiredPathPrefixes: ["/api/v1"],
+            frozenCompatExemptions: { pathPrefixes: "/" as unknown as readonly string[] },
+          },
+        },
+      }),
+    /must be an array/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        guardrails: {
+          ...cfg.guardrails,
           naming: {
             allowlist: [{ pathPrefix: "src", identifier: "x", reason: "  " }],
           },
@@ -297,5 +342,62 @@ test("defineRepoKitConfig validates SQL, OpenAPI, and reviewApproval constraints
         },
       }),
     /without parent traversal/,
+  );
+  const validGlobs = defineRepoKitConfig({
+    ...cfg,
+    guardrails: {
+      ...cfg.guardrails,
+      openapi: {
+        specGlobs: ["api/openapi*.{json,yaml,yml}", "api/openapi-[ab].json"],
+        requiredPathPrefixes: ["/api/v1"],
+        sameOriginDownloadPathPatterns: ["**/payroll-csv"],
+      },
+    },
+  });
+  assert.deepEqual(validGlobs.guardrails.openapi?.specGlobs, [
+    "api/openapi*.{json,yaml,yml}",
+    "api/openapi-[ab].json",
+  ]);
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        guardrails: {
+          ...cfg.guardrails,
+          openapi: {
+            specGlobs: ["/api/*a*a*a*x"],
+            requiredPathPrefixes: ["/api/v1"],
+          },
+        },
+      }),
+    /too many wildcards/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        guardrails: {
+          ...cfg.guardrails,
+          openapi: {
+            specGlobs: [`api/${"a".repeat(256)}.json`],
+            requiredPathPrefixes: ["/api/v1"],
+          },
+        },
+      }),
+    /exceeds max length 256/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        guardrails: {
+          ...cfg.guardrails,
+          openapi: {
+            specGlobs: Array.from({ length: 65 }, (_, i) => `api/spec-${i}.json`),
+            requiredPathPrefixes: ["/api/v1"],
+          },
+        },
+      }),
+    /exceeds max count 64/,
   );
 });

@@ -27,6 +27,12 @@ export {
   walkOpenApiIdentifiers,
 } from "./openapi-walker.ts";
 export {
+  BANNED_ACTION_SEGMENTS,
+  DEFAULT_ALLOWED_LEAF_EXTENSIONS,
+  checkOpenApiFile,
+  checkOpenApiGuardrails,
+} from "./openapi.ts";
+export {
   collectTrackedRepositoryFiles,
   evaluateCoreGuardrails,
   runCoreGuardrails,
