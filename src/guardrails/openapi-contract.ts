@@ -15,6 +15,7 @@ export const KNOWN_LEAF_EXTENSION_MIMES: ReadonlyMap<string, string> = new Map([
   ["ics", "text/calendar"],
 ]);
 const QUERY_PARAM_PATTERN = /^[a-z]+(?:-[a-z0-9]+)*$/;
+const OPENAPI_31_PLUS_PATTERN = /^3\.(?:[1-9]|\d{2,})\./;
 const INVALID_ORIGIN_PATTERN = /\binvalid_origin\b/i;
 const ARRAY_INDEX_PATTERN = /^(?:0|[1-9]\d*)$/;
 const VALID_LOCATIONS = new Set(["path", "query", "header", "cookie"]);
@@ -72,13 +73,15 @@ interface SchemaEvalState {
   aborted: boolean;
 }
 
-function resolveComponentRef(
+export function resolveComponentRef(
   doc: Record<string, unknown>,
   section: ComponentSection,
   node: unknown,
   visited = new Set<string>(),
 ): ResolvedRef {
-  if (section === "schemas" && typeof node === "boolean") {
+  const allowBooleanSchemas =
+    section === "schemas" && OPENAPI_31_PLUS_PATTERN.test(String(getOwnProp(doc, "openapi") ?? ""));
+  if (allowBooleanSchemas && typeof node === "boolean") {
     return { target: null, booleanSchema: node, refName: null, unresolvedRef: null };
   }
   const fail = (refName: string | null, unresolvedRef: string): ResolvedRef => ({
@@ -100,9 +103,8 @@ function resolveComponentRef(
     hops += 1;
     const rawTail = rawRef.slice(prefix.length);
     const rawTokens = rawTail.split("/");
-    if (!rawTail || rawTokens.some((tok) => !tok || /~(?![01])/.test(tok))) {
+    if (!rawTail || rawTokens.some((tok) => !tok || /~(?![01])/.test(tok)))
       return fail(null, rawRef);
-    }
     const decodedTokens = rawTokens.map((tok) => tok.replaceAll("~1", "/").replaceAll("~0", "~"));
     const components = getOwnProp(doc, "components");
     let cursor: unknown = isPlainRecord(components) ? getOwnProp(components, section) : undefined;
@@ -116,7 +118,7 @@ function resolveComponentRef(
     }
     const joined = decodedTokens.join("/");
     if (!isPlainRecord(cursor)) {
-      return section === "schemas" && typeof cursor === "boolean"
+      return allowBooleanSchemas && typeof cursor === "boolean"
         ? { target: null, booleanSchema: cursor, refName: joined, unresolvedRef: null }
         : fail(joined, rawRef);
     }
@@ -127,7 +129,10 @@ function resolveComponentRef(
     ? { target: current, refName: lastRefName, unresolvedRef: null }
     : { target: null, refName: null, unresolvedRef: null };
 }
-export { resolveComponentRef };
+
+function pushUnresolved(op: OperationContext, kind: string, ref: string): void {
+  op.push("openapi-unresolved-ref", `Unresolved ${kind} $ref "${ref}" in ${op.label}.`);
+}
 
 function validateParameterList(
   op: OperationContext,
@@ -144,10 +149,7 @@ function validateParameterList(
   for (const rawParam of listRaw) {
     const resolved = resolveComponentRef(op.ctx.doc, "parameters", rawParam);
     if (resolved.unresolvedRef !== null) {
-      op.push(
-        "openapi-unresolved-ref",
-        `Unresolved parameter $ref "${resolved.unresolvedRef}" in ${op.label}.`,
-      );
+      pushUnresolved(op, "parameter", resolved.unresolvedRef);
       continue;
     }
     const param = resolved.target;
@@ -164,14 +166,12 @@ function validateParameterList(
       continue;
     }
     const normalizedKey = `${location}:${location === "header" ? name.toLowerCase() : name}`;
-    if (levelSeen.has(normalizedKey)) {
+    if (levelSeen.has(normalizedKey))
       op.push(
         "openapi-path-parameter",
         `Duplicate parameter "${location}:${name}" in ${op.label}.`,
       );
-    } else {
-      levelSeen.add(normalizedKey);
-    }
+    else levelSeen.add(normalizedKey);
     valid.push({ normalizedKey, location, name, param });
   }
   return valid;
@@ -184,11 +184,10 @@ function collectAndValidateParameters(
   expectedPathParams: ReadonlySet<string>,
 ): { readonly hasQueryParams: boolean; readonly hasExpectedUserIdHeader: boolean } {
   const effective = new Map<string, ValidatedParameter>();
-  for (const param of [
-    ...validateParameterList(op, pathParamsRaw, "path item"),
-    ...validateParameterList(op, opParamsRaw, "operation"),
-  ]) {
-    effective.set(param.normalizedKey, param);
+  for (const p of validateParameterList(op, pathParamsRaw, "path item").concat(
+    validateParameterList(op, opParamsRaw, "operation"),
+  )) {
+    effective.set(p.normalizedKey, p);
   }
   const actualPathParams = new Set<string>();
   let hasQueryParams = false;
@@ -300,16 +299,17 @@ function evalSchemaNode(
   }
   const resolved = resolveComponentRef(op.ctx.doc, "schemas", node);
   if (resolved.unresolvedRef !== null) {
-    op.push(
-      "openapi-unresolved-ref",
-      `Unresolved schema $ref "${resolved.unresolvedRef}" in ${op.label}.`,
-    );
+    pushUnresolved(op, "schema", resolved.unresolvedRef);
     return done(false);
   }
   if (isSchemaExempt(op, resolved.refName)) return done(false);
   if (typeof resolved.booleanSchema === "boolean") return done(resolved.booleanSchema);
   const target = resolved.target;
-  if (!target) return done(false);
+  if (!target) {
+    state.aborted = true;
+    op.push("openapi-parse", `Malformed requestBody schema in ${op.label}.`);
+    return done(false, true);
+  }
   if (state.active.has(target)) return done(false, true);
   const cached = state.memo.get(target);
   if (cached !== undefined) return done(cached);
@@ -347,10 +347,7 @@ function evalSchemaNode(
 function checkOperationRequestBody(op: OperationContext, rawRequestBody: unknown): void {
   const resolvedBody = resolveComponentRef(op.ctx.doc, "requestBodies", rawRequestBody);
   if (resolvedBody.unresolvedRef !== null) {
-    op.push(
-      "openapi-unresolved-ref",
-      `Unresolved requestBody $ref "${resolvedBody.unresolvedRef}" in ${op.label}.`,
-    );
+    pushUnresolved(op, "requestBody", resolvedBody.unresolvedRef);
     return;
   }
   const content = resolvedBody.target ? getOwnProp(resolvedBody.target, "content") : undefined;
@@ -399,10 +396,7 @@ function resolveResponse(
   const raw = isPlainRecord(responses) ? getOwnProp(responses, status) : undefined;
   const resolved = resolveComponentRef(op.ctx.doc, "responses", raw);
   if (resolved.unresolvedRef === null) return { target: resolved.target, failed: false };
-  op.push(
-    "openapi-unresolved-ref",
-    `Unresolved response $ref "${resolved.unresolvedRef}" in ${op.label}.`,
-  );
+  pushUnresolved(op, "response", resolved.unresolvedRef);
   return { target: null, failed: true };
 }
 
