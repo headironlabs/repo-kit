@@ -18,9 +18,11 @@ export {
   type TrackedRawFile,
 } from "./naming.ts";
 export {
+  DEFAULT_BINARY_ASSET_EXTENSIONS,
   collectTrackedRepositoryFiles,
   evaluateCoreGuardrails,
   runCoreGuardrails,
+  type CoreGuardrailOptions,
   type CoreGuardrailRunOptions,
   type TrackedRepositoryFiles,
 } from "./runner.ts";

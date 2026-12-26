@@ -28,75 +28,102 @@ export interface TrackedRepositoryFiles {
   readonly textFiles: TrackedTextFile[];
 }
 
-export interface CoreGuardrailRunOptions extends LimitCheckOptions {
+export interface CoreGuardrailOptions extends LimitCheckOptions {
+  readonly binaryAssetExtensions?: readonly string[];
+}
+
+export interface CoreGuardrailRunOptions extends CoreGuardrailOptions {
   readonly config: Readonly<RepoKitConfig>;
   readonly repoRoot: string;
 }
 
-const CHECKABLE_TEXT_BASENAMES = new Set([
-  ".editorconfig",
-  ".gitattributes",
-  ".gitignore",
-  ".npmrc",
-  ".prettierignore",
-  ".prettierrc",
-  ".tool-versions",
-  "cargo.lock",
-  "cargo.toml",
-  "clippy.toml",
-  "codeowners",
-  "dockerfile",
-  "license",
-  "makefile",
-  "package.json",
+export const DEFAULT_BINARY_ASSET_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".7z",
+  ".a",
+  ".aac",
+  ".avif",
+  ".bin",
+  ".bmp",
+  ".br",
+  ".bz2",
+  ".class",
+  ".dat",
+  ".db",
+  ".der",
+  ".dll",
+  ".doc",
+  ".docx",
+  ".dylib",
+  ".eot",
+  ".exe",
+  ".flac",
+  ".gif",
+  ".gz",
+  ".heic",
+  ".heif",
+  ".ico",
+  ".jar",
+  ".jpeg",
+  ".jpg",
+  ".lib",
+  ".lz4",
+  ".m4a",
+  ".mkv",
+  ".mov",
+  ".mp3",
+  ".mp4",
+  ".o",
+  ".ogg",
+  ".onnx",
+  ".opus",
+  ".otf",
+  ".p12",
+  ".parquet",
+  ".pb",
+  ".pdf",
+  ".pfx",
+  ".png",
+  ".ppt",
+  ".pptx",
+  ".psd",
+  ".pyc",
+  ".rar",
+  ".rlib",
+  ".so",
+  ".sqlite",
+  ".sqlite3",
+  ".tar",
+  ".tgz",
+  ".tif",
+  ".tiff",
+  ".ttf",
+  ".wasm",
+  ".wav",
+  ".webm",
+  ".webp",
+  ".woff",
+  ".woff2",
+  ".xls",
+  ".xlsx",
+  ".xz",
+  ".zip",
+  ".zst",
 ]);
 
-const CHECKABLE_TEXT_EXTENSIONS = new Set([
-  ".adoc",
-  ".bash",
-  ".cfg",
-  ".cjs",
-  ".conf",
-  ".css",
-  ".csv",
-  ".cts",
-  ".diff",
-  ".htm",
-  ".html",
-  ".ini",
-  ".js",
-  ".json",
-  ".jsonc",
-  ".jsx",
-  ".lock",
-  ".markdown",
-  ".md",
-  ".mdx",
-  ".mjs",
-  ".mts",
-  ".patch",
-  ".rs",
-  ".rst",
-  ".scss",
-  ".sh",
-  ".sql",
-  ".svg",
-  ".toml",
-  ".ts",
-  ".tsv",
-  ".tsx",
-  ".txt",
-  ".xml",
-  ".yaml",
-  ".yml",
-  ".zsh",
-]);
+function buildBinaryExtensionSet(extra?: readonly string[]): ReadonlySet<string> {
+  if (!extra || extra.length === 0) return DEFAULT_BINARY_ASSET_EXTENSIONS;
+  const merged = new Set(DEFAULT_BINARY_ASSET_EXTENSIONS);
+  for (const raw of extra) {
+    const normalized = raw.trim().toLowerCase();
+    if (!normalized) continue;
+    merged.add(normalized.startsWith(".") ? normalized : `.${normalized}`);
+  }
+  return merged;
+}
 
-function isCheckableTextPath(relPath: string): boolean {
-  const base = posix.basename(relPath).toLowerCase();
-  if (CHECKABLE_TEXT_BASENAMES.has(base)) return true;
-  const ext = posix.extname(base);
-  return ext.length > 0 && CHECKABLE_TEXT_EXTENSIONS.has(ext);
+function isBinaryAssetPath(relPath: string, binaryExtensions: ReadonlySet<string>): boolean {
+  const ext = posix.extname(posix.basename(relPath).toLowerCase());
+  return ext.length > 0 && binaryExtensions.has(ext);
 }
 
 const cmpAscii = (left: string, right: string): number =>
@@ -210,16 +237,17 @@ export function collectTrackedRepositoryFiles(repoRoot: string): TrackedReposito
 export function evaluateCoreGuardrails(
   files: TrackedRepositoryFiles,
   config: Readonly<RepoKitConfig>,
-  options: LimitCheckOptions = {},
+  options: CoreGuardrailOptions = {},
 ): GuardrailViolation[] {
   const effectiveOptions: LimitCheckOptions = {
     ...options,
     repoRoot: options.repoRoot ?? files.repoRoot,
   };
+  const binaryExtensions = buildBinaryExtensionSet(options.binaryAssetExtensions);
   const { guardrails } = config;
   const violations: GuardrailViolation[] = [];
   for (const file of files.rawFiles) {
-    if (file.raw.includes(0) && isCheckableTextPath(file.path)) {
+    if (file.raw.includes(0) && !isBinaryAssetPath(file.path, binaryExtensions)) {
       violations.push({
         file: file.path,
         line: 1,

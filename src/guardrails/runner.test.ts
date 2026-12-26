@@ -114,17 +114,19 @@ test("collectTrackedRepositoryFiles preserves BOM filenames and rejects unsafe b
   }
 });
 
-test("runCoreGuardrails rejects NUL-bearing source and text files while allowing binary assets", () => {
+test("runCoreGuardrails rejects NUL-bearing non-binary files while allowing binary assets", () => {
   const root = mkdtempSync(join(tmpdir(), "repo-kit-nul-"));
   try {
     execFileSync("git", ["init", "-q"], { cwd: root });
     writeFileSync(join(root, "asset.dat"), Buffer.from([0x01, 0x00, 0x02]));
+    writeFileSync(join(root, "fixture.custombin"), Buffer.from([0x01, 0x00, 0x02]));
     writeFileSync(join(root, "clippy.toml"), "too-many-lines-threshold = 150\n", "utf8");
     const nulLine = Buffer.concat([
       Buffer.from("// comment with "),
       Buffer.from([0x00]),
       Buffer.from("\n"),
     ]);
+    writeFileSync(join(root, ".dockerignore"), nulLine);
     writeFileSync(join(root, "lib.rs"), nulLine);
     writeFileSync(join(root, "README.md"), nulLine);
     writeFileSync(join(root, "notes.txt"), nulLine);
@@ -141,10 +143,14 @@ test("runCoreGuardrails rejects NUL-bearing source and text files while allowing
         naming: { forbiddenRepoTerms: ["secret-word"] },
       },
     });
-    const violations = runCoreGuardrails({ repoRoot: root, config });
+    const violations = runCoreGuardrails({
+      repoRoot: root,
+      config,
+      binaryAssetExtensions: ["custombin"],
+    });
     assert.deepEqual(
       violations.map((item) => item.file),
-      ["README.md", "lib.rs", "notes.txt"],
+      [".dockerignore", "README.md", "lib.rs", "notes.txt"],
     );
     assert.ok(violations.every((item) => item.rule === "nul-byte-in-source"));
   } finally {
