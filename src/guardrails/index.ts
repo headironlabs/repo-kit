@@ -19,6 +19,7 @@ export {
 } from "./naming.ts";
 export {
   MAX_YAML_ALIAS_COUNT,
+  MAX_YAML_ALIAS_EXPANSION_NODES,
   OPENAPI_HTTP_METHODS,
   checkOpenApiFileNaming,
   getOwnProp,
