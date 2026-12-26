@@ -361,7 +361,17 @@ export function checkOperationContract(
     (hasExpectedUserIdHeader || parsedRoute.isDownloadRoute)
   ) {
     const resp403 = resolveResponse(op, responses, "403");
-    const desc = resp403.target ? getOwnProp(resp403.target, "description") : undefined;
+    const raw403 = isPlainRecord(responses) ? getOwnProp(responses, "403") : undefined;
+    const siblingOverrides =
+      ctx.allowBooleanSchemas &&
+      isPlainRecord(raw403) &&
+      Object.hasOwn(raw403, "$ref") &&
+      Object.hasOwn(raw403, "description");
+    const desc = siblingOverrides
+      ? getOwnProp(raw403, "description")
+      : resp403.target
+        ? getOwnProp(resp403.target, "description")
+        : undefined;
     if (!resp403.failed && (typeof desc !== "string" || !INVALID_ORIGIN_PATTERN.test(desc))) {
       op.push(
         "openapi-same-origin-download",

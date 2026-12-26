@@ -59,6 +59,7 @@ function asStringList(value: readonly string[] | undefined, label: string): read
 }
 
 function assertSafeGlobs(patterns: readonly string[], label: string): readonly string[] {
+  if (patterns.length > 64) throw new TypeError(`Invalid ${label}: exceeds max count 64.`);
   for (const pattern of patterns) {
     if (pattern.length === 0 || pattern.length > 256) {
       throw new TypeError(`Invalid ${label}: glob length must be 1..256.`);

@@ -386,4 +386,18 @@ test("defineRepoKitConfig validates SQL, OpenAPI, and reviewApproval constraints
       }),
     /exceeds max length 256/,
   );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        guardrails: {
+          ...cfg.guardrails,
+          openapi: {
+            specGlobs: Array.from({ length: 65 }, (_, i) => `api/spec-${i}.json`),
+            requiredPathPrefixes: ["/api/v1"],
+          },
+        },
+      }),
+    /exceeds max count 64/,
+  );
 });

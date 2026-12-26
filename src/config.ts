@@ -319,6 +319,11 @@ function validateGuardrails(guardrails: GuardrailsConfig): void {
       openapi.sameOriginDownloadPathPatterns,
       "openapi.sameOriginDownloadPathPatterns",
     );
+    assertValid(openapi.specGlobs.length <= 64, "openapi.specGlobs exceeds max count 64");
+    assertValid(
+      (openapi.sameOriginDownloadPathPatterns?.length ?? 0) <= 64,
+      "openapi.sameOriginDownloadPathPatterns exceeds max count 64",
+    );
     for (const pattern of openapi.specGlobs) assertSafeOpenApiGlob(pattern, "openapi.specGlobs");
     for (const pattern of openapi.sameOriginDownloadPathPatterns ?? []) {
       assertSafeOpenApiGlob(pattern, "openapi.sameOriginDownloadPathPatterns");

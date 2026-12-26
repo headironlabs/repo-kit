@@ -222,6 +222,44 @@ test("checkOpenApiGuardrails enforces route, parameter, method, extension, and v
       item.message.includes('Unknown path item key "additionalOperations"'),
     ),
   );
+  const spec300Bad = JSON.stringify({
+    openapi: "3.00.0",
+    paths: {
+      "/api/v1/items": {
+        additionalOperations: { SEARCH: { responses: { "200": { description: "ok" } } } },
+      },
+    },
+  });
+  assert.deepEqual(
+    checkOpenApiFile("api/openapi.json", spec300Bad, DEFAULT_OPENAPI_CONFIG).map((h) => ({
+      rule: h.rule,
+      msg: h.message.includes('Unknown path item key "additionalOperations"'),
+    })),
+    [{ rule: "openapi-parse", msg: true }],
+  );
+  const spec31Sibling403 = JSON.stringify({
+    openapi: "3.1.0",
+    components: { responses: { InvalidOrigin: { description: "invalid_origin" } } },
+    paths: {
+      "/api/v1/reports/payroll-csv": {
+        get: {
+          responses: {
+            "200": { description: "ok" },
+            "403": {
+              $ref: "#/components/responses/InvalidOrigin",
+              description: "Forbidden without origin marker",
+            },
+          },
+        },
+      },
+    },
+  });
+  assert.deepEqual(
+    checkOpenApiFile("api/openapi.json", spec31Sibling403, DEFAULT_OPENAPI_CONFIG).map(
+      (h) => h.rule,
+    ),
+    ["openapi-same-origin-download"],
+  );
   const spec32 = JSON.stringify({
     openapi: "3.2.0",
     paths: {
@@ -400,4 +438,12 @@ test("checkOpenApiFile enforces spec byte, route, operation, parameter, and aggr
   );
   assert.equal(totalCapHits.length, MAX_TOTAL_OPENAPI_VIOLATIONS + 1);
   assert.equal(totalCapHits.filter((h) => h.rule === "openapi-parse").length, 1);
+  assert.throws(
+    () =>
+      checkOpenApiGuardrails([], {
+        ...DEFAULT_OPENAPI_CONFIG,
+        specGlobs: Array.from({ length: 65 }, (_, i) => `api/spec-${i}.json`),
+      }),
+    /exceeds max count 64/,
+  );
 });
