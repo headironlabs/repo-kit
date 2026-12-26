@@ -33,6 +33,9 @@ export interface CoreGuardrailRunOptions extends LimitCheckOptions {
   readonly repoRoot: string;
 }
 
+const CHECKABLE_TEXT_SOURCE_PATTERN =
+  /(?:^|\/)(?:Cargo\.toml|Cargo\.lock|clippy\.toml|package\.json)$|\.(?:rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|sh|sql|css|ya?ml|toml|json)$/;
+
 const cmpAscii = (left: string, right: string): number =>
   left < right ? -1 : left > right ? 1 : 0;
 
@@ -151,12 +154,23 @@ export function evaluateCoreGuardrails(
     repoRoot: options.repoRoot ?? files.repoRoot,
   };
   const { guardrails } = config;
-  const violations: GuardrailViolation[] = [
+  const violations: GuardrailViolation[] = [];
+  for (const file of files.rawFiles) {
+    if (file.raw.includes(0) && CHECKABLE_TEXT_SOURCE_PATTERN.test(file.path)) {
+      violations.push({
+        file: file.path,
+        line: 1,
+        rule: "nul-byte-in-source",
+        message: "Source or manifest file contains a NUL byte and cannot be safely skipped.",
+      });
+    }
+  }
+  violations.push(
     ...checkFileLineLimits(files.textFiles, guardrails.limits, effectiveOptions),
     ...checkFunctionLineLimits(files.textFiles, guardrails.limits, effectiveOptions),
     ...checkClippyThreshold(files.textFiles, guardrails.limits.maxFunctionLines),
     ...checkIdentifierNaming(files.textFiles, guardrails.naming),
-  ];
+  );
   if (guardrails.naming?.forbiddenRepoTerms && guardrails.naming.forbiddenRepoTerms.length > 0) {
     violations.push(
       ...checkForbiddenRepoTerms(files.rawFiles, guardrails.naming.forbiddenRepoTerms),
