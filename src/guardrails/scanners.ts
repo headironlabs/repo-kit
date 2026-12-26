@@ -283,6 +283,15 @@ function splitTopLevelCommas(tree: string): string[] {
   return parts;
 }
 
+function isRawIdentifierPrefix(source: string, hashIndex: number): boolean {
+  return (
+    hashIndex >= 1 &&
+    source[hashIndex] === "#" &&
+    source[hashIndex - 1] === "r" &&
+    !isIdentifierChar(source[hashIndex - 2])
+  );
+}
+
 function stripTrailingAlias(rawTree: string): string {
   const trimmed = rawTree.trimEnd();
   let identStart = trimmed.length;
@@ -292,11 +301,13 @@ function stripTrailingAlias(rawTree: string): string {
   if (identStart === trimmed.length || /[0-9]/.test(trimmed[identStart]!)) {
     return trimmed.trim();
   }
-  let wsStart = identStart;
+  const aliasStart =
+    identStart >= 2 && isRawIdentifierPrefix(trimmed, identStart - 1) ? identStart - 2 : identStart;
+  let wsStart = aliasStart;
   while (wsStart > 0 && /\s/.test(trimmed[wsStart - 1]!)) {
     wsStart -= 1;
   }
-  if (wsStart === identStart || wsStart < 2 || trimmed.slice(wsStart - 2, wsStart) !== "as") {
+  if (wsStart === aliasStart || wsStart < 2 || trimmed.slice(wsStart - 2, wsStart) !== "as") {
     return trimmed.trim();
   }
   const beforeAs = wsStart - 2;
@@ -336,12 +347,31 @@ export function expandRustUsePaths(stripped: string): string[] {
     if (useIndex === -1) break;
     const prev = stripped[useIndex - 1];
     const next = stripped[useIndex + 3];
-    if (isIdentifierChar(prev) || !next || !/\s/.test(next)) {
+    const isValidNext =
+      next !== undefined &&
+      (/\s/.test(next) || (next === ":" && stripped[useIndex + 4] === ":") || next === "{");
+    if (
+      isIdentifierChar(prev) ||
+      prev === ":" ||
+      prev === "." ||
+      isRawIdentifierPrefix(stripped, useIndex - 1) ||
+      !isValidNext
+    ) {
       cursor = useIndex + 3;
       continue;
     }
     let bodyStart = useIndex + 3;
     while (bodyStart < stripped.length && /\s/.test(stripped[bodyStart]!)) bodyStart += 1;
+    const starter = stripped[bodyStart];
+    const isValidStarter =
+      starter !== undefined &&
+      (/[A-Za-z_]/.test(starter) ||
+        starter === "{" ||
+        (starter === ":" && stripped[bodyStart + 1] === ":"));
+    if (!isValidStarter) {
+      cursor = bodyStart;
+      continue;
+    }
     const semiIndex = stripped.indexOf(";", bodyStart);
     if (semiIndex === -1) break;
     const statement = stripped.slice(bodyStart, semiIndex).trim();

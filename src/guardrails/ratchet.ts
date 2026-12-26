@@ -1,8 +1,8 @@
 import {
   closeSync,
   constants,
-  existsSync,
   fstatSync,
+  ftruncateSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -13,7 +13,7 @@ import {
   assertExistingAncestorDirectories,
   ensureRegularDirectoryTree,
 } from "../deps/fs-guards.ts";
-import { assertRegularDirectory } from "../deps/install-lock.ts";
+import { assertRegularDirectory, pathEntryExists } from "../deps/install-lock.ts";
 import { compareViolations, type GuardrailViolation } from "./scanners.ts";
 
 export const DEFAULT_EXEMPT_REASONS = [
@@ -57,14 +57,48 @@ export interface RatchetEvaluateResult {
 const cmpAscii = (left: string, right: string): number =>
   left < right ? -1 : left > right ? 1 : 0;
 
+const SPECIAL_FILE_OPEN_ERROR_CODES = new Set(["ELOOP", "EMLINK", "EFTYPE", "ENXIO", "EISDIR"]);
+
+function isSpecialFileOpenError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    typeof error.code === "string" &&
+    SPECIAL_FILE_OPEN_ERROR_CODES.has(error.code)
+  );
+}
+
+function setOwnEntry<T>(record: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(record, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
+
 function sortRecord<T>(entries: Record<string, T>): Record<string, T> {
   const sorted: Record<string, T> = {};
-  for (const key of Object.keys(entries).sort(cmpAscii)) sorted[key] = entries[key]!;
+  for (const key of Object.keys(entries).sort(cmpAscii)) {
+    setOwnEntry(sorted, key, entries[key]!);
+  }
   return sorted;
 }
 
 function readRegularUtf8NoFollow(filePath: string, label: string): string {
-  const fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  let fd: number;
+  try {
+    fd = openSync(
+      filePath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    if (isSpecialFileOpenError(error)) {
+      throw new Error(`${label} must be a regular non-symlink file: ${filePath}`, { cause: error });
+    }
+    throw error;
+  }
   try {
     if (!fstatSync(fd).isFile()) {
       throw new Error(`${label} must be a regular non-symlink file: ${filePath}`);
@@ -75,16 +109,34 @@ function readRegularUtf8NoFollow(filePath: string, label: string): string {
   }
 }
 
-function writeRegularUtf8NoFollow(filePath: string, content: string, label: string): void {
-  const fd = openSync(
-    filePath,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0),
-    0o644,
-  );
+function writeRegularUtf8NoFollow(
+  filePath: string,
+  content: string,
+  label: string,
+  exclusive = false,
+): void {
+  let fd: number;
+  try {
+    fd = openSync(
+      filePath,
+      constants.O_WRONLY |
+        constants.O_CREAT |
+        (exclusive ? constants.O_EXCL : 0) |
+        (constants.O_NOFOLLOW ?? 0) |
+        (constants.O_NONBLOCK ?? 0),
+      0o644,
+    );
+  } catch (error) {
+    if (isSpecialFileOpenError(error)) {
+      throw new Error(`${label} must be a regular non-symlink file: ${filePath}`, { cause: error });
+    }
+    throw error;
+  }
   try {
     if (!fstatSync(fd).isFile()) {
       throw new Error(`${label} must be a regular non-symlink file: ${filePath}`);
     }
+    ftruncateSync(fd, 0);
     const bytes = Buffer.from(content, "utf8");
     let written = 0;
     while (written < bytes.length) {
@@ -125,18 +177,24 @@ export function readRatchetConfig(
   }
   const baseline: Record<string, number> = {};
   for (const [key, value] of Object.entries(obj.baseline as Record<string, unknown>)) {
-    if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+    if (key.length === 0 || key === "__proto__") {
+      throw new Error(`Invalid baseline key ${JSON.stringify(key)} in ${ratchetRelPath}.`);
+    }
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
       throw new Error(`Invalid baseline line limit for ${key} in ${ratchetRelPath}.`);
     }
-    baseline[key] = value;
+    setOwnEntry(baseline, key, value);
   }
   const exempt: Record<string, ExemptEntry> = {};
   for (const [key, rawEntry] of Object.entries(obj.exempt as Record<string, unknown>)) {
+    if (key.length === 0 || key === "__proto__") {
+      throw new Error(`Invalid exempt key ${JSON.stringify(key)} in ${ratchetRelPath}.`);
+    }
     if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
       throw new Error(`Invalid exempt entry for ${key} in ${ratchetRelPath}.`);
     }
     const entry = rawEntry as Record<string, unknown>;
-    if (typeof entry.lines !== "number" || !Number.isInteger(entry.lines) || entry.lines <= 0) {
+    if (typeof entry.lines !== "number" || !Number.isSafeInteger(entry.lines) || entry.lines <= 0) {
       throw new Error(`Invalid exempt line limit for ${key} in ${ratchetRelPath}.`);
     }
     const reason = typeof entry.reason === "string" ? entry.reason : "";
@@ -148,7 +206,7 @@ export function readRatchetConfig(
         message: `${key} has invalid exempt reason ${JSON.stringify(entry.reason ?? null)}; expected one of: ${[...allowedSet].join(", ")}.`,
       });
     }
-    exempt[key] = { lines: entry.lines, reason };
+    setOwnEntry(exempt, key, { lines: entry.lines, reason });
   }
   return { baseline: sortRecord(baseline), exempt: sortRecord(exempt) };
 }
@@ -157,6 +215,7 @@ export function writeRatchetConfig(
   ratchetPath: string,
   config: RatchetConfig,
   workspaceRoot?: string,
+  exclusive = false,
 ): void {
   const parentDir = dirname(ratchetPath);
   if (workspaceRoot !== undefined) {
@@ -170,7 +229,7 @@ export function writeRatchetConfig(
     null,
     2,
   );
-  writeRegularUtf8NoFollow(ratchetPath, `${payload}\n`, ratchetPath);
+  writeRegularUtf8NoFollow(ratchetPath, `${payload}\n`, ratchetPath, exclusive);
 }
 
 function tightenEntries<T>(
@@ -184,7 +243,9 @@ function tightenEntries<T>(
   for (const [relPath, entry] of Object.entries(entries)) {
     if (relPath === excludedPath) continue;
     const current = lineCounts.get(relPath);
-    if (current !== undefined && current > threshold) next[relPath] = mapEntry(entry, current);
+    if (current !== undefined && current > threshold) {
+      setOwnEntry(next, relPath, mapEntry(entry, current));
+    }
   }
   return sortRecord(next);
 }
@@ -205,8 +266,11 @@ function loadOrUpdateRatchetConfig(
   if (options.initBaseline && options.writeBaseline) {
     throw new Error("Cannot combine initBaseline and writeBaseline.");
   }
+  if (workspaceRoot !== undefined) {
+    assertExistingAncestorDirectories(dirname(ratchetPath), workspaceRoot);
+  }
   if (options.initBaseline) {
-    if (existsSync(ratchetPath)) {
+    if (pathEntryExists(ratchetPath)) {
       throw new Error(
         `${ratchetRelPath} already exists; refusing to overwrite existing limits with --init-baseline.`,
       );
@@ -214,14 +278,14 @@ function loadOrUpdateRatchetConfig(
     const baseline: Record<string, number> = {};
     for (const [relPath, lines] of lineCounts) {
       if (relPath !== selfPath && lines > threshold) {
-        baseline[relPath] = lines;
+        setOwnEntry(baseline, relPath, lines);
       }
     }
     const config: RatchetConfig = { baseline: sortRecord(baseline), exempt: {} };
-    writeRatchetConfig(ratchetPath, config, workspaceRoot);
+    writeRatchetConfig(ratchetPath, config, workspaceRoot, true);
     return { config, baselineUpdated: true };
   }
-  if (!existsSync(ratchetPath)) {
+  if (!pathEntryExists(ratchetPath)) {
     throw new Error(`Missing ${ratchetRelPath}; run with --init-baseline to generate it.`);
   }
   let config = readRatchetConfig(

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -41,6 +42,19 @@ test("expandRustUsePaths handles leading ::, nested braces, self, aliases, and m
     "use ::std::{fs, io::{self, stdin as input_stream}, time::SystemTime};\n",
   );
   assert.deepEqual(paths, ["std::fs", "std::io", "std::io::stdin", "std::time::SystemTime"]);
+  assert.deepEqual(expandRustUsePaths("use::std::fs;\nuse{std::net, std::env};\n"), [
+    "std::fs",
+    "std::net",
+    "std::env",
+  ]);
+  assert.deepEqual(expandRustUsePaths("pub(crate)use std::process;\n"), ["std::process"]);
+  assert.deepEqual(expandRustUsePaths("let r#use = 1; mod::use std::fs;\n"), []);
+  assert.deepEqual(
+    expandRustUsePaths(
+      "fn f<'a>(x: &'a str) -> impl Sized + use<'a> { x } use std::fs::File as r#type;\n",
+    ),
+    ["std::fs::File"],
+  );
   assert.deepEqual(expandRustUsePaths("use " + " ".repeat(5000) + "std::fs"), []);
   assert.deepEqual(expandRustUsePaths("use std::fs" + " ".repeat(5000) + "not_an_alias;"), [
     "std::fsnot_an_alias",
@@ -156,6 +170,52 @@ test("ratchet config rejects symlinks, symlinked parents, existing initBaseline,
         writeRatchetConfig(join(symlinkParent, "ratchet.json"), { baseline: {}, exempt: {} }, root),
       /symlink|regular directory/i,
     );
+
+    const danglingLink = join(root, "tools", "dangling.json");
+    symlinkSync(join(root, "tools", "does-not-exist.json"), danglingLink);
+    assert.throws(
+      () =>
+        evaluateRatchet({
+          ratchetPath: danglingLink,
+          ratchetRelPath: "tools/dangling.json",
+          workspaceRoot: root,
+          threshold: 100,
+          lineCounts: new Map([["src/big.ts", 140]]),
+          initBaseline: true,
+        }),
+      /already exists/,
+    );
+    assert.throws(
+      () =>
+        evaluateRatchet({
+          ratchetPath: danglingLink,
+          ratchetRelPath: "tools/dangling.json",
+          workspaceRoot: root,
+          threshold: 100,
+          lineCounts: new Map([["src/big.ts", 140]]),
+        }),
+      /non-symlink/,
+    );
+
+    const protoPath = join(root, "tools", "proto.json");
+    writeFileSync(protoPath, '{"baseline":{"__proto__":120},"exempt":{}}\n', "utf8");
+    assert.throws(
+      () => readRatchetConfig(protoPath, "tools/proto.json", [], undefined, root),
+      /Invalid baseline key/,
+    );
+
+    if (process.platform !== "win32") {
+      const fifoPath = join(root, "tools", "ratchet.fifo");
+      execFileSync("mkfifo", [fifoPath]);
+      assert.throws(
+        () => readRatchetConfig(fifoPath, "tools/ratchet.fifo", [], undefined, root),
+        /non-symlink/,
+      );
+      assert.throws(
+        () => writeRatchetConfig(fifoPath, { baseline: {}, exempt: {} }, root),
+        /non-symlink/,
+      );
+    }
 
     assert.ok(readFileSync(ratchetPath, "utf8").endsWith("\n"));
   } finally {
