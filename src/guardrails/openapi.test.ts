@@ -137,7 +137,10 @@ test("checkOpenApiGuardrails enforces all failure rules, version gates, and sche
         NullableObject: { type: ["object", "null"], properties: {} },
         AllEmpty: { allOf: [{ description: "a" }, { type: "object" }] },
         UnionWithEmpty: {
-          oneOf: [{ type: "object", properties: { name: { type: "string" } } }, {}],
+          oneOf: [
+            { type: "object", required: ["name"], properties: { name: { type: "string" } } },
+            {},
+          ],
         },
         CycleA: { $ref: "#/components/schemas/CycleB" },
         CycleB: { $ref: "#/components/schemas/CycleA" },
@@ -265,12 +268,7 @@ test("checkOpenApiGuardrails enforces all failure rules, version gates, and sche
   ]) {
     assert.ok(rules.has(expected), `expected rule ${expected} in ${[...rules].join(", ")}`);
   }
-  assert.ok(
-    violations.some(
-      (item) =>
-        item.message.includes('Schema "DefaultOnly"') || item.message.includes('"DefaultOnly"'),
-    ),
-  );
+  assert.ok(violations.some((item) => item.message.includes('"DefaultOnly"')));
   assert.ok(violations.some((item) => item.message.includes('"NullableObject"')));
   assert.ok(violations.some((item) => item.message.includes("must be a string")));
   assert.ok(
@@ -419,7 +417,14 @@ test("checkOpenApiFile enforces exact oneOf matching, trailing-slash rejection, 
             content: {
               "application/json": {
                 schema: {
-                  oneOf: [{ type: "object", properties: { name: { type: "string" } } }, {}],
+                  oneOf: [
+                    {
+                      type: "object",
+                      required: ["name"],
+                      properties: { name: { type: "string" } },
+                    },
+                    {},
+                  ],
                 },
               },
             },
@@ -441,10 +446,33 @@ test("checkOpenApiFile enforces exact oneOf matching, trailing-slash rejection, 
     hits.map((hit) => ({ rule: hit.rule, line: hit.line })),
     [
       { rule: "openapi-empty-request-body", line: 26 },
-      { rule: "openapi-path-prefix", line: 53 },
-      { rule: "openapi-path-segment", line: 53 },
+      { rule: "openapi-path-prefix", line: 56 },
+      { rule: "openapi-path-segment", line: 56 },
     ],
   );
+  const extSpec = JSON.stringify({
+    openapi: "3.1.0",
+    paths: {
+      "/api/v1/feeds/{feed-token}.ics": {
+        get: {
+          parameters: [{ name: "feed-token", in: "path", required: true }],
+          responses: { "200": { description: "ok", content: { "text/calendar": {} } } },
+        },
+      },
+      "/api/v1/avatars/{avatar-id}.webp": {
+        get: {
+          parameters: [{ name: "avatar-id", in: "path", required: true }],
+          responses: { "200": { description: "ok", content: { "image/webp": {} } } },
+        },
+      },
+    },
+  });
+  assert.deepEqual(checkOpenApiFile("api/openapi.json", extSpec, DEFAULT_OPENAPI_CONFIG), []);
+  const extHits = checkOpenApiFile("api/openapi.json", extSpec, {
+    ...DEFAULT_OPENAPI_CONFIG,
+    allowedLeafExtensions: [],
+  });
+  assert.equal(extHits.filter((hit) => hit.rule === "openapi-leaf-extension").length, 2);
   assert.throws(
     () =>
       checkOpenApiFile("api/openapi.json", JSON.stringify(oneOfSpec), {

@@ -202,7 +202,8 @@ export function checkOpenApiFile(
   const requiredPrefixes = asStringList(config.requiredPathPrefixes, "requiredPathPrefixes");
   const exemptPrefixes = asStringList(exempt?.pathPrefixes, "frozenCompatExemptions.pathPrefixes");
   const exts = asStringList(config.allowedLeafExtensions, "allowedLeafExtensions");
-  const effectiveExts = exts.length > 0 ? exts : DEFAULT_ALLOWED_LEAF_EXTENSIONS;
+  const effectiveExts =
+    config.allowedLeafExtensions === undefined ? DEFAULT_ALLOWED_LEAF_EXTENSIONS : exts;
   const ctx: OpenApiCheckContext = {
     filePath,
     doc,
@@ -327,13 +328,14 @@ export function checkOpenApiGuardrails(
   files: readonly TrackedTextFile[],
   config: Readonly<GuardrailOpenApiConfig>,
 ): GuardrailViolation[] {
+  const specGlobs = asStringList(config.specGlobs, "specGlobs");
   const matched = files.filter((file) =>
-    config.specGlobs.some((glob) => posix.matchesGlob(file.path, glob)),
+    specGlobs.some((glob) => posix.matchesGlob(file.path, glob)),
   );
   if (matched.length === 0) {
     return [
       {
-        file: config.specGlobs[0] ?? "openapi.json",
+        file: specGlobs[0] ?? "openapi.json",
         line: 1,
         rule: "openapi-missing-spec",
         message: "No tracked files matched guardrails.openapi.specGlobs.",
