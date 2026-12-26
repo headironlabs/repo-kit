@@ -400,3 +400,57 @@ test("frozenCompatExemptions obey longest-prefix precedence through evaluateCore
     [{ rule: "openapi-action-segment", line: 5 }],
   );
 });
+
+test("checkOpenApiFile enforces exact oneOf matching, trailing-slash rejection, and string-array config guard", () => {
+  const oneOfSpec = {
+    openapi: "3.1.0",
+    paths: {
+      "/api/v1/ambiguous": {
+        post: {
+          requestBody: {
+            content: { "application/json": { schema: { oneOf: [{}, {}] } } },
+          },
+          responses: { "200": { description: "ok" } },
+        },
+      },
+      "/api/v1/single-empty": {
+        post: {
+          requestBody: {
+            content: {
+              "application/json": {
+                schema: {
+                  oneOf: [{ type: "object", properties: { name: { type: "string" } } }, {}],
+                },
+              },
+            },
+          },
+          responses: { "200": { description: "ok" } },
+        },
+      },
+      "/api/v1/": {
+        get: { responses: { "200": { description: "ok" } } },
+      },
+    },
+  };
+  const hits = checkOpenApiFile(
+    "api/openapi.json",
+    JSON.stringify(oneOfSpec, null, 2),
+    DEFAULT_OPENAPI_CONFIG,
+  );
+  assert.deepEqual(
+    hits.map((hit) => ({ rule: hit.rule, line: hit.line })),
+    [
+      { rule: "openapi-empty-request-body", line: 26 },
+      { rule: "openapi-path-prefix", line: 53 },
+      { rule: "openapi-path-segment", line: 53 },
+    ],
+  );
+  assert.throws(
+    () =>
+      checkOpenApiFile("api/openapi.json", JSON.stringify(oneOfSpec), {
+        ...DEFAULT_OPENAPI_CONFIG,
+        frozenCompatExemptions: { pathPrefixes: "/" as unknown as readonly string[] },
+      }),
+    TypeError,
+  );
+});

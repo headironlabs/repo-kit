@@ -254,10 +254,28 @@ function validateLimits(limits: GuardrailLimitsConfig): void {
   }
 }
 
+function assertOptionalStringArray(values: readonly string[] | undefined, label: string): void {
+  if (values === undefined) return;
+  assertValid(Array.isArray(values), `${label} must be an array`);
+  for (const item of values) {
+    assertValid(typeof item === "string" && item.trim().length > 0, `${label} has invalid entry`);
+  }
+}
+
 function validateGuardrails(guardrails: GuardrailsConfig): void {
   validateLimits(guardrails.limits);
   if (guardrails.naming?.bannedTokens !== undefined) {
     assertNonEmptyStrings(guardrails.naming.bannedTokens, "guardrails.naming.bannedTokens");
+  }
+  assertOptionalStringArray(
+    guardrails.naming?.forbiddenRepoTerms,
+    "guardrails.naming.forbiddenRepoTerms",
+  );
+  if (guardrails.naming?.allowlist !== undefined) {
+    assertValid(
+      Array.isArray(guardrails.naming.allowlist),
+      "guardrails.naming.allowlist must be an array",
+    );
   }
   for (const entry of guardrails.naming?.allowlist ?? []) {
     assertSafeRelativePath(entry.pathPrefix, "guardrails.naming.allowlist[].pathPrefix");
@@ -286,21 +304,38 @@ function validateGuardrails(guardrails: GuardrailsConfig): void {
     for (const prefix of guardrails.openapi.requiredPathPrefixes) {
       assertValid(prefix.startsWith("/"), `OpenAPI path prefix must start with /: ${prefix}`);
     }
-    for (const prefix of guardrails.openapi.frozenCompatExemptions?.pathPrefixes ?? []) {
+    const openapi = guardrails.openapi;
+    assertOptionalStringArray(openapi.allowedLeafExtensions, "openapi.allowedLeafExtensions");
+    assertOptionalStringArray(
+      openapi.sameOriginDownloadPathPatterns,
+      "openapi.sameOriginDownloadPathPatterns",
+    );
+    const exempt = openapi.frozenCompatExemptions;
+    if (exempt !== undefined) {
       assertValid(
-        prefix.startsWith("/"),
-        `OpenAPI exempt path prefix must start with /: ${prefix}`,
+        typeof exempt === "object" && exempt !== null && !Array.isArray(exempt),
+        "guardrails.openapi.frozenCompatExemptions must be an object",
       );
-    }
-    if (guardrails.openapi.extraBannedActionSegments !== undefined) {
-      assertNonEmptyStrings(
-        guardrails.openapi.extraBannedActionSegments,
-        "guardrails.openapi.extraBannedActionSegments",
-      );
-      for (const segment of guardrails.openapi.extraBannedActionSegments) {
+      for (const [k, v] of [
+        ["pathPrefixes", exempt.pathPrefixes],
+        ["deprecatedOperationIds", exempt.deprecatedOperationIds],
+        ["emptyRequestBodySchemas", exempt.emptyRequestBodySchemas],
+      ] as const) {
+        assertOptionalStringArray(v, `guardrails.openapi.frozenCompatExemptions.${k}`);
+      }
+      for (const prefix of exempt.pathPrefixes ?? []) {
         assertValid(
-          /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(segment),
-          `OpenAPI banned action segment must be lowercase kebab-case: ${segment}`,
+          prefix.startsWith("/"),
+          `OpenAPI exempt path prefix must start with /: ${prefix}`,
+        );
+      }
+    }
+    if (openapi.extraBannedActionSegments !== undefined) {
+      assertNonEmptyStrings(openapi.extraBannedActionSegments, "openapi.extraBannedActionSegments");
+      for (const seg of openapi.extraBannedActionSegments) {
+        assertValid(
+          /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(seg),
+          `OpenAPI banned action segment must be lowercase kebab-case: ${seg}`,
         );
       }
     }

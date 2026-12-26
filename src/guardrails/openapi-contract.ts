@@ -63,10 +63,8 @@ export interface OpenApiCheckContext {
 interface OperationContext {
   readonly ctx: OpenApiCheckContext;
   readonly route: string;
-  readonly method: string;
   readonly methodUpper: string;
   readonly label: string;
-  readonly line: number;
   readonly isFrozenPath: boolean;
   readonly push: (rule: string, message: string) => void;
 }
@@ -258,6 +256,14 @@ function ownSchemaAcceptsEmptyObject(schema: Record<string, unknown>): boolean {
     return isPlainRecord(val) && Object.keys(val).length > 0;
   };
   if (hasEntries("properties") || hasEntries("patternProperties")) return false;
+  const required = getOwnProp(schema, "required");
+  const minProperties = getOwnProp(schema, "minProperties");
+  if (
+    (Array.isArray(required) && required.length > 0) ||
+    (typeof minProperties === "number" && minProperties > 0)
+  ) {
+    return false;
+  }
   const additional = getOwnProp(schema, "additionalProperties");
   const unevaluated = getOwnProp(schema, "unevaluatedProperties");
   return (
@@ -297,17 +303,18 @@ function schemaAcceptsEmptyObject(
   if (!target || activeObjects.has(target) || isSchemaExempt(op, resolved.refName)) return false;
   const nextActive = new Set(activeObjects);
   nextActive.add(target);
-  const evalList = (key: string, mode: "every" | "some"): boolean => {
+  const evalList = (key: string, mode: "every" | "some" | "one"): boolean => {
     const list = getOwnProp(target, key);
     if (!Array.isArray(list) || list.length === 0) return true;
-    const results = list.map((branch) =>
+    const matches = list.filter((branch) =>
       schemaAcceptsEmptyObject(op, branch, nextActive, visitedRefs, depth + 1),
-    );
-    return mode === "every" ? results.every(Boolean) : results.some(Boolean);
+    ).length;
+    if (mode === "every") return matches === list.length;
+    return mode === "one" ? matches === 1 : matches >= 1;
   };
   const allOfAccepts = evalList("allOf", "every");
   const anyOfAccepts = evalList("anyOf", "some");
-  const oneOfAccepts = evalList("oneOf", "some");
+  const oneOfAccepts = evalList("oneOf", "one");
   return ownSchemaAcceptsEmptyObject(target) && allOfAccepts && anyOfAccepts && oneOfAccepts;
 }
 
@@ -350,6 +357,21 @@ function checkOperationRequestBody(op: OperationContext, rawRequestBody: unknown
   }
 }
 
+function resolveResponse(
+  op: OperationContext,
+  responses: unknown,
+  status: string,
+): { readonly target: Record<string, unknown> | null; readonly failed: boolean } {
+  const raw = isPlainRecord(responses) ? getOwnProp(responses, status) : undefined;
+  const resolved = resolveComponentRef(op.ctx.doc, "responses", raw);
+  if (resolved.unresolvedRef === null) return { target: resolved.target, failed: false };
+  op.push(
+    "openapi-unresolved-ref",
+    `Unresolved response $ref "${resolved.unresolvedRef}" in ${op.label}.`,
+  );
+  return { target: null, failed: true };
+}
+
 export function checkOperationContract(
   ctx: OpenApiCheckContext,
   route: string,
@@ -364,10 +386,8 @@ export function checkOperationContract(
   const op: OperationContext = {
     ctx,
     route,
-    method,
     methodUpper,
     label: `${methodUpper} ${route}`,
-    line: opLine,
     isFrozenPath: parsedRoute.isFrozenPath,
     push: (rule, message) => violations.push({ file: ctx.filePath, line: opLine, rule, message }),
   };
@@ -384,54 +404,37 @@ export function checkOperationContract(
     } else if (method === "get") {
       const expectedMime = KNOWN_LEAF_EXTENSION_MIMES.get(parsedRoute.leafExtension);
       if (expectedMime !== undefined) {
-        const raw200 = isPlainRecord(responses) ? getOwnProp(responses, "200") : undefined;
-        const resp200 = resolveComponentRef(ctx.doc, "responses", raw200);
-        if (resp200.unresolvedRef !== null) {
+        const resp200 = resolveResponse(op, responses, "200");
+        const content = resp200.target ? getOwnProp(resp200.target, "content") : undefined;
+        const ok =
+          isPlainRecord(content) &&
+          Object.keys(content).some((k) => k.split(";")[0]!.trim().toLowerCase() === expectedMime);
+        if (!resp200.failed && !ok) {
           op.push(
-            "openapi-unresolved-ref",
-            `Unresolved response $ref "${resp200.unresolvedRef}" in ${op.label}.`,
+            "openapi-leaf-extension",
+            `Leaf extension ${op.label} must declare "${expectedMime}" in 200 response.`,
           );
-        } else {
-          const content = resp200.target ? getOwnProp(resp200.target, "content") : undefined;
-          const matchesMime =
-            isPlainRecord(content) &&
-            Object.keys(content).some(
-              (key) => key.split(";")[0]!.trim().toLowerCase() === expectedMime,
-            );
-          if (!matchesMime) {
-            op.push(
-              "openapi-leaf-extension",
-              `Leaf extension ${op.label} must declare "${expectedMime}" in 200 response.`,
-            );
-          }
         }
       }
     }
   }
-  const rawRequestBody = getOwnProp(operation, "requestBody");
-  if ((method === "get" || method === "head") && rawRequestBody !== undefined) {
+  const rawBody = getOwnProp(operation, "requestBody");
+  if ((method === "get" || method === "head") && rawBody !== undefined) {
     op.push("openapi-method-hygiene", `${op.label} must not declare a requestBody.`);
-  } else if (method === "delete" && hasQueryParams && rawRequestBody !== undefined) {
+  } else if (method === "delete" && hasQueryParams && rawBody !== undefined) {
     op.push(
       "openapi-method-hygiene",
       `${op.label} must not declare both query parameters and a requestBody.`,
     );
   }
-  if (rawRequestBody !== undefined) checkOperationRequestBody(op, rawRequestBody);
+  if (rawBody !== undefined) checkOperationRequestBody(op, rawBody);
   const isDeprecated = getOwnProp(operation, "deprecated") === true;
-  const opId =
-    typeof getOwnProp(operation, "operationId") === "string"
-      ? (getOwnProp(operation, "operationId") as string)
-      : "";
-  const isExemptDeprecated =
+  const rawOpId = getOwnProp(operation, "operationId");
+  const opId = typeof rawOpId === "string" ? rawOpId : "";
+  const isExemptDep =
     (opId !== "" && ctx.allowedDeprecatedIds.has(opId)) ||
     ctx.allowedDeprecatedIds.has(`${methodUpper} ${route}`);
-  if (
-    (ctx.config.forbidDeprecated ?? true) &&
-    isDeprecated &&
-    !isExemptDeprecated &&
-    !op.isFrozenPath
-  ) {
+  if ((ctx.config.forbidDeprecated ?? true) && isDeprecated && !isExemptDep && !op.isFrozenPath) {
     op.push("openapi-deprecated", `Deprecated operation ${op.label} is forbidden.`);
   }
   if (!isDeprecated && !op.isFrozenPath) {
@@ -449,21 +452,13 @@ export function checkOperationContract(
     !op.isFrozenPath &&
     (hasExpectedUserIdHeader || ctx.downloadPatterns.some((pat) => posix.matchesGlob(route, pat)))
   ) {
-    const raw403 = isPlainRecord(responses) ? getOwnProp(responses, "403") : undefined;
-    const resp403 = resolveComponentRef(ctx.doc, "responses", raw403);
-    if (resp403.unresolvedRef !== null) {
+    const resp403 = resolveResponse(op, responses, "403");
+    const desc = resp403.target ? getOwnProp(resp403.target, "description") : undefined;
+    if (!resp403.failed && (typeof desc !== "string" || !INVALID_ORIGIN_PATTERN.test(desc))) {
       op.push(
-        "openapi-unresolved-ref",
-        `Unresolved response $ref "${resp403.unresolvedRef}" in ${op.label}.`,
+        "openapi-same-origin-download",
+        `Same-origin GET ${op.label} must declare 403 invalid_origin.`,
       );
-    } else {
-      const desc = resp403.target ? getOwnProp(resp403.target, "description") : undefined;
-      if (typeof desc !== "string" || !INVALID_ORIGIN_PATTERN.test(desc)) {
-        op.push(
-          "openapi-same-origin-download",
-          `Same-origin GET ${op.label} must declare 403 invalid_origin.`,
-        );
-      }
     }
   }
 }
