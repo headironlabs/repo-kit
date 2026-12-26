@@ -82,6 +82,7 @@ export function resolveComponentRef(
   ctx: OpenApiCheckContext,
   section: ComponentSection,
   node: unknown,
+  stopAt?: (target: Record<string, unknown>, refName: string) => boolean,
 ): ResolvedRef {
   const allowBool = section === "schemas" && ctx.allowBooleanSchemas;
   if (allowBool && typeof node === "boolean") {
@@ -129,6 +130,7 @@ export function resolveComponentRef(
     }
     lastRefName = joined;
     current = cursor;
+    if (stopAt?.(cursor, joined)) break;
   }
   return {
     target: isPlainRecord(current) ? current : null,

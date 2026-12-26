@@ -96,7 +96,13 @@ test("checkOpenApiFile fails closed when schema evaluation budget is exceeded", 
 test("checkOpenApiFile handles boolean schemas and 3.1+ $ref sibling constraints", () => {
   const spec31 = JSON.stringify({
     openapi: "3.1.0",
-    components: { schemas: { AnyPayload: true, EmptyBase: { type: "object" } } },
+    components: {
+      schemas: {
+        AnyPayload: true,
+        EmptyBase: { type: "object" },
+        RequiredAlias: { $ref: "#/components/schemas/EmptyBase", required: ["id"] },
+      },
+    },
     paths: {
       "/api/v1/inline-true": {
         post: {
@@ -127,6 +133,16 @@ test("checkOpenApiFile handles boolean schemas and 3.1+ $ref sibling constraints
               "application/json": {
                 schema: { $ref: "#/components/schemas/EmptyBase", required: ["id"] },
               },
+            },
+          },
+          responses: { "200": { description: "ok" } },
+        },
+      },
+      "/api/v1/indirect-ref-sibling": {
+        post: {
+          requestBody: {
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/RequiredAlias" } },
             },
           },
           responses: { "200": { description: "ok" } },
@@ -227,6 +243,16 @@ test("checkOpenApiFile evaluates oneOf, metadata keys, and emptyRequestBodySchem
           responses: { "200": { description: "ok" } },
         },
       },
+      "/api/v1/other-legacy": {
+        post: {
+          requestBody: {
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/LegacyInput" } },
+            },
+          },
+          responses: { "200": { description: "ok" } },
+        },
+      },
       "/api/v1/ambiguous": {
         post: {
           requestBody: {
@@ -263,5 +289,61 @@ test("checkOpenApiFile evaluates oneOf, metadata keys, and emptyRequestBodySchem
     ...CONFIG,
     frozenCompatExemptions: { emptyRequestBodySchemas: ["POST /api/v1/legacy LegacyInput"] },
   });
-  assert.equal(scopedExemptHits.length, 3);
+  assert.deepEqual(
+    scopedExemptHits.map((h) => h.message),
+    [
+      'Empty object requestBody schema "DefaultOnly" in POST /api/v1/default.',
+      'Empty object requestBody schema "LegacyInput" in POST /api/v1/other-legacy.',
+      'Empty object requestBody schema "NullableObject" in POST /api/v1/nullable.',
+      'Empty object requestBody schema "SingleEmpty" in POST /api/v1/single-empty.',
+    ],
+  );
+});
+
+test("checkOpenApiFile handles enum, const, not, partial-update DTOs, and dictionary maps", () => {
+  const postBody = (schema: Record<string, unknown>) => ({
+    post: {
+      requestBody: { content: { "application/json": { schema } } },
+      responses: { "200": { description: "ok" } },
+    },
+  });
+  const spec = JSON.stringify({
+    openapi: "3.1.0",
+    paths: {
+      "/api/v1/enum-non-empty": postBody({ type: "object", enum: [{ id: "x" }] }),
+      "/api/v1/const-non-empty": postBody({ type: "object", const: { id: "x" } }),
+      "/api/v1/not-empty-object": postBody({ type: "object", not: { maxProperties: 0 } }),
+      "/api/v1/patch-optional": {
+        patch: {
+          requestBody: {
+            content: {
+              "application/json": {
+                schema: { type: "object", properties: { note: { type: "string" } } },
+              },
+            },
+          },
+          responses: { "200": { description: "ok" } },
+        },
+      },
+      "/api/v1/dictionary-map": postBody({ type: "object", additionalProperties: true }),
+      "/api/v1/enum-empty": postBody({ type: "object", enum: [{}] }),
+      "/api/v1/const-empty": postBody({ const: {} }),
+    },
+  });
+  assert.deepEqual(
+    checkOpenApiFile("api/openapi.json", spec, CONFIG).map((h) => ({
+      rule: h.rule,
+      message: h.message,
+    })),
+    [
+      {
+        rule: "openapi-empty-request-body",
+        message: "Empty object requestBody schema in POST /api/v1/const-empty.",
+      },
+      {
+        rule: "openapi-empty-request-body",
+        message: "Empty object requestBody schema in POST /api/v1/enum-empty.",
+      },
+    ],
+  );
 });
