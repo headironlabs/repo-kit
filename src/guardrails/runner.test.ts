@@ -83,3 +83,33 @@ test("collectTrackedRepositoryFiles rejects invalid UTF-8 tracked filenames fail
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("collectTrackedRepositoryFiles preserves BOM filenames and rejects unsafe backslash paths", () => {
+  if (process.platform === "win32") return;
+  const root = mkdtempSync(join(tmpdir(), "repo-kit-bom-"));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: root });
+    const bomName = "\uFEFFleading-bom.ts";
+    writeFileSync(join(root, bomName), "export const ok = 1;\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: root });
+    const tracked = collectTrackedRepositoryFiles(root);
+    assert.deepEqual(
+      tracked.textFiles.map((file) => file.path),
+      [bomName],
+    );
+
+    const emptyBlob = execFileSync("git", ["hash-object", "-w", "--stdin"], {
+      cwd: root,
+      input: "",
+    })
+      .toString("utf8")
+      .trim();
+    execFileSync("git", ["update-index", "-z", "--index-info"], {
+      cwd: root,
+      input: Buffer.from(`100644 ${emptyBlob}\tdir\\unsafe.ts\0`),
+    });
+    assert.throws(() => collectTrackedRepositoryFiles(root), /Unsafe tracked repository path/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

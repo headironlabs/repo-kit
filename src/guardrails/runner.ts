@@ -85,7 +85,7 @@ export function collectTrackedRepositoryFiles(repoRoot: string): TrackedReposito
     maxBuffer: 64 * 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
   });
-  const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
+  const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const trackedPaths: string[] = [];
   let start = 0;
   while (start < output.length) {
@@ -101,7 +101,9 @@ export function collectTrackedRepositoryFiles(repoRoot: string): TrackedReposito
   const rawFiles: TrackedRawFile[] = [];
   const textFiles: TrackedTextFile[] = [];
   for (const relPath of trackedPaths) {
-    if (!isSafeTrackedRelativePath(relPath)) continue;
+    if (!isSafeTrackedRelativePath(relPath)) {
+      throw new Error(`Unsafe tracked repository path: ${JSON.stringify(relPath)}`);
+    }
     const fullPath = join(resolvedRoot, relPath);
     try {
       assertExistingAncestorDirectories(dirname(fullPath), resolvedRoot);
