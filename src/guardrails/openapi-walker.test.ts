@@ -431,4 +431,26 @@ test("OpenAPI parser enforces file-wide YAML alias, expansion, cycle, and scalar
     findFirstBanned,
   );
   assert.match(dupAliasKeyHit[0]?.message ?? "", /Duplicate YAML key "paths"\./);
+
+  const bigStringMap = [
+    "openapi: 3.1.0",
+    "base: &b",
+    ...Array.from({ length: 2048 }, (_, i) => `  k${i}: "v${i}"`),
+    "copy: *b",
+  ].join("\n");
+  assert.match(
+    checkOpenApiFileNaming({ path: "openapi.yaml", content: bigStringMap }, findFirstBanned)[0]
+      ?.message ?? "",
+    /YAML alias expansion node budget exceeded \(4096\)/,
+  );
+
+  const okIntSeq = [
+    "openapi: 3.1.0",
+    `items: &nums [${Array.from({ length: 4000 }, () => "1").join(", ")}]`,
+    "copy: *nums",
+  ].join("\n");
+  assert.deepEqual(
+    checkOpenApiFileNaming({ path: "openapi.yaml", content: okIntSeq }, findFirstBanned),
+    [],
+  );
 });

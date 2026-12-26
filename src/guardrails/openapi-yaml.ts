@@ -165,12 +165,17 @@ function walkYamlRoot(
     item: unknown,
     path: readonly OpenApiPathSegment[],
     aliasDepth: number,
-  ): void => {
+  ): ParseIssue | null => {
     if (isScalar(item) && typeof item.value === "string") {
+      if (aliasDepth > 0) {
+        const err = overBudget(item);
+        if (err) return err;
+      }
       valueLine.set(encodeOpenApiPath(path), rangeLine(lineCounter, item));
     } else if (item) {
       pending.push({ node: item, path, aliasDepth });
     }
+    return null;
   };
   while (stack.length > 0) {
     const { node, path, aliasDepth } = stack.pop()!;
@@ -178,8 +183,10 @@ function walkYamlRoot(
     const nodeErr = aliasDepth > 0 ? overBudget(node) : null;
     if (nodeErr) return nodeErr;
     if (isAlias(node)) {
-      const aliasErr = overBudget(node);
-      if (aliasErr) return aliasErr;
+      if (aliasDepth === 0) {
+        const aliasErr = overBudget(node);
+        if (aliasErr) return aliasErr;
+      }
       const resolved = aliasTargets.get(node);
       if (!resolved) continue;
       if (isScalar(resolved) && typeof resolved.value === "string") {
@@ -206,18 +213,18 @@ function walkYamlRoot(
         const line = rangeLine(lineCounter, pair.key);
         if (nextPath.length > MAX_OPENAPI_NESTING_DEPTH) return depthExceeded(line);
         keyLine.set(encodeOpenApiPath(nextPath), line);
-        pushOrRecord(pending, pair.value, nextPath, aliasDepth);
+        const valErr = pushOrRecord(pending, pair.value, nextPath, aliasDepth);
+        if (valErr) return valErr;
       }
     } else if (isSeq(node)) {
       for (let i = 0; i < node.items.length; i += 1) {
         const item = node.items[i];
-        const entryErr = aliasDepth > 0 ? overBudget(item) : null;
-        if (entryErr) return entryErr;
         const nextPath = [...path, i];
         if (nextPath.length > MAX_OPENAPI_NESTING_DEPTH) {
           return depthExceeded(rangeLine(lineCounter, item));
         }
-        pushOrRecord(pending, item, nextPath, aliasDepth);
+        const itemErr = pushOrRecord(pending, item, nextPath, aliasDepth);
+        if (itemErr) return itemErr;
       }
     } else if (isScalar(node) && typeof node.value === "string") {
       valueLine.set(encodeOpenApiPath(path), rangeLine(lineCounter, node));
