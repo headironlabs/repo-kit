@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, constants, copyFileSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { constants as osConstants } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -345,5 +346,7 @@ export function runManagedToolCli(argv: readonly string[]): number {
   };
   const run = spawnSync(binaryPath, [...parsed.execArgs], { stdio: "inherit", env });
   if (run.error) throw run.error;
-  return run.status ?? 1;
+  if (run.status !== null) return run.status;
+  if (run.signal !== null) return 128 + (osConstants.signals[run.signal] ?? 1);
+  return 1;
 }

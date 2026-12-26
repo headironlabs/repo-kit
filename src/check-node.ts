@@ -42,7 +42,7 @@ function resolveSafeRelativePath(root: string, relPath: string): string {
   }
   const canonicalTarget = realpathSync(cursor);
   const rel = relative(canonicalRoot, canonicalTarget);
-  if (rel.startsWith("..") || isAbsolute(rel)) {
+  if (rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) {
     throw new Error(`Secondary version file escapes workspace root: ${relPath}`);
   }
   return canonicalTarget;
@@ -133,6 +133,6 @@ if (import.meta.main) {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error(message);
-    process.exit(1);
+    process.exitCode = 1;
   }
 }

@@ -68,7 +68,7 @@ export function assertOutsideForbiddenDirs(installDir: string, root: string, lab
   for (const forbidden of ["target", "node_modules"] as const) {
     const canonicalForbidden = resolveExistingPrefix(join(root, forbidden));
     const rel = relative(canonicalForbidden, canonicalInstall);
-    if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
+    if (rel === "" || (rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel))) {
       throw new Error(`Refusing to install ${label} inside ${forbidden}/ directory: ${installDir}`);
     }
   }

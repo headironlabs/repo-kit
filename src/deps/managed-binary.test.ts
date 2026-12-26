@@ -85,6 +85,11 @@ test("assertOutsideForbiddenDirs rejects target/ and node_modules/ including via
       /node_modules\//,
     );
     assert.throws(
+      () =>
+        assertOutsideForbiddenDirs(join(root, "node_modules", "..sneaky", "bin"), root, "gitleaks"),
+      /node_modules\//,
+    );
+    assert.throws(
       () => assertOutsideForbiddenDirs(join(root, "target-link", "tools"), root, "gitleaks"),
       /target\//,
     );
@@ -203,8 +208,11 @@ test("withInstallLock reclaims stale owner entries from exited processes", () =>
   try {
     const lockDir = join(root, "tool.lock");
     mkdirSync(lockDir, { mode: 0o700 });
-    const deadOwner = join(lockDir, "owner-999999-stale.json");
-    writeFileSync(deadOwner, '{"pid":999999,"token":"stale"}', "utf8");
+    const exited = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+    assert.equal(exited.status, 0);
+    assert.ok(typeof exited.pid === "number" && exited.pid > 0);
+    const deadOwner = join(lockDir, `owner-${exited.pid}-stale.json`);
+    writeFileSync(deadOwner, JSON.stringify({ pid: exited.pid, token: "stale" }), "utf8");
     const past = new Date(Date.now() - 60_000);
     utimesSync(deadOwner, past, past);
 
