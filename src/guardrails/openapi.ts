@@ -2,7 +2,14 @@ import { posix } from "node:path";
 import type { GuardrailOpenApiConfig } from "../config.ts";
 import {
   DEFAULT_ALLOWED_LEAF_EXTENSIONS,
+  MAX_FILE_OPERATIONS,
+  MAX_FILE_VIOLATIONS,
+  MAX_OPERATION_PARAMETERS,
+  MAX_ROUTE_LENGTH,
+  MAX_ROUTE_SEGMENTS,
+  OpenApiBudgetError,
   checkOperationContract,
+  exceedBudget,
   resolveComponentRef,
   type OpenApiCheckContext,
   type ParsedRoute,
@@ -13,6 +20,7 @@ import {
   getOwnProp,
   isPlainRecord,
   parseOpenApiDocument,
+  type OpenApiLineLookup,
 } from "./openapi-walker.ts";
 import { compareViolations, type GuardrailViolation, type TrackedTextFile } from "./scanners.ts";
 
@@ -30,11 +38,7 @@ const STATIC_SEGMENT_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const FROZEN_SEGMENT_PATTERN = /^[A-Za-z0-9_-]+$/;
 const OPENAPI_32_VERSION_PATTERN = /^3\.(?:[2-9]|\d{2,})\./;
 const BASE_PATH_ITEM_KEYS = new Set([
-  "$ref",
-  "summary",
-  "description",
-  "servers",
-  "parameters",
+  ..."$ref summary description servers parameters".split(" "),
   ...OPENAPI_30_HTTP_METHODS,
 ]);
 const OPENAPI_32_PATH_ITEM_KEYS = new Set([
@@ -65,15 +69,25 @@ function matchRoutePrefix(route: string, prefixes: readonly string[]): string | 
   return best;
 }
 
+function singleViolation(
+  file: string,
+  line: number,
+  rule: string,
+  message: string,
+): GuardrailViolation[] {
+  return [{ file, line, rule, message }];
+}
+
 function parseRouteSegments(
   ctx: OpenApiCheckContext,
   route: string,
   routeLine: number,
-  violations: GuardrailViolation[],
 ): ParsedRoute | null {
-  const push = (rule: string, message: string): void => {
-    violations.push({ file: ctx.filePath, line: routeLine, rule, message });
-  };
+  let rawSegments = 0;
+  for (const part of route.split("/")) if (part !== "") rawSegments += 1;
+  if (route.length > MAX_ROUTE_LENGTH || rawSegments > MAX_ROUTE_SEGMENTS)
+    exceedBudget(routeLine, "route segment", MAX_ROUTE_SEGMENTS);
+  const push = (rule: string, message: string): void => ctx.pushAt(routeLine, rule, message);
   if (route.includes("//") || (route.length > 1 && route.endsWith("/"))) {
     push("openapi-path-segment", `Route "${route}" has empty or trailing path segments.`);
   }
@@ -89,6 +103,7 @@ function parseRouteSegments(
   const isFrozenPath =
     exemptPrefix !== null &&
     (requiredPrefix === null || exemptPrefix.length >= requiredPrefix.length);
+  const segLabel = isFrozenPath ? "alphanumeric/underscore/hyphen" : "lowercase kebab-case";
   const matchedPrefix = isFrozenPath ? exemptPrefix : requiredPrefix!;
   const suffix = route.slice(matchedPrefix.length).replace(/^\//, "");
   const segments = suffix === "" ? [] : suffix.split("/");
@@ -126,7 +141,7 @@ function parseRouteSegments(
       if (!inner || inner.includes("{") || inner.includes("}") || !validPattern.test(inner)) {
         push(
           "openapi-path-segment",
-          `Path placeholder "${stem}" in "${route}" must be ${isFrozenPath ? "alphanumeric/underscore/hyphen" : "lowercase kebab-case"}.`,
+          `Path placeholder "${stem}" in "${route}" must be ${segLabel}.`,
         );
       } else if (expectedPathParams.has(inner)) {
         push("openapi-path-segment", `Duplicate path placeholder "{${inner}}" in "${route}".`);
@@ -134,15 +149,122 @@ function parseRouteSegments(
         expectedPathParams.add(inner);
       }
     } else if (!(isFrozenPath ? FROZEN_SEGMENT_PATTERN : STATIC_SEGMENT_PATTERN).test(stem)) {
-      push(
-        "openapi-path-segment",
-        `Static segment "${stem}" in "${route}" must be ${isFrozenPath ? "alphanumeric/underscore/hyphen" : "lowercase kebab-case"}.`,
-      );
+      push("openapi-path-segment", `Static segment "${stem}" in "${route}" must be ${segLabel}.`);
     } else {
       staticSegments.push(stem);
     }
   }
   return { isFrozenPath, expectedPathParams, staticSegments, leafExtension };
+}
+
+function buildOpenApiContext(
+  filePath: string,
+  doc: Record<string, unknown>,
+  config: Readonly<GuardrailOpenApiConfig>,
+  pushAt: (line: number, rule: string, message: string) => void,
+): OpenApiCheckContext {
+  const ex = config.frozenCompatExemptions;
+  const setOf = (v: readonly string[] | undefined, k: string) => new Set(asStringList(v, k));
+  const req = asStringList(config.requiredPathPrefixes, "requiredPathPrefixes");
+  const exPre = asStringList(ex?.pathPrefixes, "frozenCompatExemptions.pathPrefixes");
+  const exts = asStringList(config.allowedLeafExtensions, "allowedLeafExtensions");
+  const effExts =
+    config.allowedLeafExtensions === undefined ? DEFAULT_ALLOWED_LEAF_EXTENSIONS : exts;
+  const extra = asStringList(config.extraBannedActionSegments, "extraBannedActionSegments");
+  const dl = asStringList(config.sameOriginDownloadPathPatterns, "sameOriginDownloadPathPatterns");
+  const dep = setOf(ex?.deprecatedOperationIds, "frozenCompatExemptions.deprecatedOperationIds");
+  const empty = setOf(
+    ex?.emptyRequestBodySchemas,
+    "frozenCompatExemptions.emptyRequestBodySchemas",
+  );
+  return {
+    filePath,
+    doc,
+    config: {
+      ...config,
+      requiredPathPrefixes: req,
+      frozenCompatExemptions: ex && { ...ex, pathPrefixes: exPre },
+    },
+    allowedExts: new Set(effExts.map((ext) => ext.replace(/^\./, "").toLowerCase())),
+    bannedActionSegments: new Set([...BANNED_ACTION_SEGMENTS, ...extra]),
+    allowedDeprecatedIds: dep,
+    allowedEmptySchemas: empty,
+    downloadPatterns: dl,
+    schemaBudget: { count: 0 },
+    pushAt,
+  };
+}
+
+function checkRouteEntry(
+  ctx: OpenApiCheckContext,
+  lines: OpenApiLineLookup,
+  route: string,
+  rawPathItem: unknown,
+  isOpenApi32Plus: boolean,
+  opBudget: { count: number },
+): void {
+  const allowedPathItemKeys = isOpenApi32Plus ? OPENAPI_32_PATH_ITEM_KEYS : BASE_PATH_ITEM_KEYS;
+  const methodsToCheck = isOpenApi32Plus ? OPENAPI_HTTP_METHODS : OPENAPI_30_HTTP_METHODS;
+  const rLine = lines.keyLine.get(encodeOpenApiPath(["paths", route])) ?? 1;
+  const parsedRoute = parseRouteSegments(ctx, route, rLine);
+  if (!isPlainRecord(rawPathItem)) {
+    ctx.pushAt(rLine, "openapi-parse", `Path item for "${route}" must be an object.`);
+    return;
+  }
+  let pathItem = rawPathItem;
+  if (Object.hasOwn(rawPathItem, "$ref")) {
+    const pathItemRef = getOwnProp(rawPathItem, "$ref");
+    if (typeof pathItemRef !== "string") {
+      ctx.pushAt(rLine, "openapi-parse", `Path item $ref in "${route}" must be a string.`);
+      return;
+    }
+    const resolved = resolveComponentRef(ctx.doc, "pathItems", rawPathItem);
+    if (resolved.unresolvedRef !== null || !resolved.target) {
+      ctx.pushAt(
+        rLine,
+        "openapi-unresolved-ref",
+        `Unresolved pathItem $ref "${resolved.unresolvedRef ?? pathItemRef}" in "${route}".`,
+      );
+      return;
+    }
+    pathItem = { ...resolved.target, ...rawPathItem };
+  }
+  const pathItemKeys = Object.keys(pathItem);
+  if (pathItemKeys.length > MAX_OPERATION_PARAMETERS)
+    exceedBudget(rLine, "path-item key", MAX_OPERATION_PARAMETERS);
+  for (const key of pathItemKeys) {
+    if (!key.startsWith("x-") && !allowedPathItemKeys.has(key)) {
+      const keyLine = lines.keyLine.get(encodeOpenApiPath(["paths", route, key])) ?? rLine;
+      ctx.pushAt(keyLine, "openapi-parse", `Unknown path item key "${key}" in "${route}".`);
+    }
+  }
+  if (!parsedRoute) return;
+  const checkOp = (method: string, opPath: readonly string[], rawOp: unknown): void => {
+    const opLine = lines.keyLine.get(encodeOpenApiPath(opPath)) ?? rLine;
+    if ((opBudget.count += 1) > MAX_FILE_OPERATIONS)
+      exceedBudget(opLine, "operation", MAX_FILE_OPERATIONS);
+    if (!isPlainRecord(rawOp))
+      return ctx.pushAt(
+        opLine,
+        "openapi-parse",
+        `Operation ${method.toUpperCase()} "${route}" must be an object.`,
+      );
+    checkOperationContract(ctx, route, method.toLowerCase(), opLine, pathItem, rawOp, parsedRoute);
+  };
+  for (const method of methodsToCheck) {
+    const rawOp = getOwnProp(pathItem, method);
+    if (rawOp !== undefined) checkOp(method, ["paths", route, method], rawOp);
+  }
+  const additional = isOpenApi32Plus ? getOwnProp(pathItem, "additionalOperations") : undefined;
+  if (additional === undefined) return;
+  if (!isPlainRecord(additional)) {
+    ctx.pushAt(rLine, "openapi-parse", `additionalOperations in "${route}" must be an object.`);
+    return;
+  }
+  for (const methodName of Object.keys(additional)) {
+    const opPath = ["paths", route, "additionalOperations", methodName];
+    checkOp(methodName, opPath, getOwnProp(additional, methodName));
+  }
 }
 
 export function checkOpenApiFile(
@@ -151,152 +273,36 @@ export function checkOpenApiFile(
   config: Readonly<GuardrailOpenApiConfig>,
 ): GuardrailViolation[] {
   const { doc, error, errorLine, lines } = parseOpenApiDocument(filePath, content, true);
-  if (error !== null || doc === null) {
-    return [
-      { file: filePath, line: errorLine, rule: "openapi-parse", message: error ?? "Invalid spec." },
-    ];
-  }
+  if (error !== null || doc === null)
+    return singleViolation(filePath, errorLine, "openapi-parse", error ?? "Invalid spec.");
   const paths = getOwnProp(doc, "paths");
   const routeEntries = isPlainRecord(paths)
     ? Object.entries(paths).filter(([key]) => !key.startsWith("x-"))
     : [];
+  const pathsLine = lines.keyLine.get(encodeOpenApiPath(["paths"])) ?? 1;
   if (routeEntries.length === 0) {
-    const pathsLine = lines.keyLine.get(encodeOpenApiPath(["paths"])) ?? 1;
-    return [
-      {
-        file: filePath,
-        line: pathsLine,
-        rule: "openapi-parse",
-        message: 'OpenAPI document must contain a non-empty "paths" object.',
-      },
-    ];
+    const msg = 'OpenAPI document must contain a non-empty "paths" object.';
+    return singleViolation(filePath, pathsLine, "openapi-parse", msg);
   }
   const isOpenApi32Plus = OPENAPI_32_VERSION_PATTERN.test(String(getOwnProp(doc, "openapi") ?? ""));
-  const allowedPathItemKeys = isOpenApi32Plus ? OPENAPI_32_PATH_ITEM_KEYS : BASE_PATH_ITEM_KEYS;
-  const methodsToCheck = isOpenApi32Plus ? OPENAPI_HTTP_METHODS : OPENAPI_30_HTTP_METHODS;
-  const exempt = config.frozenCompatExemptions;
-  const requiredPrefixes = asStringList(config.requiredPathPrefixes, "requiredPathPrefixes");
-  const exemptPrefixes = asStringList(exempt?.pathPrefixes, "frozenCompatExemptions.pathPrefixes");
-  const exts = asStringList(config.allowedLeafExtensions, "allowedLeafExtensions");
-  const effectiveExts =
-    config.allowedLeafExtensions === undefined ? DEFAULT_ALLOWED_LEAF_EXTENSIONS : exts;
-  const ctx: OpenApiCheckContext = {
-    filePath,
-    doc,
-    config: {
-      ...config,
-      requiredPathPrefixes: requiredPrefixes,
-      frozenCompatExemptions:
-        exempt === undefined ? undefined : { ...exempt, pathPrefixes: exemptPrefixes },
-    },
-    allowedExts: new Set(effectiveExts.map((ext) => ext.replace(/^\./, "").toLowerCase())),
-    bannedActionSegments: new Set([
-      ...BANNED_ACTION_SEGMENTS,
-      ...asStringList(config.extraBannedActionSegments, "extraBannedActionSegments"),
-    ]),
-    allowedDeprecatedIds: new Set(
-      asStringList(exempt?.deprecatedOperationIds, "frozenCompatExemptions.deprecatedOperationIds"),
-    ),
-    allowedEmptySchemas: new Set(
-      asStringList(
-        exempt?.emptyRequestBodySchemas,
-        "frozenCompatExemptions.emptyRequestBodySchemas",
-      ),
-    ),
-    downloadPatterns: asStringList(
-      config.sameOriginDownloadPathPatterns,
-      "sameOriginDownloadPathPatterns",
-    ),
-    schemaBudget: { count: 0 },
-  };
   const violations: GuardrailViolation[] = [];
   const pushAt = (line: number, rule: string, message: string): void => {
+    if (violations.length >= MAX_FILE_VIOLATIONS)
+      exceedBudget(line, "diagnostic", MAX_FILE_VIOLATIONS);
     violations.push({ file: filePath, line, rule, message });
   };
-  const checkOp = (
-    route: string,
-    method: string,
-    opPath: readonly string[],
-    fallbackLine: number,
-    pathItem: Record<string, unknown>,
-    rawOp: unknown,
-    parsedRoute: ParsedRoute,
-  ): void => {
-    const opLine = lines.keyLine.get(encodeOpenApiPath(opPath)) ?? fallbackLine;
-    if (!isPlainRecord(rawOp)) {
-      pushAt(
-        opLine,
-        "openapi-parse",
-        `Operation ${method.toUpperCase()} "${route}" must be an object.`,
-      );
-      return;
+  const ctx = buildOpenApiContext(filePath, doc, config, pushAt);
+  const opBudget = { count: 0 };
+  try {
+    if (routeEntries.length > MAX_FILE_OPERATIONS)
+      exceedBudget(pathsLine, "route", MAX_FILE_OPERATIONS);
+    for (const [route, rawPathItem] of routeEntries) {
+      checkRouteEntry(ctx, lines, route, rawPathItem, isOpenApi32Plus, opBudget);
     }
-    checkOperationContract(
-      ctx,
-      route,
-      method.toLowerCase(),
-      opLine,
-      pathItem,
-      rawOp,
-      parsedRoute,
-      violations,
-    );
-  };
-  for (const [route, rawPathItem] of routeEntries) {
-    const rLine = lines.keyLine.get(encodeOpenApiPath(["paths", route])) ?? 1;
-    const parsedRoute = parseRouteSegments(ctx, route, rLine, violations);
-    if (!isPlainRecord(rawPathItem)) {
-      pushAt(rLine, "openapi-parse", `Path item for "${route}" must be an object.`);
-      continue;
-    }
-    let pathItem = rawPathItem;
-    if (Object.hasOwn(rawPathItem, "$ref")) {
-      const pathItemRef = getOwnProp(rawPathItem, "$ref");
-      if (typeof pathItemRef !== "string") {
-        pushAt(rLine, "openapi-parse", `Path item $ref in "${route}" must be a string.`);
-        continue;
-      }
-      const resolved = resolveComponentRef(doc, "pathItems", rawPathItem);
-      if (resolved.unresolvedRef !== null || !resolved.target) {
-        pushAt(
-          rLine,
-          "openapi-unresolved-ref",
-          `Unresolved pathItem $ref "${resolved.unresolvedRef ?? pathItemRef}" in "${route}".`,
-        );
-        continue;
-      }
-      pathItem = { ...resolved.target, ...rawPathItem };
-    }
-    for (const key of Object.keys(pathItem)) {
-      if (!key.startsWith("x-") && !allowedPathItemKeys.has(key)) {
-        const keyLine = lines.keyLine.get(encodeOpenApiPath(["paths", route, key])) ?? rLine;
-        pushAt(keyLine, "openapi-parse", `Unknown path item key "${key}" in "${route}".`);
-      }
-    }
-    if (!parsedRoute) continue;
-    for (const method of methodsToCheck) {
-      const rawOp = getOwnProp(pathItem, method);
-      if (rawOp !== undefined) {
-        checkOp(route, method, ["paths", route, method], rLine, pathItem, rawOp, parsedRoute);
-      }
-    }
-    const additional = isOpenApi32Plus ? getOwnProp(pathItem, "additionalOperations") : undefined;
-    if (additional === undefined) continue;
-    if (!isPlainRecord(additional)) {
-      pushAt(rLine, "openapi-parse", `additionalOperations in "${route}" must be an object.`);
-      continue;
-    }
-    for (const [methodName, rawOp] of Object.entries(additional)) {
-      checkOp(
-        route,
-        methodName,
-        ["paths", route, "additionalOperations", methodName],
-        rLine,
-        pathItem,
-        rawOp,
-        parsedRoute,
-      );
-    }
+  } catch (err) {
+    if (err instanceof OpenApiBudgetError)
+      return singleViolation(filePath, err.line, "openapi-parse", err.message);
+    throw err;
   }
   return violations.sort(compareViolations);
 }
@@ -310,18 +316,17 @@ export function checkOpenApiGuardrails(
     specGlobs.some((glob) => posix.matchesGlob(file.path, glob)),
   );
   if (matched.length === 0) {
-    return [
-      {
-        file: specGlobs[0] ?? "openapi.json",
-        line: 1,
-        rule: "openapi-missing-spec",
-        message: "No tracked files matched guardrails.openapi.specGlobs.",
-      },
-    ];
+    const msg = "No tracked files matched guardrails.openapi.specGlobs.";
+    return singleViolation(specGlobs[0] ?? "openapi.json", 1, "openapi-missing-spec", msg);
   }
   const violations: GuardrailViolation[] = [];
   for (const file of matched) {
-    violations.push(...checkOpenApiFile(file.path, file.content, config));
+    const fileHits = checkOpenApiFile(file.path, file.content, config);
+    if (violations.length + fileHits.length > MAX_FILE_VIOLATIONS) {
+      const msg = `OpenAPI diagnostic budget exceeded (${MAX_FILE_VIOLATIONS}).`;
+      return singleViolation(file.path, 1, "openapi-parse", msg);
+    }
+    violations.push(...fileHits);
   }
   return violations.sort(compareViolations);
 }

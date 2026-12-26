@@ -1,11 +1,27 @@
 import { posix } from "node:path";
 import type { GuardrailOpenApiConfig } from "../config.ts";
 import { MAX_OPENAPI_NESTING_DEPTH, getOwnProp, isPlainRecord } from "./openapi-walker.ts";
-import type { GuardrailViolation } from "./scanners.ts";
 
 export const DEFAULT_ALLOWED_LEAF_EXTENSIONS = ["webp", "png", "jpg", "jpeg", "ics"] as const;
 export const MAX_SCHEMA_EVALUATIONS = 2_048;
 export const MAX_FILE_SCHEMA_EVALUATIONS = 65_536;
+export const MAX_ROUTE_LENGTH = 512;
+export const MAX_ROUTE_SEGMENTS = 64;
+export const MAX_FILE_OPERATIONS = 2_048;
+export const MAX_OPERATION_PARAMETERS = 128;
+export const MAX_FILE_VIOLATIONS = 256;
+
+export class OpenApiBudgetError extends Error {
+  readonly line: number;
+  constructor(line: number, message: string) {
+    super(message);
+    this.line = line;
+  }
+}
+
+export function exceedBudget(line: number, kind: string, limit: number): never {
+  throw new OpenApiBudgetError(line, `OpenAPI ${kind} budget exceeded (${limit}).`);
+}
 
 export const KNOWN_LEAF_EXTENSION_MIMES: ReadonlyMap<string, string> = new Map([
   ["webp", "image/webp"],
@@ -50,12 +66,14 @@ export interface OpenApiCheckContext {
   readonly allowedEmptySchemas: ReadonlySet<string>;
   readonly downloadPatterns: readonly string[];
   readonly schemaBudget: { count: number };
+  readonly pushAt: (line: number, rule: string, message: string) => void;
 }
 interface OperationContext {
   readonly ctx: OpenApiCheckContext;
   readonly route: string;
   readonly methodUpper: string;
   readonly label: string;
+  readonly line: number;
   readonly isFrozenPath: boolean;
   readonly push: (rule: string, message: string) => void;
 }
@@ -81,14 +99,13 @@ export function resolveComponentRef(
 ): ResolvedRef {
   const allowBooleanSchemas =
     section === "schemas" && OPENAPI_31_PLUS_PATTERN.test(String(getOwnProp(doc, "openapi") ?? ""));
-  if (allowBooleanSchemas && typeof node === "boolean") {
-    return { target: null, booleanSchema: node, refName: null, unresolvedRef: null };
-  }
-  const fail = (refName: string | null, unresolvedRef: string): ResolvedRef => ({
+  const fail = (r: string | null, u: string): ResolvedRef => ({
     target: null,
-    refName,
-    unresolvedRef,
+    refName: r,
+    unresolvedRef: u,
   });
+  if (allowBooleanSchemas && typeof node === "boolean")
+    return { target: null, booleanSchema: node, refName: null, unresolvedRef: null };
   let current: unknown = node;
   let lastRefName: string | null = null;
   let hops = 0;
@@ -109,12 +126,12 @@ export function resolveComponentRef(
     const components = getOwnProp(doc, "components");
     let cursor: unknown = isPlainRecord(components) ? getOwnProp(components, section) : undefined;
     for (const tok of decodedTokens) {
-      if (isPlainRecord(cursor)) cursor = getOwnProp(cursor, tok);
-      else if (Array.isArray(cursor) && ARRAY_INDEX_PATTERN.test(tok)) cursor = cursor[Number(tok)];
-      else {
-        cursor = undefined;
-        break;
-      }
+      cursor = isPlainRecord(cursor)
+        ? getOwnProp(cursor, tok)
+        : Array.isArray(cursor) && ARRAY_INDEX_PATTERN.test(tok)
+          ? cursor[Number(tok)]
+          : undefined;
+      if (cursor === undefined) break;
     }
     const joined = decodedTokens.join("/");
     if (!isPlainRecord(cursor)) {
@@ -144,6 +161,8 @@ function validateParameterList(
     op.push("openapi-path-parameter", `Malformed ${levelLabel} parameters list in ${op.label}.`);
     return [];
   }
+  if (listRaw.length > MAX_OPERATION_PARAMETERS)
+    exceedBudget(op.line, "parameter", MAX_OPERATION_PARAMETERS);
   const levelSeen = new Set<string>();
   const valid: ValidatedParameter[] = [];
   for (const rawParam of listRaw) {
@@ -155,13 +174,13 @@ function validateParameterList(
     const param = resolved.target;
     const location = param ? getOwnProp(param, "in") : undefined;
     const name = param ? getOwnProp(param, "name") : undefined;
-    if (
-      !param ||
-      typeof location !== "string" ||
-      !VALID_LOCATIONS.has(location) ||
-      typeof name !== "string" ||
-      !name
-    ) {
+    const validMeta =
+      param &&
+      typeof location === "string" &&
+      VALID_LOCATIONS.has(location) &&
+      typeof name === "string" &&
+      name !== "";
+    if (!validMeta) {
       op.push("openapi-path-parameter", `Malformed parameter definition in ${op.label}.`);
       continue;
     }
@@ -192,45 +211,43 @@ function collectAndValidateParameters(
   const actualPathParams = new Set<string>();
   let hasQueryParams = false;
   let hasExpectedUserIdHeader = false;
+  const flag = (cond: boolean, rule: string, msg: string): void => {
+    if (cond) op.push(rule, msg);
+  };
   for (const { location, name, param } of effective.values()) {
-    if (
+    flag(
       (op.ctx.config.forbidDeprecated ?? true) &&
-      !op.isFrozenPath &&
-      getOwnProp(param, "deprecated") === true
-    ) {
-      op.push(
-        "openapi-deprecated",
-        `Deprecated parameter "${location}:${name}" in ${op.label} is forbidden.`,
-      );
-    }
+        !op.isFrozenPath &&
+        getOwnProp(param, "deprecated") === true,
+      "openapi-deprecated",
+      `Deprecated parameter "${location}:${name}" in ${op.label} is forbidden.`,
+    );
     if (location === "path") {
       actualPathParams.add(name);
-      if (getOwnProp(param, "required") !== true) {
-        op.push(
-          "openapi-path-parameter",
-          `Path parameter "${name}" in ${op.label} must declare required: true.`,
-        );
-      }
+      flag(
+        getOwnProp(param, "required") !== true,
+        "openapi-path-parameter",
+        `Path parameter "${name}" in ${op.label} must declare required: true.`,
+      );
     } else if (location === "query") {
       hasQueryParams = true;
-      if (!op.isFrozenPath && !QUERY_PARAM_PATTERN.test(name)) {
-        op.push(
-          "openapi-query-case",
-          `Query parameter "${name}" in ${op.label} must be lowercase kebab-case.`,
-        );
-      }
+      flag(
+        !op.isFrozenPath && !QUERY_PARAM_PATTERN.test(name),
+        "openapi-query-case",
+        `Query parameter "${name}" in ${op.label} must be lowercase kebab-case.`,
+      );
     } else if (location === "header" && name.toLowerCase() === "expected-user-id") {
       hasExpectedUserIdHeader = true;
     }
   }
-  const missing = [...expectedPathParams].filter((name) => !actualPathParams.has(name));
-  const extra = [...actualPathParams].filter((name) => !expectedPathParams.has(name));
-  if (missing.length > 0 || extra.length > 0) {
-    op.push(
-      "openapi-path-parameter",
-      `Path placeholders and parameters[in=path] mismatch for ${op.label} (route: "${op.route}").`,
-    );
-  }
+  const hasMismatch =
+    expectedPathParams.size !== actualPathParams.size ||
+    [...expectedPathParams].some((n) => !actualPathParams.has(n));
+  flag(
+    hasMismatch,
+    "openapi-path-parameter",
+    `Path placeholders and parameters[in=path] mismatch for ${op.label} (route: "${op.route}").`,
+  );
   return { hasQueryParams, hasExpectedUserIdHeader };
 }
 
@@ -240,14 +257,16 @@ function ownSchemaAcceptsEmptyObject(schema: Record<string, unknown>): boolean {
   );
   if (nonMetaKeys.length === 0) return true;
   const schemaType = getOwnProp(schema, "type");
+  const hasObjectKey = [
+    "properties",
+    "additionalProperties",
+    "patternProperties",
+    "unevaluatedProperties",
+  ].some((k) => Object.hasOwn(schema, k));
   const isObjectLike =
     schemaType === "object" ||
     (Array.isArray(schemaType) && schemaType.includes("object")) ||
-    (schemaType === undefined &&
-      (Object.hasOwn(schema, "properties") ||
-        Object.hasOwn(schema, "additionalProperties") ||
-        Object.hasOwn(schema, "patternProperties") ||
-        Object.hasOwn(schema, "unevaluatedProperties")));
+    (schemaType === undefined && hasObjectKey);
   if (!isObjectLike) return false;
   const hasEntries = (field: string): boolean => {
     const val = getOwnProp(schema, field);
@@ -284,17 +303,13 @@ function evalSchemaNode(
   if (state.aborted) return done(false, true);
   state.evaluations += 1;
   op.ctx.schemaBudget.count += 1;
-  if (
-    state.evaluations > MAX_SCHEMA_EVALUATIONS ||
-    op.ctx.schemaBudget.count > MAX_FILE_SCHEMA_EVALUATIONS
-  ) {
+  if (op.ctx.schemaBudget.count > MAX_FILE_SCHEMA_EVALUATIONS)
+    exceedBudget(op.line, "file schema evaluation", MAX_FILE_SCHEMA_EVALUATIONS);
+  if (state.evaluations > MAX_SCHEMA_EVALUATIONS || depth > MAX_OPENAPI_NESTING_DEPTH) {
     state.aborted = true;
-    op.push("openapi-parse", `Schema evaluation budget exceeded in ${op.label}.`);
-    return done(false, true);
-  }
-  if (depth > MAX_OPENAPI_NESTING_DEPTH) {
-    state.aborted = true;
-    op.push("openapi-parse", `Schema nesting depth exceeded in ${op.label}.`);
+    const reason =
+      state.evaluations > MAX_SCHEMA_EVALUATIONS ? "evaluation budget" : "nesting depth";
+    op.push("openapi-parse", `Schema ${reason} exceeded in ${op.label}.`);
     return done(false, true);
   }
   const resolved = resolveComponentRef(op.ctx.doc, "schemas", node);
@@ -354,6 +369,8 @@ function checkOperationRequestBody(op: OperationContext, rawRequestBody: unknown
   const mediaEntries = isPlainRecord(content)
     ? Object.entries(content).filter(([key]) => !key.startsWith("x-"))
     : [];
+  if (mediaEntries.length > MAX_OPERATION_PARAMETERS)
+    exceedBudget(op.line, "media-type", MAX_OPERATION_PARAMETERS);
   if (mediaEntries.length === 0) {
     op.push("openapi-empty-request-body", `requestBody in ${op.label} must declare media content.`);
     return;
@@ -408,7 +425,6 @@ export function checkOperationContract(
   pathItem: Record<string, unknown>,
   operation: Record<string, unknown>,
   parsedRoute: ParsedRoute,
-  violations: GuardrailViolation[],
 ): void {
   const methodUpper = method.toUpperCase();
   const op: OperationContext = {
@@ -416,8 +432,9 @@ export function checkOperationContract(
     route,
     methodUpper,
     label: `${methodUpper} ${route}`,
+    line: opLine,
     isFrozenPath: parsedRoute.isFrozenPath,
-    push: (rule, message) => violations.push({ file: ctx.filePath, line: opLine, rule, message }),
+    push: (rule, message) => ctx.pushAt(opLine, rule, message),
   };
   const { hasQueryParams, hasExpectedUserIdHeader } = collectAndValidateParameters(
     op,
@@ -427,9 +444,9 @@ export function checkOperationContract(
   );
   const responses = getOwnProp(operation, "responses");
   if (parsedRoute.leafExtension !== null) {
-    if (method !== "get" && method !== "head") {
+    if (method !== "get" && method !== "head")
       op.push("openapi-leaf-extension", `Leaf extension route ${op.label} must be GET or HEAD.`);
-    } else if (method === "get") {
+    else if (method === "get") {
       const expectedMime = KNOWN_LEAF_EXTENSION_MIMES.get(parsedRoute.leafExtension);
       if (expectedMime !== undefined) {
         const resp200 = resolveResponse(op, responses, "200");
@@ -437,24 +454,22 @@ export function checkOperationContract(
         const ok =
           isPlainRecord(content) &&
           Object.keys(content).some((k) => k.split(";")[0]!.trim().toLowerCase() === expectedMime);
-        if (!resp200.failed && !ok) {
+        if (!resp200.failed && !ok)
           op.push(
             "openapi-leaf-extension",
             `Leaf extension ${op.label} must declare "${expectedMime}" in 200 response.`,
           );
-        }
       }
     }
   }
   const rawBody = getOwnProp(operation, "requestBody");
-  if ((method === "get" || method === "head") && rawBody !== undefined) {
+  if ((method === "get" || method === "head") && rawBody !== undefined)
     op.push("openapi-method-hygiene", `${op.label} must not declare a requestBody.`);
-  } else if (method === "delete" && hasQueryParams && rawBody !== undefined) {
+  else if (method === "delete" && hasQueryParams && rawBody !== undefined)
     op.push(
       "openapi-method-hygiene",
       `${op.label} must not declare both query parameters and a requestBody.`,
     );
-  }
   if (rawBody !== undefined) checkOperationRequestBody(op, rawBody);
   const isDeprecated = getOwnProp(operation, "deprecated") === true;
   const rawOpId = getOwnProp(operation, "operationId");
@@ -462,31 +477,24 @@ export function checkOperationContract(
   const isExemptDep =
     (opId !== "" && ctx.allowedDeprecatedIds.has(opId)) ||
     ctx.allowedDeprecatedIds.has(`${methodUpper} ${route}`);
-  if ((ctx.config.forbidDeprecated ?? true) && isDeprecated && !isExemptDep && !op.isFrozenPath) {
+  if ((ctx.config.forbidDeprecated ?? true) && isDeprecated && !isExemptDep && !op.isFrozenPath)
     op.push("openapi-deprecated", `Deprecated operation ${op.label} is forbidden.`);
-  }
-  if (!isDeprecated && !op.isFrozenPath) {
-    for (const seg of parsedRoute.staticSegments) {
-      if (ctx.bannedActionSegments.has(seg)) {
+  if (!isDeprecated && !op.isFrozenPath)
+    for (const seg of parsedRoute.staticSegments)
+      if (ctx.bannedActionSegments.has(seg))
         op.push(
           "openapi-action-segment",
           `Action-verb segment "${seg}" is forbidden in ${op.label}.`,
         );
-      }
-    }
-  }
-  if (
-    method === "get" &&
-    !op.isFrozenPath &&
-    (hasExpectedUserIdHeader || ctx.downloadPatterns.some((pat) => posix.matchesGlob(route, pat)))
-  ) {
+  const isDownload =
+    hasExpectedUserIdHeader || ctx.downloadPatterns.some((pat) => posix.matchesGlob(route, pat));
+  if (method === "get" && !op.isFrozenPath && isDownload) {
     const resp403 = resolveResponse(op, responses, "403");
     const desc = resp403.target ? getOwnProp(resp403.target, "description") : undefined;
-    if (!resp403.failed && (typeof desc !== "string" || !INVALID_ORIGIN_PATTERN.test(desc))) {
+    if (!resp403.failed && (typeof desc !== "string" || !INVALID_ORIGIN_PATTERN.test(desc)))
       op.push(
         "openapi-same-origin-download",
         `Same-origin GET ${op.label} must declare 403 invalid_origin.`,
       );
-    }
   }
 }

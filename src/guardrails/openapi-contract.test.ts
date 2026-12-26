@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { GuardrailOpenApiConfig } from "../config.ts";
-import { MAX_SCHEMA_EVALUATIONS, checkOpenApiFile } from "./index.ts";
+import { checkOpenApiFile } from "./index.ts";
+import { MAX_FILE_OPERATIONS, MAX_SCHEMA_EVALUATIONS } from "./openapi-contract.ts";
 
 const CONFIG: GuardrailOpenApiConfig = {
   specGlobs: ["api/openapi*.json"],
@@ -179,4 +180,35 @@ test("checkOpenApiFile rejects boolean requestBody schemas in OpenAPI 3.0.x", ()
       'openapi-unresolved-ref: Unresolved schema $ref "#/components/schemas/NeverPayload" in POST /api/v1/ref-false.',
     ],
   );
+});
+
+test("checkOpenApiFile bounds route segments, diagnostics, and total operations", () => {
+  const build32Spec = (route: string, count: number): string => {
+    const additionalOperations: Record<string, unknown> = {};
+    for (let i = 0; i < count; i += 1) {
+      additionalOperations[`OP${i}`] = { responses: { "200": { description: "ok" } } };
+    }
+    return JSON.stringify({ openapi: "3.2.0", paths: { [route]: { additionalOperations } } });
+  };
+
+  const hugeRoute = `/api/v1/${Array.from({ length: 400 }, () => "create").join("/")}`;
+  const hugeHits = checkOpenApiFile("api/openapi.json", build32Spec(hugeRoute, 400), CONFIG);
+  assert.equal(hugeHits.length, 1);
+  assert.equal(hugeHits[0]?.rule, "openapi-parse");
+  assert.match(hugeHits[0]?.message ?? "", /route segment budget exceeded/);
+
+  const ampRoute = `/api/v1/${Array.from({ length: 50 }, () => "create").join("/")}`;
+  const ampHits = checkOpenApiFile("api/openapi.json", build32Spec(ampRoute, 20), CONFIG);
+  assert.equal(ampHits.length, 1);
+  assert.equal(ampHits[0]?.rule, "openapi-parse");
+  assert.match(ampHits[0]?.message ?? "", /diagnostic budget exceeded/);
+
+  const opHits = checkOpenApiFile(
+    "api/openapi.json",
+    build32Spec("/api/v1/items", MAX_FILE_OPERATIONS + 5),
+    CONFIG,
+  );
+  assert.equal(opHits.length, 1);
+  assert.equal(opHits[0]?.rule, "openapi-parse");
+  assert.match(opHits[0]?.message ?? "", /operation budget exceeded/);
 });
