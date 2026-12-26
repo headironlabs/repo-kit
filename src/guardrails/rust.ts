@@ -51,7 +51,9 @@ const VERB_MODULE_PREFIXES = new Set([
 const RUST_SRC_PATH_PATTERN = /^(?:(?:packages|crates|apps)\/[^/]+\/)?src\/(.+)\.rs$/;
 
 function isRustTestFile(filePath: string): boolean {
-  return /(?:^|\/)tests\/.+\.rs$/.test(filePath) || /(?:^|\/)tests\.rs$/.test(filePath);
+  if (!filePath.endsWith(".rs")) return false;
+  const parts = filePath.split("/");
+  return parts.at(-1) === "tests.rs" || parts.slice(0, -1).includes("tests");
 }
 
 function scanRustAttributes(
@@ -86,6 +88,43 @@ function scanRustAttributes(
   return attrs;
 }
 
+function splitTopLevelArgs(input: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < input.length; index += 1) {
+    const ch = input[index]!;
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      parts.push(input.slice(start, index).trim());
+      start = index + 1;
+    }
+  }
+  const tail = input.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function parseCfgAttr(body: string): { predicate: string; attrs: string[] } | null {
+  const match = /^cfg_attr\s*\(/.exec(body);
+  if (!match || !body.endsWith(")")) return null;
+  const parts = splitTopLevelArgs(body.slice(match[0].length, -1));
+  if (parts.length < 2) return null;
+  return { predicate: parts[0]!, attrs: parts.slice(1) };
+}
+
+function isTestOnlyCfgPredicate(predicate: string): boolean {
+  const trimmed = predicate.trim();
+  if (trimmed === "test") return true;
+  const allMatch = /^all\s*\(/.exec(trimmed);
+  if (allMatch && trimmed.endsWith(")")) {
+    const args = splitTopLevelArgs(trimmed.slice(allMatch[0].length, -1));
+    return args.some((arg) => isTestOnlyCfgPredicate(arg));
+  }
+  return false;
+}
+
 function checkRustSourceLayoutDirectives(
   file: TrackedTextFile,
   stripped: string,
@@ -93,8 +132,13 @@ function checkRustSourceLayoutDirectives(
 ): void {
   const attrs = scanRustAttributes(stripped);
   const cfgSpans = findInlineCfgTestSpans(stripped);
-  for (const attr of attrs) {
-    if (/^path\s*=/.test(attr.body)) {
+  for (let index = 0; index < attrs.length; index += 1) {
+    const attr = attrs[index]!;
+    const cfgAttr = parseCfgAttr(attr.body);
+    const hasPath =
+      /^path\s*=/.test(attr.body) ||
+      (cfgAttr?.attrs.some((item) => /^path\s*=/.test(item)) ?? false);
+    if (hasPath) {
       violations.push({
         file: file.path,
         line: lineNumberAt(stripped, attr.start),
@@ -104,14 +148,13 @@ function checkRustSourceLayoutDirectives(
     }
     if (/^cfg\s*\(\s*test\s*\)$/.test(attr.body)) {
       let cursor = attr.end;
+      let nextIdx = index + 1;
       while (cursor < stripped.length) {
         while (cursor < stripped.length && /\s/.test(stripped[cursor]!)) cursor += 1;
-        if (stripped[cursor] === "#") {
-          const nested = attrs.find((candidate) => candidate.start === cursor);
-          if (nested) {
-            cursor = nested.end;
-            continue;
-          }
+        if (nextIdx < attrs.length && attrs[nextIdx]!.start === cursor) {
+          cursor = attrs[nextIdx]!.end;
+          nextIdx += 1;
+          continue;
         }
         break;
       }
@@ -146,7 +189,6 @@ export function checkRustModuleLayout(files: readonly TrackedTextFile[]): Guardr
   const violations: GuardrailViolation[] = [];
   const srcDirs = new Map<string, string[]>();
   const allSrcPaths = new Set<string>();
-
   for (const file of files) {
     if (!file.path.endsWith(".rs")) continue;
     const match = RUST_SRC_PATH_PATTERN.exec(file.path);
@@ -198,7 +240,6 @@ export function checkRustModuleLayout(files: readonly TrackedTextFile[]): Guardr
     }
     checkRustSourceLayoutDirectives(file, stripRustCommentsAndStrings(file.content), violations);
   }
-
   for (const [dir, dirFiles] of srcDirs) {
     const prefixGroups = new Map<string, string[]>();
     for (const filePath of dirFiles) {
@@ -245,27 +286,25 @@ export function checkRustTooManyLinesAllow(
     const cfgSpans = findInlineCfgTestSpans(stripped);
     for (const attr of scanRustAttributes(stripped)) {
       if (isOffsetInSpans(attr.start, cfgSpans)) continue;
-      let allowArgs: string | null = null;
-      if (attr.body.startsWith("allow(") && attr.body.endsWith(")")) {
-        allowArgs = attr.body.slice("allow(".length, -1);
-      } else if (attr.body.startsWith("cfg_attr(") && attr.body.endsWith(")")) {
-        const inner = attr.body.slice("cfg_attr(".length, -1);
-        const commaIndex = inner.indexOf(",");
-        if (commaIndex !== -1) {
-          const predicate = inner.slice(0, commaIndex).trim();
-          const rest = inner.slice(commaIndex + 1).trim();
-          if (predicate !== "test" && rest.includes("allow(")) {
-            allowArgs = rest;
-          }
+      const cfgAttr = parseCfgAttr(attr.body);
+      const candidates = cfgAttr
+        ? isTestOnlyCfgPredicate(cfgAttr.predicate)
+          ? []
+          : cfgAttr.attrs
+        : [attr.body];
+      for (const candidate of candidates) {
+        const allowMatch = /^allow\s*\(/.exec(candidate);
+        if (!allowMatch || !candidate.endsWith(")")) continue;
+        const allowArgs = candidate.slice(allowMatch[0].length, -1);
+        if (/\bclippy::too_many_lines\b/.test(allowArgs)) {
+          violations.push({
+            file: file.path,
+            line: lineNumberAt(stripped, attr.start),
+            rule: "rust-allow-too-many-lines",
+            message: "Forbids production #[allow(clippy::too_many_lines)].",
+          });
+          break;
         }
-      }
-      if (allowArgs !== null && /\bclippy::too_many_lines\b/.test(allowArgs)) {
-        violations.push({
-          file: file.path,
-          line: lineNumberAt(stripped, attr.start),
-          rule: "rust-allow-too-many-lines",
-          message: "Forbids production #[allow(clippy::too_many_lines)].",
-        });
       }
     }
   }

@@ -54,11 +54,11 @@ export const FORBIDDEN_IO_CRATES: ReadonlySet<string> = new Set([
 ]);
 
 const FORBIDDEN_LEAF_REFERENCES: readonly RegExp[] = [
-  /\bstd::fs\b/,
-  /\bstd::net\b/,
-  /\bstd::process\b/,
-  /\bstd::env\b/,
-  /\bstd::thread\b/,
+  /\b(?:std|core)::fs\b/,
+  /\b(?:std|core)::net\b/,
+  /\b(?:std|core)::process\b/,
+  /\b(?:std|core)::env\b/,
+  /\b(?:std|core)::thread\b/,
   /\b(?:std::)?io::(?:stdin|stdout|stderr)\b/,
   /\b(?:print|println|eprint|eprintln|dbg)\s*!/,
   /\bSystemTime::now\b/,
@@ -72,28 +72,45 @@ const FORBIDDEN_LEAF_USE_PATTERNS: readonly RegExp[] = [
 ];
 
 function stripTomlComment(rawLine: string): string {
-  let inQuotes = false;
+  let quote: '"' | "'" | null = null;
   for (let index = 0; index < rawLine.length; index += 1) {
     const ch = rawLine[index]!;
-    if (ch === "\\" && inQuotes) {
+    if (ch === "\\" && quote === '"') {
       index += 1;
       continue;
     }
-    if (ch === '"') inQuotes = !inQuotes;
-    else if (ch === "#" && !inQuotes) return rawLine.slice(0, index).trim();
+    if (quote === null && (ch === '"' || ch === "'")) quote = ch;
+    else if (ch === quote) quote = null;
+    else if (ch === "#" && quote === null) return rawLine.slice(0, index).trim();
   }
   return rawLine.trim();
 }
 
-function classifyDependencySection(section: string): {
-  readonly isRuntime: boolean;
-  readonly subdepAlias: string | null;
-} {
+function matchTomlKeyString(line: string, key: string): string | null {
+  const match = new RegExp(`(?:^|[,{\\s])${key}\\s*=\\s*(?:"([^"]+)"|'([^']+)')`).exec(line);
+  return match?.[1] ?? match?.[2] ?? null;
+}
+
+function classifyDepSection(
+  section: string,
+  workspaceMode: boolean,
+): { readonly isRuntime: boolean; readonly subdepAlias: string | null } {
   let tail = section;
+  if (workspaceMode) {
+    if (section === "workspace.dependencies") return { isRuntime: true, subdepAlias: null };
+    if (section.startsWith("workspace.dependencies.")) {
+      const alias = section.slice("workspace.dependencies.".length);
+      return /^[A-Za-z0-9_-]+$/.test(alias)
+        ? { isRuntime: true, subdepAlias: alias }
+        : { isRuntime: false, subdepAlias: null };
+    }
+    return { isRuntime: false, subdepAlias: null };
+  }
   if (section.startsWith("target.")) {
-    const depIdx = section.lastIndexOf(".dependencies");
-    const buildIdx = section.lastIndexOf(".build-dependencies");
-    const idx = Math.max(depIdx, buildIdx);
+    const idx = Math.max(
+      section.lastIndexOf(".dependencies"),
+      section.lastIndexOf(".build-dependencies"),
+    );
     if (idx === -1) return { isRuntime: false, subdepAlias: null };
     tail = section.slice(idx + 1);
   }
@@ -103,18 +120,17 @@ function classifyDependencySection(section: string): {
   for (const prefix of ["dependencies.", "build-dependencies."] as const) {
     if (tail.startsWith(prefix)) {
       const alias = tail.slice(prefix.length);
-      if (/^[A-Za-z0-9_-]+$/.test(alias)) {
-        return { isRuntime: true, subdepAlias: alias };
-      }
+      if (/^[A-Za-z0-9_-]+$/.test(alias)) return { isRuntime: true, subdepAlias: alias };
     }
   }
   return { isRuntime: false, subdepAlias: null };
 }
 
-export function parseCargoPackageAndDeps(toml: string): {
-  readonly name: string | null;
-  readonly dependencies: string[];
-} {
+function parseDepTable(
+  toml: string,
+  workspaceMode: boolean,
+  workspaceAliases?: ReadonlyMap<string, string>,
+): { readonly name: string | null; readonly aliasMap: Map<string, string> } {
   let section = "";
   let name: string | null = null;
   let activeSubdepAlias: string | null = null;
@@ -125,37 +141,57 @@ export function parseCargoPackageAndDeps(toml: string): {
     if (!line) continue;
     if (line.startsWith("[") && line.endsWith("]") && !line.startsWith("[[")) {
       section = line.slice(1, -1).trim();
-      const classified = classifyDependencySection(section);
+      const classified = classifyDepSection(section, workspaceMode);
       isRuntime = classified.isRuntime;
       activeSubdepAlias = classified.subdepAlias;
       if (activeSubdepAlias && !resolved.has(activeSubdepAlias)) {
-        resolved.set(activeSubdepAlias, activeSubdepAlias);
+        resolved.set(
+          activeSubdepAlias,
+          workspaceAliases?.get(activeSubdepAlias) ?? activeSubdepAlias,
+        );
       }
       continue;
     }
-    if (section === "package" && name === null) {
-      const nameMatch = /^name\s*=\s*"([^"]+)"/.exec(line);
-      if (nameMatch?.[1]) name = nameMatch[1];
+    if (!workspaceMode && section === "package" && name === null) {
+      name = matchTomlKeyString(line, "name");
       continue;
     }
     if (activeSubdepAlias) {
-      const pkgMatch = /^package\s*=\s*"([^"]+)"/.exec(line);
-      if (pkgMatch?.[1]) resolved.set(activeSubdepAlias, pkgMatch[1]);
+      const pkg = matchTomlKeyString(line, "package");
+      if (pkg) resolved.set(activeSubdepAlias, pkg);
+      else if (/^workspace\s*=\s*true\b/.test(line) && workspaceAliases?.has(activeSubdepAlias)) {
+        resolved.set(activeSubdepAlias, workspaceAliases.get(activeSubdepAlias)!);
+      }
       continue;
     }
     if (!isRuntime) continue;
-    const dottedPkg = /^([A-Za-z0-9_-]+)\.package\s*=\s*"([^"]+)"/.exec(line);
-    if (dottedPkg?.[1] && dottedPkg[2]) {
-      resolved.set(dottedPkg[1], dottedPkg[2]);
+    const dottedPkg = /^([A-Za-z0-9_-]+)\.package\s*=\s*(?:"([^"]+)"|'([^']+)')/.exec(line);
+    if (dottedPkg?.[1] && (dottedPkg[2] || dottedPkg[3])) {
+      resolved.set(dottedPkg[1], (dottedPkg[2] ?? dottedPkg[3])!);
       continue;
     }
     const keyMatch = /^([A-Za-z0-9_-]+)(?:\.workspace)?\s*=/.exec(line);
     if (!keyMatch?.[1]) continue;
     const alias = keyMatch[1];
-    const inlinePkg = /\bpackage\s*=\s*"([^"]+)"/.exec(line)?.[1];
-    resolved.set(alias, inlinePkg ?? resolved.get(alias) ?? alias);
+    const inlinePkg = matchTomlKeyString(line, "package");
+    const isWorkspaceRef =
+      /\.workspace\s*=\s*true\b/.test(line) || /\bworkspace\s*=\s*true\b/.test(line);
+    const fallback = isWorkspaceRef ? (workspaceAliases?.get(alias) ?? alias) : alias;
+    resolved.set(alias, inlinePkg ?? resolved.get(alias) ?? fallback);
   }
-  return { name, dependencies: [...new Set(resolved.values())] };
+  return { name, aliasMap: resolved };
+}
+
+export function parseWorkspaceDependencies(toml: string): Map<string, string> {
+  return parseDepTable(toml, true).aliasMap;
+}
+
+export function parseCargoPackageAndDeps(
+  toml: string,
+  workspaceAliases?: ReadonlyMap<string, string>,
+): { readonly name: string | null; readonly dependencies: string[] } {
+  const parsed = parseDepTable(toml, false, workspaceAliases);
+  return { name: parsed.name, dependencies: [...new Set(parsed.aliasMap.values())] };
 }
 
 export function parseCargoLockPackages(lockContent: string): string[] {
@@ -173,14 +209,47 @@ export function parseCargoLockPackages(lockContent: string): string[] {
       continue;
     }
     if (inPackage) {
-      const match = /^name\s*=\s*"([^"]+)"/.exec(line);
-      if (match?.[1]) {
-        packages.push(match[1]);
+      const pkgName = matchTomlKeyString(line, "name");
+      if (pkgName) {
+        packages.push(pkgName);
         inPackage = false;
       }
     }
   }
   return packages;
+}
+
+function collectStdCrateAliases(stripped: string): Map<string, string> {
+  const aliases = new Map<string, string>();
+  for (const match of stripped.matchAll(
+    /\b(?:use|extern\s+crate)\s+(?:::)?(std|core)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g,
+  )) {
+    aliases.set(match[2]!, match[1]!);
+  }
+  return aliases;
+}
+
+function findImportLine(stripped: string, usePath: string): number {
+  const leaf = usePath.split("::").at(-1) ?? usePath;
+  let cursor = 0;
+  while (cursor < stripped.length) {
+    const useIndex = stripped.indexOf("use", cursor);
+    if (useIndex === -1) break;
+    const prev = stripped[useIndex - 1];
+    if (prev !== undefined && /[A-Za-z0-9_:]/.test(prev)) {
+      cursor = useIndex + 3;
+      continue;
+    }
+    const semiIndex = stripped.indexOf(";", useIndex + 3);
+    if (semiIndex === -1) break;
+    const stmt = stripped.slice(useIndex + 3, semiIndex);
+    const leafIdx = stmt.indexOf(leaf);
+    if (leafIdx !== -1) {
+      return lineNumberAt(stripped, useIndex + 3 + leafIdx);
+    }
+    cursor = semiIndex + 1;
+  }
+  return 1;
 }
 
 function checkZeroIoLeafSources(
@@ -192,6 +261,7 @@ function checkZeroIoLeafSources(
   for (const file of files) {
     if (!file.path.startsWith(srcPrefix) || !file.path.endsWith(".rs")) continue;
     const stripped = stripRustCommentsAndStrings(file.content);
+    const aliases = collectStdCrateAliases(stripped);
     for (const pattern of FORBIDDEN_LEAF_REFERENCES) {
       const hit = pattern.exec(stripped);
       if (hit) {
@@ -203,13 +273,30 @@ function checkZeroIoLeafSources(
         });
       }
     }
-    for (const usePath of expandRustUsePaths(stripped)) {
-      if (FORBIDDEN_LEAF_USE_PATTERNS.some((pattern) => pattern.test(usePath))) {
+    for (const [alias, target] of aliases) {
+      const aliasHit = new RegExp(
+        `\\b${alias}::(?:fs|net|process|env|thread|io::(?:stdin|stdout|stderr)|time::(?:SystemTime|Instant))\\b`,
+      ).exec(stripped);
+      if (aliasHit) {
         violations.push({
           file: file.path,
-          line: 1,
+          line: lineNumberAt(stripped, aliasHit.index ?? 0),
           rule: "zero-io-leaf",
-          message: `Imports forbidden IO/clock module "${usePath}".`,
+          message: `References forbidden IO/clock API "${target}::..." via alias "${alias}".`,
+        });
+      }
+    }
+    for (const rawUsePath of expandRustUsePaths(stripped)) {
+      const firstSeg = rawUsePath.split("::")[0] ?? "";
+      const resolvedUsePath = aliases.has(firstSeg)
+        ? `${aliases.get(firstSeg)!}${rawUsePath.slice(firstSeg.length)}`
+        : rawUsePath;
+      if (FORBIDDEN_LEAF_USE_PATTERNS.some((pattern) => pattern.test(resolvedUsePath))) {
+        violations.push({
+          file: file.path,
+          line: findImportLine(stripped, rawUsePath),
+          rule: "zero-io-leaf",
+          message: `Imports forbidden IO/clock module "${resolvedUsePath}".`,
         });
       }
     }
@@ -252,10 +339,14 @@ export function checkRustCrateGraph(
   const manifests = new Map<string, { path: string; dependencies: string[] }>();
   const normalizedNames = new Map<string, string>();
   const allowlist = config.crateDependencyAllowlist;
+  const rootManifest = files.find((file) => file.path === "Cargo.toml");
+  const workspaceAliases = rootManifest
+    ? parseWorkspaceDependencies(rootManifest.content)
+    : undefined;
 
   for (const file of files) {
     if (!/^(?:packages|crates|apps)\/[^/]+\/Cargo\.toml$/.test(file.path)) continue;
-    const parsed = parseCargoPackageAndDeps(file.content);
+    const parsed = parseCargoPackageAndDeps(file.content, workspaceAliases);
     if (!parsed.name) {
       violations.push({
         file: file.path,
@@ -316,17 +407,18 @@ export function checkRustCrateGraph(
     for (const [crateName, entry] of manifests) {
       const normalizedCrate = crateName.replaceAll("_", "-");
       if (zeroIoSet.has(normalizedCrate)) continue;
-      if (!Object.hasOwn(allowlist, crateName) && !Object.hasOwn(allowlist, normalizedCrate)) {
+      if (!Object.hasOwn(allowlist, crateName) && !Object.hasOwn(allowlist, normalizedCrate))
         continue;
-      }
       const allowedDeps = new Set(
         (allowlist[crateName] ?? allowlist[normalizedCrate] ?? []).map((dep) =>
           dep.replaceAll("_", "-"),
         ),
       );
       for (const dep of entry.dependencies) {
-        const normalizedDep = dep.replaceAll("_", "-");
-        if (normalizedNames.has(normalizedDep) && !allowedDeps.has(normalizedDep)) {
+        if (
+          normalizedNames.has(dep.replaceAll("_", "-")) &&
+          !allowedDeps.has(dep.replaceAll("_", "-"))
+        ) {
           violations.push({
             file: entry.path,
             line: 1,
@@ -337,7 +429,6 @@ export function checkRustCrateGraph(
       }
     }
   }
-
   detectCrateCycles(manifests, normalizedNames, violations);
 
   const forbiddenLock = new Set(
@@ -345,7 +436,7 @@ export function checkRustCrateGraph(
   );
   if (forbiddenLock.size > 0) {
     for (const file of files) {
-      if (!/(?:^|\/)Cargo\.lock$/.test(file.path)) continue;
+      if (file.path !== "Cargo.lock" && !file.path.endsWith("/Cargo.lock")) continue;
       for (const pkg of parseCargoLockPackages(file.content)) {
         if (forbiddenLock.has(pkg.replaceAll("_", "-"))) {
           violations.push({

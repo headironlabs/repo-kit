@@ -18,13 +18,6 @@ export {
   type TrackedRawFile,
 } from "./naming.ts";
 export {
-  collectTrackedRepositoryFiles,
-  evaluateCoreGuardrails,
-  runCoreGuardrails,
-  type CoreGuardrailRunOptions,
-  type TrackedRepositoryFiles,
-} from "./runner.ts";
-export {
   FORBIDDEN_IO_CRATES,
   checkRustCrateGraph,
   parseCargoLockPackages,
