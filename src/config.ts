@@ -62,6 +62,7 @@ export interface GuardrailOpenApiConfig {
   readonly specGlobs: readonly string[];
   readonly requiredPathPrefixes: readonly string[];
   readonly allowedLeafExtensions?: readonly string[];
+  readonly extraBannedActionSegments?: readonly string[];
   readonly sameOriginDownloadPathPatterns?: readonly string[];
   readonly forbidDeprecated?: boolean;
   readonly frozenCompatExemptions?: GuardrailOpenApiExemptions;
@@ -253,10 +254,37 @@ function validateLimits(limits: GuardrailLimitsConfig): void {
   }
 }
 
+function assertOptionalStringArray(values: readonly string[] | undefined, label: string): void {
+  if (values === undefined) return;
+  assertValid(Array.isArray(values), `${label} must be an array`);
+  for (const item of values) {
+    assertValid(typeof item === "string" && item.trim().length > 0, `${label} has invalid entry`);
+  }
+}
+
+function assertSafeOpenApiGlob(pattern: string, label: string): void {
+  assertValid(pattern.length <= 256, `${label} exceeds max length 256: ${pattern}`);
+  for (const seg of pattern.split("/")) {
+    if (seg === "**") continue;
+    const starRuns = seg.match(/\*+/g)?.length ?? 0;
+    assertValid(starRuns <= 2, `${label} segment has too many wildcards: ${pattern}`);
+  }
+}
+
 function validateGuardrails(guardrails: GuardrailsConfig): void {
   validateLimits(guardrails.limits);
   if (guardrails.naming?.bannedTokens !== undefined) {
     assertNonEmptyStrings(guardrails.naming.bannedTokens, "guardrails.naming.bannedTokens");
+  }
+  assertOptionalStringArray(
+    guardrails.naming?.forbiddenRepoTerms,
+    "guardrails.naming.forbiddenRepoTerms",
+  );
+  if (guardrails.naming?.allowlist !== undefined) {
+    assertValid(
+      Array.isArray(guardrails.naming.allowlist),
+      "guardrails.naming.allowlist must be an array",
+    );
   }
   for (const entry of guardrails.naming?.allowlist ?? []) {
     assertSafeRelativePath(entry.pathPrefix, "guardrails.naming.allowlist[].pathPrefix");
@@ -284,6 +312,45 @@ function validateGuardrails(guardrails: GuardrailsConfig): void {
     );
     for (const prefix of guardrails.openapi.requiredPathPrefixes) {
       assertValid(prefix.startsWith("/"), `OpenAPI path prefix must start with /: ${prefix}`);
+    }
+    const openapi = guardrails.openapi;
+    assertOptionalStringArray(openapi.allowedLeafExtensions, "openapi.allowedLeafExtensions");
+    assertOptionalStringArray(
+      openapi.sameOriginDownloadPathPatterns,
+      "openapi.sameOriginDownloadPathPatterns",
+    );
+    for (const pattern of openapi.specGlobs) assertSafeOpenApiGlob(pattern, "openapi.specGlobs");
+    for (const pattern of openapi.sameOriginDownloadPathPatterns ?? []) {
+      assertSafeOpenApiGlob(pattern, "openapi.sameOriginDownloadPathPatterns");
+    }
+    const exempt = openapi.frozenCompatExemptions;
+    if (exempt !== undefined) {
+      assertValid(
+        typeof exempt === "object" && exempt !== null && !Array.isArray(exempt),
+        "guardrails.openapi.frozenCompatExemptions must be an object",
+      );
+      for (const [k, v] of [
+        ["pathPrefixes", exempt.pathPrefixes],
+        ["deprecatedOperationIds", exempt.deprecatedOperationIds],
+        ["emptyRequestBodySchemas", exempt.emptyRequestBodySchemas],
+      ] as const) {
+        assertOptionalStringArray(v, `guardrails.openapi.frozenCompatExemptions.${k}`);
+      }
+      for (const prefix of exempt.pathPrefixes ?? []) {
+        assertValid(
+          prefix.startsWith("/"),
+          `OpenAPI exempt path prefix must start with /: ${prefix}`,
+        );
+      }
+    }
+    if (openapi.extraBannedActionSegments !== undefined) {
+      assertNonEmptyStrings(openapi.extraBannedActionSegments, "openapi.extraBannedActionSegments");
+      for (const seg of openapi.extraBannedActionSegments) {
+        assertValid(
+          /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(seg),
+          `OpenAPI banned action segment must be lowercase kebab-case: ${seg}`,
+        );
+      }
     }
   }
   if (guardrails.registryDoc !== undefined) {

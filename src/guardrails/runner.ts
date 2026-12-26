@@ -18,6 +18,7 @@ import {
   type LimitCheckOptions,
 } from "./limits.ts";
 import { checkForbiddenRepoTerms, checkIdentifierNaming, type TrackedRawFile } from "./naming.ts";
+import { checkOpenApiGuardrails } from "./openapi.ts";
 import { checkRustCrateGraph } from "./rust-crates.ts";
 import { checkRustModuleLayout, checkRustTooManyLinesAllow } from "./rust.ts";
 import { compareViolations, type GuardrailViolation, type TrackedTextFile } from "./scanners.ts";
@@ -347,6 +348,11 @@ export function evaluateCoreGuardrails(
   }
   if (guardrails.sql !== undefined) {
     violations.push(...checkSqlGuardrails(scannedTextFiles, guardrails.sql));
+  }
+  if (guardrails.openapi !== undefined) {
+    for (const hit of checkOpenApiGuardrails(scannedTextFiles, guardrails.openapi)) {
+      violations.push(hit);
+    }
   }
   return violations.sort(compareViolations);
 }
