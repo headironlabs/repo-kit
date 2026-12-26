@@ -18,6 +18,13 @@ export {
   type TrackedRawFile,
 } from "./naming.ts";
 export {
+  FORBIDDEN_IO_CRATES,
+  checkRustCrateGraph,
+  parseCargoLockPackages,
+  parseCargoPackageAndDeps,
+} from "./rust-crates.ts";
+export { checkRustModuleLayout, checkRustTooManyLinesAllow } from "./rust.ts";
+export {
   DEFAULT_EXEMPT_REASONS,
   evaluateRatchet,
   readRatchetConfig,
