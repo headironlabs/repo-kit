@@ -9,6 +9,15 @@ export {
   type LimitCheckOptions,
 } from "./limits.ts";
 export {
+  DEFAULT_BANNED_IDENTIFIER_TOKENS,
+  checkForbiddenRepoTerms,
+  checkIdentifierNaming,
+  isDeclaredName,
+  staticDeclarationNameText,
+  tokenizeIdentifier,
+  type TrackedRawFile,
+} from "./naming.ts";
+export {
   DEFAULT_EXEMPT_REASONS,
   evaluateRatchet,
   readRatchetConfig,
