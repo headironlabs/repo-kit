@@ -318,3 +318,35 @@ test("OpenAPI walker reports exact 1-based lines and skips x- specification exte
     [6, 10],
   );
 });
+
+test("OpenAPI parser bounds deep JSON and YAML nesting without overflowing the stack", () => {
+  const deepJson150 = `{"openapi":"3.1.0","x":${"[".repeat(150)}${"]".repeat(150)}}`;
+  const json150Hit = checkOpenApiFileNaming(
+    { path: "openapi.json", content: deepJson150 },
+    findFirstBanned,
+  );
+  assert.equal(json150Hit.length, 1);
+  assert.equal(json150Hit[0]?.rule, "openapi-parse");
+  assert.match(json150Hit[0]?.message ?? "", /maximum nesting depth/);
+
+  const deepJson15000 = `{"openapi":"3.1.0","x":${"[".repeat(15000)}${"]".repeat(15000)}}`;
+  const json15000Hit = checkOpenApiFileNaming(
+    { path: "openapi.json", content: deepJson15000 },
+    findFirstBanned,
+  );
+  assert.equal(json15000Hit.length, 1);
+  assert.equal(json15000Hit[0]?.rule, "openapi-parse");
+
+  const yamlLines = ["openapi: 3.1.0", "x:"];
+  for (let i = 1; i <= 150; i += 1) {
+    yamlLines.push(`${"  ".repeat(i)}a:`);
+  }
+  yamlLines.push(`${"  ".repeat(151)}leaf: true`);
+  const yaml150Hit = checkOpenApiFileNaming(
+    { path: "openapi.yaml", content: yamlLines.join("\n") },
+    findFirstBanned,
+  );
+  assert.equal(yaml150Hit.length, 1);
+  assert.equal(yaml150Hit[0]?.rule, "openapi-parse");
+  assert.match(yaml150Hit[0]?.message ?? "", /maximum nesting depth/);
+});

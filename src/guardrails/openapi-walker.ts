@@ -1,4 +1,5 @@
 import {
+  MAX_OPENAPI_NESTING_DEPTH,
   MAX_YAML_ALIAS_COUNT,
   encodeOpenApiPath,
   getOwnProp,
@@ -11,6 +12,7 @@ import {
 import type { GuardrailViolation, TrackedTextFile } from "./scanners.ts";
 
 export {
+  MAX_OPENAPI_NESTING_DEPTH,
   MAX_YAML_ALIAS_COUNT,
   encodeOpenApiPath,
   getOwnProp,
@@ -346,6 +348,11 @@ export function walkOpenApiIdentifiers(
     reportChild: (role, key, value, kind) =>
       onIdentifier(role, value, { kind, path: [...path, key] }),
     withSegment: (segment, run) => {
+      if (path.length >= MAX_OPENAPI_NESTING_DEPTH) {
+        throw new RangeError(
+          `OpenAPI document exceeds maximum nesting depth (${MAX_OPENAPI_NESTING_DEPTH}).`,
+        );
+      }
       path.push(segment);
       try {
         run();
