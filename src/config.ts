@@ -286,11 +286,23 @@ function validateGuardrails(guardrails: GuardrailsConfig): void {
     for (const prefix of guardrails.openapi.requiredPathPrefixes) {
       assertValid(prefix.startsWith("/"), `OpenAPI path prefix must start with /: ${prefix}`);
     }
+    for (const prefix of guardrails.openapi.frozenCompatExemptions?.pathPrefixes ?? []) {
+      assertValid(
+        prefix.startsWith("/"),
+        `OpenAPI exempt path prefix must start with /: ${prefix}`,
+      );
+    }
     if (guardrails.openapi.extraBannedActionSegments !== undefined) {
       assertNonEmptyStrings(
         guardrails.openapi.extraBannedActionSegments,
         "guardrails.openapi.extraBannedActionSegments",
       );
+      for (const segment of guardrails.openapi.extraBannedActionSegments) {
+        assertValid(
+          /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(segment),
+          `OpenAPI banned action segment must be lowercase kebab-case: ${segment}`,
+        );
+      }
     }
   }
   if (guardrails.registryDoc !== undefined) {

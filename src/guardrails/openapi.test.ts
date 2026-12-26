@@ -11,7 +11,7 @@ const DEFAULT_OPENAPI_CONFIG: GuardrailOpenApiConfig = {
   sameOriginDownloadPathPatterns: ["**/payroll-csv"],
 };
 
-test("checkOpenApiGuardrails accepts valid RESTful OpenAPI 3.1 spec with $ref unescaping and overrides", () => {
+test("checkOpenApiGuardrails accepts valid RESTful OpenAPI 3.1 spec with $ref unescaping, nested pointers, and overrides", () => {
   const validSpec = {
     openapi: "3.1.0",
     components: {
@@ -24,23 +24,39 @@ test("checkOpenApiGuardrails accepts valid RESTful OpenAPI 3.1 spec with $ref un
         },
       },
       schemas: {
-        CreatePeriodInput: { type: "object", properties: { label: { type: "string" } } },
+        Envelope: {
+          type: "object",
+          properties: {
+            payload: { type: "object", properties: { label: { type: "string" } } },
+          },
+        },
       },
       responses: {
         Forbidden: { description: "permission_denied, invalid_origin" },
       },
       pathItems: {
         PeriodCollection: {
-          parameters: [{ $ref: "#/components/parameters/Workspace~1Id~0Key" }],
+          parameters: [
+            { $ref: "#/components/parameters/Workspace~1Id~0Key" },
+            { name: "member-id", in: "query", deprecated: true, schema: { type: "string" } },
+          ],
           get: {
-            parameters: [{ name: "member-id", in: "query", schema: { type: "string" } }],
+            parameters: [
+              { name: "member-id", in: "query", deprecated: false, schema: { type: "string" } },
+            ],
             responses: { "200": { description: "ok" } },
           },
           post: {
-            parameters: [{ $ref: "#/components/parameters/Workspace~1Id~0Key" }],
+            parameters: [
+              { name: "member-id", in: "query", deprecated: false, schema: { type: "string" } },
+            ],
             requestBody: {
               content: {
-                "application/json": { schema: { $ref: "#/components/schemas/CreatePeriodInput" } },
+                "application/json": {
+                  schema: {
+                    allOf: [{}, { $ref: "#/components/schemas/Envelope/properties/payload" }],
+                  },
+                },
               },
             },
             responses: { "201": { description: "created" } },
@@ -49,6 +65,9 @@ test("checkOpenApiGuardrails accepts valid RESTful OpenAPI 3.1 spec with $ref un
       },
     },
     paths: {
+      "/api/v1": {
+        get: { responses: { "200": { description: "ok" } } },
+      },
       "/api/v1/workspaces/{workspace-id}/periods": {
         $ref: "#/components/pathItems/PeriodCollection",
       },
@@ -93,7 +112,7 @@ test("checkOpenApiGuardrails accepts valid RESTful OpenAPI 3.1 spec with $ref un
   );
 });
 
-test("checkOpenApiGuardrails enforces all failure rules and reports multi-line positions", () => {
+test("checkOpenApiGuardrails enforces all failure rules, version gates, and schema emptiness", () => {
   assert.equal(checkOpenApiGuardrails([], DEFAULT_OPENAPI_CONFIG)[0]?.rule, "openapi-missing-spec");
   assert.equal(
     checkOpenApiFile("api/openapi.yaml", "openapi: 2.0.0\npaths: {}\n", DEFAULT_OPENAPI_CONFIG)[0]
@@ -114,6 +133,8 @@ test("checkOpenApiGuardrails enforces all failure rules and reports multi-line p
       schemas: {
         EmptyInput: { type: "object", properties: {} },
         DescOnly: { description: "only metadata" },
+        DefaultOnly: { default: {} },
+        NullableObject: { type: ["object", "null"], properties: {} },
         AllEmpty: { allOf: [{ description: "a" }, { type: "object" }] },
         UnionWithEmpty: {
           oneOf: [{ type: "object", properties: { name: { type: "string" } } }, {}],
@@ -124,8 +145,9 @@ test("checkOpenApiGuardrails enforces all failure rules and reports multi-line p
     },
     paths: {
       "/other/items": { get: { responses: { "200": { description: "ok" } } } },
+      "/api/v1/bad-ref": { $ref: 123 },
       "/api/v1/badCase/{bad_id}/publish": {
-        gett: { responses: { "200": { description: "ok" } } },
+        additionalOperations: { CUSTOM: { responses: { "200": { description: "ok" } } } },
         get: {
           parameters: [
             { name: "badQuery", in: "query", deprecated: true },
@@ -150,17 +172,13 @@ test("checkOpenApiGuardrails enforces all failure rules and reports multi-line p
       "/api/v1/custom-verb": {
         post: {
           requestBody: {
-            content: {
-              "application/json": { schema: { $ref: "#/components/schemas/DescOnly" } },
-            },
+            content: { "application/json": { schema: { $ref: "#/components/schemas/DescOnly" } } },
           },
           responses: { "200": { description: "ok" } },
         },
         put: {
           requestBody: {
-            content: {
-              "application/json": { schema: { $ref: "#/components/schemas/AllEmpty" } },
-            },
+            content: { "application/json": { schema: { $ref: "#/components/schemas/AllEmpty" } } },
           },
           responses: { "200": { description: "ok" } },
         },
@@ -168,6 +186,24 @@ test("checkOpenApiGuardrails enforces all failure rules and reports multi-line p
           requestBody: {
             content: {
               "application/json": { schema: { $ref: "#/components/schemas/UnionWithEmpty" } },
+            },
+          },
+          responses: { "200": { description: "ok" } },
+        },
+      },
+      "/api/v1/nullable-and-default": {
+        post: {
+          requestBody: {
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/DefaultOnly" } },
+            },
+          },
+          responses: { "200": { description: "ok" } },
+        },
+        put: {
+          requestBody: {
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/NullableObject" } },
             },
           },
           responses: { "200": { description: "ok" } },
@@ -199,6 +235,13 @@ test("checkOpenApiGuardrails enforces all failure rules and reports multi-line p
           responses: { "200": { description: "ok" } },
         },
       },
+      "/api/v1/override-fail": {
+        parameters: [{ name: "limit", in: "query", deprecated: false }],
+        get: {
+          parameters: [{ name: "limit", in: "query", deprecated: true }],
+          responses: { "200": { description: "ok" } },
+        },
+      },
     },
   };
   const violations = checkOpenApiFile("api/openapi.json", JSON.stringify(badSpec, null, 2), {
@@ -222,8 +265,65 @@ test("checkOpenApiGuardrails enforces all failure rules and reports multi-line p
   ]) {
     assert.ok(rules.has(expected), `expected rule ${expected} in ${[...rules].join(", ")}`);
   }
-  assert.ok(violations.some((item) => item.rule === "openapi-action-segment" && item.line > 1));
-  assert.ok(violations.some((item) => item.rule === "openapi-empty-request-body" && item.line > 1));
+  assert.ok(
+    violations.some(
+      (item) =>
+        item.message.includes('Schema "DefaultOnly"') || item.message.includes('"DefaultOnly"'),
+    ),
+  );
+  assert.ok(violations.some((item) => item.message.includes('"NullableObject"')));
+  assert.ok(violations.some((item) => item.message.includes("must be a string")));
+  assert.ok(
+    violations.some((item) =>
+      item.message.includes('Unknown path item key "additionalOperations"'),
+    ),
+  );
+  assert.ok(violations.some((item) => item.message.includes('Deprecated parameter "query:limit"')));
+
+  const spec32 = {
+    openapi: "3.2.0",
+    paths: {
+      "/api/v1/items": {
+        additionalOperations: {
+          SEARCH: { responses: { "200": { description: "ok" } } },
+        },
+      },
+    },
+  };
+  assert.deepEqual(
+    checkOpenApiFile("api/openapi.json", JSON.stringify(spec32), DEFAULT_OPENAPI_CONFIG),
+    [],
+  );
+});
+
+test("checkOpenApiFile reports exact 1-based lines across multi-line YAML violations", () => {
+  const yaml = [
+    "openapi: 3.1.0",
+    "paths:",
+    "  /outside:",
+    "    get:",
+    "      responses: { '200': { description: ok } }",
+    "  /api/v1/items/publish:",
+    "    post:",
+    "      requestBody:",
+    "        content:",
+    "          application/json:",
+    "            schema: {}",
+    "      responses: { '200': { description: ok } }",
+    "  /api/v1/typo:",
+    "    gett:",
+    "      responses: { '200': { description: ok } }",
+  ].join("\n");
+  const hits = checkOpenApiFile("api/openapi.yaml", yaml, DEFAULT_OPENAPI_CONFIG);
+  assert.deepEqual(
+    hits.map((hit) => ({ rule: hit.rule, line: hit.line })),
+    [
+      { rule: "openapi-path-prefix", line: 3 },
+      { rule: "openapi-action-segment", line: 7 },
+      { rule: "openapi-empty-request-body", line: 7 },
+      { rule: "openapi-parse", line: 14 },
+    ],
+  );
 });
 
 test("frozenCompatExemptions obey longest-prefix precedence through evaluateCoreGuardrails", () => {
@@ -247,7 +347,7 @@ test("frozenCompatExemptions obey longest-prefix precedence through evaluateCore
       },
     },
   });
-  const spec = {
+  const frozenSpec = {
     openapi: "3.1.0",
     components: { schemas: { EmptyInput: { type: "object" } } },
     paths: {
@@ -268,35 +368,35 @@ test("frozenCompatExemptions obey longest-prefix precedence through evaluateCore
       },
     },
   };
-  const violations = evaluateCoreGuardrails(
-    {
-      repoRoot: "/virtual",
-      rawFiles: [],
-      textFiles: [{ path: "api/openapi.json", content: JSON.stringify(spec, null, 2) }],
-    },
-    config,
+  assert.deepEqual(
+    evaluateCoreGuardrails(
+      {
+        repoRoot: "/virtual",
+        rawFiles: [],
+        textFiles: [{ path: "api/openapi.json", content: JSON.stringify(frozenSpec, null, 2) }],
+      },
+      config,
+    ),
+    [],
   );
-  // /api/v1 beats shorter /api exemption, while /api/v0 stays frozen; operationId/schema exemptions apply.
-  const active = {
+  const activeSpec = {
     openapi: "3.1.0",
     paths: {
       "/api/v1/items/publish": {
-        post: {
-          responses: { "200": { description: "ok" } },
-        },
+        post: { responses: { "200": { description: "ok" } } },
       },
     },
   };
-  assert.equal(violations.length, 0);
   const v1Hits = evaluateCoreGuardrails(
     {
       repoRoot: "/virtual",
       rawFiles: [],
-      textFiles: [{ path: "api/openapi.json", content: JSON.stringify(active, null, 2) }],
+      textFiles: [{ path: "api/openapi.json", content: JSON.stringify(activeSpec, null, 2) }],
     },
     config,
   );
-  assert.equal(v1Hits.length, 1);
-  assert.equal(v1Hits[0]?.rule, "openapi-action-segment");
-  assert.ok((v1Hits[0]?.line ?? 0) > 1);
+  assert.deepEqual(
+    v1Hits.map((hit) => ({ rule: hit.rule, line: hit.line })),
+    [{ rule: "openapi-action-segment", line: 5 }],
+  );
 });

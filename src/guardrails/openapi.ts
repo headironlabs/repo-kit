@@ -38,18 +38,33 @@ export const BANNED_ACTION_SEGMENTS: ReadonlySet<string> = new Set([
   "check-in",
 ]);
 
+const OPENAPI_30_HTTP_METHODS = [
+  "get",
+  "put",
+  "post",
+  "delete",
+  "options",
+  "head",
+  "patch",
+  "trace",
+] as const;
+
 const PLACEHOLDER_NAME_PATTERN = /^[a-z]+(?:-[a-z]+)*$/;
 const STATIC_SEGMENT_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const FROZEN_SEGMENT_PATTERN = /^[A-Za-z0-9_-]+$/;
-const ALLOWED_PATH_ITEM_KEYS: ReadonlySet<string> = new Set([
+const OPENAPI_32_VERSION_PATTERN = /^3\.(?:[2-9]|\d{2,})\./;
+const BASE_PATH_ITEM_KEYS: ReadonlySet<string> = new Set([
   "$ref",
   "summary",
   "description",
   "servers",
   "parameters",
+  ...OPENAPI_30_HTTP_METHODS,
+]);
+const OPENAPI_32_PATH_ITEM_KEYS: ReadonlySet<string> = new Set([
+  ...BASE_PATH_ITEM_KEYS,
+  "query",
   "additionalOperations",
-  "deprecated",
-  ...OPENAPI_HTTP_METHODS,
 ]);
 
 function matchRoutePrefix(route: string, prefixes: readonly string[]): string | null {
@@ -57,9 +72,9 @@ function matchRoutePrefix(route: string, prefixes: readonly string[]): string | 
   for (const rawPrefix of prefixes) {
     const clean =
       rawPrefix === "/" ? "" : rawPrefix.endsWith("/") ? rawPrefix.slice(0, -1) : rawPrefix;
-    if (route.startsWith(`${clean}/`) && route.length > clean.length + 1) {
-      if (best === null || clean.length > best.length) best = clean;
-    }
+    const matches =
+      clean === "" ? route.startsWith("/") : route === clean || route.startsWith(`${clean}/`);
+    if (matches && (best === null || clean.length > best.length)) best = clean;
   }
   return best;
 }
@@ -89,7 +104,8 @@ function parseRouteSegments(
     exemptPrefix !== null &&
     (requiredPrefix === null || exemptPrefix.length >= requiredPrefix.length);
   const matchedPrefix = isFrozenPath ? exemptPrefix : requiredPrefix!;
-  const segments = route.slice(matchedPrefix.length + 1).split("/");
+  const suffix = route.slice(matchedPrefix.length).replace(/^\//, "");
+  const segments = suffix === "" ? [] : suffix.split("/");
   const expectedPathParams = new Set<string>();
   const staticSegments: string[] = [];
   let leafExtension: string | null = null;
@@ -169,6 +185,9 @@ export function checkOpenApiFile(
       },
     ];
   }
+  const isOpenApi32Plus = OPENAPI_32_VERSION_PATTERN.test(String(getOwnProp(doc, "openapi") ?? ""));
+  const allowedPathItemKeys = isOpenApi32Plus ? OPENAPI_32_PATH_ITEM_KEYS : BASE_PATH_ITEM_KEYS;
+  const methodsToCheck = isOpenApi32Plus ? OPENAPI_HTTP_METHODS : OPENAPI_30_HTTP_METHODS;
   const exts = config.allowedLeafExtensions ?? DEFAULT_ALLOWED_LEAF_EXTENSIONS;
   const bannedActionSegments = new Set<string>(BANNED_ACTION_SEGMENTS);
   for (const extra of config.extraBannedActionSegments ?? []) {
@@ -198,21 +217,31 @@ export function checkOpenApiFile(
       continue;
     }
     let pathItem = rawPathItem;
-    if (typeof getOwnProp(rawPathItem, "$ref") === "string") {
+    if (Object.hasOwn(rawPathItem, "$ref")) {
+      const pathItemRef = getOwnProp(rawPathItem, "$ref");
+      if (typeof pathItemRef !== "string") {
+        violations.push({
+          file: filePath,
+          line: rLine,
+          rule: "openapi-parse",
+          message: `Path item $ref in "${route}" must be a string.`,
+        });
+        continue;
+      }
       const resolved = resolveComponentRef(doc, "pathItems", rawPathItem);
       if (resolved.unresolvedRef !== null || !resolved.target) {
         violations.push({
           file: filePath,
           line: rLine,
           rule: "openapi-unresolved-ref",
-          message: `Unresolved pathItem $ref "${resolved.unresolvedRef ?? String(getOwnProp(rawPathItem, "$ref"))}" in "${route}".`,
+          message: `Unresolved pathItem $ref "${resolved.unresolvedRef ?? pathItemRef}" in "${route}".`,
         });
         continue;
       }
       pathItem = { ...resolved.target, ...rawPathItem };
     }
     for (const key of Object.keys(pathItem)) {
-      if (!key.startsWith("x-") && !ALLOWED_PATH_ITEM_KEYS.has(key)) {
+      if (!key.startsWith("x-") && !allowedPathItemKeys.has(key)) {
         const keyLine = lines.keyLine.get(encodeOpenApiPath(["paths", route, key])) ?? rLine;
         violations.push({
           file: filePath,
@@ -223,7 +252,7 @@ export function checkOpenApiFile(
       }
     }
     if (!parsedRoute) continue;
-    for (const method of OPENAPI_HTTP_METHODS) {
+    for (const method of methodsToCheck) {
       const rawOp = getOwnProp(pathItem, method);
       if (rawOp === undefined) continue;
       const opLine = lines.keyLine.get(encodeOpenApiPath(["paths", route, method])) ?? rLine;
@@ -238,6 +267,7 @@ export function checkOpenApiFile(
       }
       checkOperationContract(ctx, route, method, opLine, pathItem, rawOp, parsedRoute, violations);
     }
+    if (!isOpenApi32Plus) continue;
     const additional = getOwnProp(pathItem, "additionalOperations");
     if (additional !== undefined) {
       if (!isPlainRecord(additional)) {

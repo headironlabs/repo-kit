@@ -15,9 +15,13 @@ export const KNOWN_LEAF_EXTENSION_MIMES: ReadonlyMap<string, string> = new Map<s
 
 const QUERY_PARAM_PATTERN = /^[a-z]+(?:-[a-z0-9]+)*$/;
 const INVALID_ORIGIN_PATTERN = /\binvalid_origin\b/i;
+const ARRAY_INDEX_PATTERN = /^(?:0|[1-9]\d*)$/;
 const VALID_LOCATIONS = new Set(["path", "query", "header", "cookie"]);
+const COMBINATOR_KEYS = new Set(["allOf", "anyOf", "oneOf"]);
 const SCHEMA_ANNOTATION_KEYS = new Set([
   "description",
+  "default",
+  "nullable",
   "title",
   "summary",
   "example",
@@ -71,6 +75,7 @@ interface ValidatedParameter {
   readonly normalizedKey: string;
   readonly location: string;
   readonly name: string;
+  readonly param: Record<string, unknown>;
 }
 
 export function resolveComponentRef(
@@ -82,31 +87,45 @@ export function resolveComponentRef(
   let current: unknown = node;
   let lastRefName: string | null = null;
   let hops = 0;
-  while (isPlainRecord(current) && typeof getOwnProp(current, "$ref") === "string") {
-    const ref = getOwnProp(current, "$ref") as string;
+  while (isPlainRecord(current) && Object.hasOwn(current, "$ref")) {
+    const rawRef = getOwnProp(current, "$ref");
+    if (typeof rawRef !== "string") {
+      return { target: null, refName: null, unresolvedRef: String(rawRef) };
+    }
     const prefix = `#/components/${section}/`;
-    if (!ref.startsWith(prefix)) return { target: null, refName: null, unresolvedRef: ref };
-    if (visited.has(ref)) {
-      return { target: null, refName: null, unresolvedRef: `${ref} (cyclic $ref)` };
+    if (!rawRef.startsWith(prefix)) return { target: null, refName: null, unresolvedRef: rawRef };
+    if (visited.has(rawRef)) {
+      return { target: null, refName: null, unresolvedRef: `${rawRef} (cyclic $ref)` };
     }
     if (hops >= MAX_OPENAPI_NESTING_DEPTH) {
-      return { target: null, refName: null, unresolvedRef: `${ref} (ref depth exceeded)` };
+      return { target: null, refName: null, unresolvedRef: `${rawRef} (ref depth exceeded)` };
     }
-    visited.add(ref);
+    visited.add(rawRef);
     hops += 1;
-    const rawName = ref.slice(prefix.length);
-    if (rawName.length === 0 || rawName.includes("/") || /~(?![01])/.test(rawName)) {
-      return { target: null, refName: null, unresolvedRef: ref };
+    const rawTail = rawRef.slice(prefix.length);
+    const rawTokens = rawTail.split("/");
+    if (
+      rawTail.length === 0 ||
+      rawTokens.some((tok) => tok.length === 0 || /~(?![01])/.test(tok))
+    ) {
+      return { target: null, refName: null, unresolvedRef: rawRef };
     }
-    const decodedName = rawName.replaceAll("~1", "/").replaceAll("~0", "~");
+    const decodedTokens = rawTokens.map((tok) => tok.replaceAll("~1", "/").replaceAll("~0", "~"));
     const components = getOwnProp(doc, "components");
-    const bucket = isPlainRecord(components) ? getOwnProp(components, section) : undefined;
-    const next = isPlainRecord(bucket) ? getOwnProp(bucket, decodedName) : undefined;
-    if (!isPlainRecord(next)) {
-      return { target: null, refName: decodedName, unresolvedRef: ref };
+    let cursor: unknown = isPlainRecord(components) ? getOwnProp(components, section) : undefined;
+    for (const tok of decodedTokens) {
+      if (isPlainRecord(cursor)) cursor = getOwnProp(cursor, tok);
+      else if (Array.isArray(cursor) && ARRAY_INDEX_PATTERN.test(tok)) cursor = cursor[Number(tok)];
+      else {
+        cursor = undefined;
+        break;
+      }
     }
-    lastRefName = decodedName;
-    current = next;
+    if (!isPlainRecord(cursor)) {
+      return { target: null, refName: decodedTokens.join("/"), unresolvedRef: rawRef };
+    }
+    lastRefName = decodedTokens.join("/");
+    current = cursor;
   }
   return isPlainRecord(current)
     ? { target: current, refName: lastRefName, unresolvedRef: null }
@@ -156,28 +175,7 @@ function validateParameterList(
     } else {
       levelSeen.add(normalizedKey);
     }
-    if (
-      (op.ctx.config.forbidDeprecated ?? true) &&
-      !op.isFrozenPath &&
-      getOwnProp(param, "deprecated") === true
-    ) {
-      op.push(
-        "openapi-deprecated",
-        `Deprecated parameter "${location}:${name}" in ${op.label} is forbidden.`,
-      );
-    }
-    if (location === "path" && getOwnProp(param, "required") !== true) {
-      op.push(
-        "openapi-path-parameter",
-        `Path parameter "${name}" in ${op.label} must declare required: true.`,
-      );
-    } else if (location === "query" && !op.isFrozenPath && !QUERY_PARAM_PATTERN.test(name)) {
-      op.push(
-        "openapi-query-case",
-        `Query parameter "${name}" in ${op.label} must be lowercase kebab-case.`,
-      );
-    }
-    valid.push({ normalizedKey, location, name });
+    valid.push({ normalizedKey, location, name, param });
   }
   return valid;
 }
@@ -198,10 +196,34 @@ function collectAndValidateParameters(
   const actualPathParams = new Set<string>();
   let hasQueryParams = false;
   let hasExpectedUserIdHeader = false;
-  for (const param of effective.values()) {
-    if (param.location === "path") actualPathParams.add(param.name);
-    else if (param.location === "query") hasQueryParams = true;
-    else if (param.location === "header" && param.name.toLowerCase() === "expected-user-id") {
+  for (const { location, name, param } of effective.values()) {
+    if (
+      (op.ctx.config.forbidDeprecated ?? true) &&
+      !op.isFrozenPath &&
+      getOwnProp(param, "deprecated") === true
+    ) {
+      op.push(
+        "openapi-deprecated",
+        `Deprecated parameter "${location}:${name}" in ${op.label} is forbidden.`,
+      );
+    }
+    if (location === "path") {
+      actualPathParams.add(name);
+      if (getOwnProp(param, "required") !== true) {
+        op.push(
+          "openapi-path-parameter",
+          `Path parameter "${name}" in ${op.label} must declare required: true.`,
+        );
+      }
+    } else if (location === "query") {
+      hasQueryParams = true;
+      if (!op.isFrozenPath && !QUERY_PARAM_PATTERN.test(name)) {
+        op.push(
+          "openapi-query-case",
+          `Query parameter "${name}" in ${op.label} must be lowercase kebab-case.`,
+        );
+      }
+    } else if (location === "header" && name.toLowerCase() === "expected-user-id") {
       hasExpectedUserIdHeader = true;
     }
   }
@@ -216,16 +238,20 @@ function collectAndValidateParameters(
   return { hasQueryParams, hasExpectedUserIdHeader };
 }
 
-function isDirectlyEmptyObjectSchema(schema: Record<string, unknown>): boolean {
-  const keys = Object.keys(schema).filter(
-    (key) => !SCHEMA_ANNOTATION_KEYS.has(key) && !key.startsWith("x-"),
+function ownSchemaAcceptsEmptyObject(schema: Record<string, unknown>): boolean {
+  const nonMetaKeys = Object.keys(schema).filter(
+    (key) => !SCHEMA_ANNOTATION_KEYS.has(key) && !COMBINATOR_KEYS.has(key) && !key.startsWith("x-"),
   );
-  if (keys.length === 0) return true;
+  if (nonMetaKeys.length === 0) return true;
   const schemaType = getOwnProp(schema, "type");
   const isObjectLike =
     schemaType === "object" ||
+    (Array.isArray(schemaType) && schemaType.includes("object")) ||
     (schemaType === undefined &&
-      (Object.hasOwn(schema, "properties") || Object.hasOwn(schema, "additionalProperties")));
+      (Object.hasOwn(schema, "properties") ||
+        Object.hasOwn(schema, "additionalProperties") ||
+        Object.hasOwn(schema, "patternProperties") ||
+        Object.hasOwn(schema, "unevaluatedProperties")));
   if (!isObjectLike) return false;
   const hasEntries = (field: string): boolean => {
     const val = getOwnProp(schema, field);
@@ -234,16 +260,10 @@ function isDirectlyEmptyObjectSchema(schema: Record<string, unknown>): boolean {
   if (hasEntries("properties") || hasEntries("patternProperties")) return false;
   const additional = getOwnProp(schema, "additionalProperties");
   const unevaluated = getOwnProp(schema, "unevaluatedProperties");
-  if (
-    (additional !== undefined && additional !== false) ||
-    (unevaluated !== undefined && unevaluated !== false)
-  ) {
-    return false;
-  }
-  return !["oneOf", "anyOf", "allOf"].some((key) => {
-    const branch = getOwnProp(schema, key);
-    return Array.isArray(branch) && branch.length > 0;
-  });
+  return (
+    (additional === undefined || additional === false) &&
+    (unevaluated === undefined || unevaluated === false)
+  );
 }
 
 function isSchemaExempt(op: OperationContext, refName: string | null): boolean {
@@ -254,11 +274,11 @@ function isSchemaExempt(op: OperationContext, refName: string | null): boolean {
   );
 }
 
-function evaluateRequestBodySchema(
+function schemaAcceptsEmptyObject(
   op: OperationContext,
   node: unknown,
-  visitedObjects: Set<object>,
-  visitedRefs: Set<string>,
+  activeObjects: ReadonlySet<object>,
+  visitedRefs: ReadonlySet<string>,
   depth: number,
 ): boolean {
   if (depth > MAX_OPENAPI_NESTING_DEPTH) {
@@ -274,39 +294,21 @@ function evaluateRequestBodySchema(
     return false;
   }
   const target = resolved.target;
-  if (!target || visitedObjects.has(target)) return false;
-  visitedObjects.add(target);
-  const reportEmpty = (): void => {
-    if (!isSchemaExempt(op, resolved.refName)) {
-      op.push(
-        "openapi-empty-request-body",
-        `Empty object requestBody schema${resolved.refName ? ` "${resolved.refName}"` : ""} in ${op.label}.`,
-      );
-    }
+  if (!target || activeObjects.has(target) || isSchemaExempt(op, resolved.refName)) return false;
+  const nextActive = new Set(activeObjects);
+  nextActive.add(target);
+  const evalList = (key: string, mode: "every" | "some"): boolean => {
+    const list = getOwnProp(target, key);
+    if (!Array.isArray(list) || list.length === 0) return true;
+    const results = list.map((branch) =>
+      schemaAcceptsEmptyObject(op, branch, nextActive, visitedRefs, depth + 1),
+    );
+    return mode === "every" ? results.every(Boolean) : results.some(Boolean);
   };
-  const allOf = getOwnProp(target, "allOf");
-  if (Array.isArray(allOf) && allOf.length > 0) {
-    let allEmpty = true;
-    for (const branch of allOf) {
-      if (!evaluateRequestBodySchema(op, branch, visitedObjects, visitedRefs, depth + 1)) {
-        allEmpty = false;
-      }
-    }
-    if (allEmpty) reportEmpty();
-    return allEmpty;
-  }
-  if (isDirectlyEmptyObjectSchema(target)) {
-    reportEmpty();
-    return true;
-  }
-  for (const key of ["oneOf", "anyOf"] as const) {
-    const variants = getOwnProp(target, key);
-    if (!Array.isArray(variants)) continue;
-    for (const variant of variants) {
-      evaluateRequestBodySchema(op, variant, visitedObjects, visitedRefs, depth + 1);
-    }
-  }
-  return false;
+  const allOfAccepts = evalList("allOf", "every");
+  const anyOfAccepts = evalList("anyOf", "some");
+  const oneOfAccepts = evalList("oneOf", "some");
+  return ownSchemaAcceptsEmptyObject(target) && allOfAccepts && anyOfAccepts && oneOfAccepts;
 }
 
 function checkOperationRequestBody(op: OperationContext, rawRequestBody: unknown): void {
@@ -337,7 +339,14 @@ function checkOperationRequestBody(op: OperationContext, rawRequestBody: unknown
       );
       continue;
     }
-    evaluateRequestBodySchema(op, schema, new Set<object>(), new Set<string>(), 0);
+    const topRef = resolveComponentRef(op.ctx.doc, "schemas", schema);
+    if (schemaAcceptsEmptyObject(op, schema, new Set(), new Set(), 0)) {
+      const label = topRef.refName ? ` "${topRef.refName}"` : "";
+      op.push(
+        "openapi-empty-request-body",
+        `Empty object requestBody schema${label} in ${op.label}.`,
+      );
+    }
   }
 }
 
@@ -409,8 +418,7 @@ export function checkOperationContract(
     );
   }
   if (rawRequestBody !== undefined) checkOperationRequestBody(op, rawRequestBody);
-  const isDeprecated =
-    getOwnProp(operation, "deprecated") === true || getOwnProp(pathItem, "deprecated") === true;
+  const isDeprecated = getOwnProp(operation, "deprecated") === true;
   const opId =
     typeof getOwnProp(operation, "operationId") === "string"
       ? (getOwnProp(operation, "operationId") as string)

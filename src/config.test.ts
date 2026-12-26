@@ -191,6 +191,36 @@ test("defineRepoKitConfig validates SQL, OpenAPI, and reviewApproval constraints
         ...cfg,
         guardrails: {
           ...cfg.guardrails,
+          openapi: {
+            specGlobs: ["api.yaml"],
+            requiredPathPrefixes: ["/api/v1"],
+            extraBannedActionSegments: ["Delete"],
+          },
+        },
+      }),
+    /lowercase kebab-case/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        guardrails: {
+          ...cfg.guardrails,
+          openapi: {
+            specGlobs: ["api.yaml"],
+            requiredPathPrefixes: ["/api/v1"],
+            frozenCompatExemptions: { pathPrefixes: ["api/v0"] },
+          },
+        },
+      }),
+    /must start with \//,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        guardrails: {
+          ...cfg.guardrails,
           naming: {
             allowlist: [{ pathPrefix: "src", identifier: "x", reason: "  " }],
           },
