@@ -1,0 +1,52 @@
+{
+  "name": "@headironlabs/repo-kit",
+  "version": "0.1.0",
+  "description": "Domain-neutral deterministic engineering guardrails and review-admission engine",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@12.25.1",
+  "engines": {
+    "node": ">=26 <27"
+  },
+  "files": [
+    "dist",
+    "scripts",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./check-node": {
+      "types": "./dist/check-node.d.ts",
+      "import": "./dist/check-node.js"
+    },
+    "./deps": {
+      "types": "./dist/deps/index.d.ts",
+      "import": "./dist/deps/index.js"
+    }
+  },
+  "bin": {
+    "repo-kit-check-node": "./dist/check-node.js"
+  },
+  "scripts": {
+    "build": "node src/check-node.ts && rm -rf dist && tsc -p tsconfig.build.json",
+    "check:node": "node src/check-node.ts",
+    "check:typecheck": "node src/check-node.ts && tsc --noEmit",
+    "check:build": "node --run build",
+    "test": "node src/check-node.ts && node --test src/check-node.test.ts src/deps/catalog-lock.test.ts",
+    "format": "prettier --write .prettierrc.json \"**/*.{ts,json,yml,yaml,md}\" \".github/**/*.{json,yml,yaml,md}\" --no-error-on-unmatched-pattern",
+    "check:format": "node src/check-node.ts && prettier --check .prettierrc.json \"**/*.{ts,json,yml,yaml,md}\" \".github/**/*.{json,yml,yaml,md}\" --no-error-on-unmatched-pattern",
+    "check:docs": "node src/check-node.ts && prettier --check README.md AGENTS.md && markdownlint-cli2 README.md AGENTS.md",
+    "check:preflight": "node --run check:node && node --run check:typecheck && node --run check:build && node --run test && node --run check:format && node --run check:docs"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "markdownlint": "0.42.2",
+    "markdownlint-cli2": "0.24.2",
+    "prettier": "3.10.1",
+    "typescript": "6.0.3"
+  }
+}
