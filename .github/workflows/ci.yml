@@ -25,6 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -32,19 +33,8 @@ jobs:
           package-manager-cache: false
       - name: Check Node version
         run: node src/check-node.ts
-      - name: Bootstrap pinned pnpm
-        run: |
-          mkdir -p .cache/pnpm-bootstrap
-          bash scripts/download-release.sh \
-            "https://github.com/pnpm/pnpm/releases/download/v12.25.1/pnpm-linux-x64.tar.gz" \
-            .cache/pnpm-bootstrap/pnpm.tar.gz
-          printf '390495e98adbed7ff00d8c2828d68ee39ad0b5bd95490e1e1be745e5fdbb7723  .cache/pnpm-bootstrap/pnpm.tar.gz\n' | sha256sum -c -
-          tar --extract --gzip --no-same-owner --file .cache/pnpm-bootstrap/pnpm.tar.gz --directory .cache/pnpm-bootstrap -- pnpm
-          printf '86ac4eee4451ce058bb6406d39223ac12733abe3e615780485d330786e207591  .cache/pnpm-bootstrap/pnpm\n' | sha256sum -c -
-          chmod 0755 .cache/pnpm-bootstrap/pnpm
-          printf '%s/.cache/pnpm-bootstrap\n' "$PWD" >> "$GITHUB_PATH"
       - name: Install frozen dependencies
-        run: pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+        run: bash scripts/pnpm.sh install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
       - name: Typecheck TypeScript sources
         run: node --run check:typecheck
       - name: Build release JavaScript and declarations
@@ -55,3 +45,5 @@ jobs:
         run: node --run check:format
       - name: Check docs formatting and Markdown
         run: node --run check:docs
+      - name: Run security and link checks
+        run: node --run check:security

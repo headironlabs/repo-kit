@@ -29,18 +29,24 @@
     }
   },
   "bin": {
-    "repo-kit-check-node": "./dist/check-node.js"
+    "repo-kit-check-node": "./dist/check-node.js",
+    "repo-kit-dep": "./dist/deps/cli.js"
   },
   "scripts": {
     "build": "node src/check-node.ts && rm -rf dist && tsc -p tsconfig.build.json",
     "check:node": "node src/check-node.ts",
     "check:typecheck": "node src/check-node.ts && tsc --noEmit",
     "check:build": "node --run build",
-    "test": "node src/check-node.ts && node --test src/check-node.test.ts src/deps/catalog-lock.test.ts",
+    "test": "node src/check-node.ts && node --test src/check-node.test.ts src/deps/catalog-lock.test.ts src/deps/managed-binary.test.ts",
+    "check:secrets": "node src/deps/cli.ts gitleaks exec -- git --no-banner --redact",
+    "check:workflows": "node src/deps/cli.ts actionlint exec && node src/deps/cli.ts zizmor exec -- --offline --persona=auditor .github/workflows",
+    "check:shell": "node src/deps/cli.ts shellcheck exec -- scripts/download-release.sh scripts/pnpm.sh",
+    "check:links": "node src/deps/cli.ts lychee exec -- --offline --include-fragments=anchor-only --no-progress README.md AGENTS.md",
+    "check:security": "node --run check:secrets && node --run check:workflows && node --run check:shell && node --run check:links",
     "format": "prettier --write .prettierrc.json \"**/*.{ts,json,yml,yaml,md}\" \".github/**/*.{json,yml,yaml,md}\" --no-error-on-unmatched-pattern",
     "check:format": "node src/check-node.ts && prettier --check .prettierrc.json \"**/*.{ts,json,yml,yaml,md}\" \".github/**/*.{json,yml,yaml,md}\" --no-error-on-unmatched-pattern",
     "check:docs": "node src/check-node.ts && prettier --check README.md AGENTS.md && markdownlint-cli2 README.md AGENTS.md",
-    "check:preflight": "node --run check:node && node --run check:typecheck && node --run check:build && node --run test && node --run check:format && node --run check:docs"
+    "check:preflight": "node --run check:node && node --run check:typecheck && node --run check:build && node --run test && node --run check:format && node --run check:docs && node --run check:security"
   },
   "devDependencies": {
     "@types/node": "26.6.6",
