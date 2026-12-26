@@ -62,6 +62,7 @@ export interface GuardrailOpenApiConfig {
   readonly specGlobs: readonly string[];
   readonly requiredPathPrefixes: readonly string[];
   readonly allowedLeafExtensions?: readonly string[];
+  readonly extraBannedActionSegments?: readonly string[];
   readonly sameOriginDownloadPathPatterns?: readonly string[];
   readonly forbidDeprecated?: boolean;
   readonly frozenCompatExemptions?: GuardrailOpenApiExemptions;
@@ -284,6 +285,12 @@ function validateGuardrails(guardrails: GuardrailsConfig): void {
     );
     for (const prefix of guardrails.openapi.requiredPathPrefixes) {
       assertValid(prefix.startsWith("/"), `OpenAPI path prefix must start with /: ${prefix}`);
+    }
+    if (guardrails.openapi.extraBannedActionSegments !== undefined) {
+      assertNonEmptyStrings(
+        guardrails.openapi.extraBannedActionSegments,
+        "guardrails.openapi.extraBannedActionSegments",
+      );
     }
   }
   if (guardrails.registryDoc !== undefined) {

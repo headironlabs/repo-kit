@@ -18,14 +18,26 @@ export {
   type TrackedRawFile,
 } from "./naming.ts";
 export {
+  MAX_OPENAPI_NESTING_DEPTH,
   MAX_YAML_ALIAS_COUNT,
   OPENAPI_HTTP_METHODS,
   checkOpenApiFileNaming,
+  encodeOpenApiPath,
   getOwnProp,
   isPlainRecord,
   parseOpenApiDocument,
   walkOpenApiIdentifiers,
+  type OpenApiIdentifierSite,
+  type OpenApiLineLookup,
+  type OpenApiPathSegment,
+  type ParsedOpenApiDocument,
 } from "./openapi-walker.ts";
+export {
+  BANNED_ACTION_SEGMENTS,
+  DEFAULT_ALLOWED_LEAF_EXTENSIONS,
+  checkOpenApiFile,
+  checkOpenApiGuardrails,
+} from "./openapi.ts";
 export {
   collectTrackedRepositoryFiles,
   evaluateCoreGuardrails,
