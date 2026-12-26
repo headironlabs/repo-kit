@@ -1,4 +1,14 @@
 export {
+  DEFAULT_MAX_FILE_LINES,
+  DEFAULT_MAX_FUNCTION_LINES,
+  checkClippyThreshold,
+  checkFileLineLimits,
+  checkFunctionLineLimits,
+  isGeneratedFilePath,
+  isTestFilePath,
+  type LimitCheckOptions,
+} from "./limits.ts";
+export {
   DEFAULT_EXEMPT_REASONS,
   evaluateRatchet,
   readRatchetConfig,
