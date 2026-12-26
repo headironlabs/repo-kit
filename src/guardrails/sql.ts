@@ -65,7 +65,7 @@ const DEFAULT_PRIVILEGE_NON_TABLE =
 const DIRECT_GRANT_NON_TABLE =
   /^(?:ALL\s+(?:SEQUENCES|FUNCTIONS|PROCEDURES|ROUTINES)\s+IN\s+SCHEMA\b|(?:SCHEMA|DATABASE|SEQUENCE|FUNCTION|PROCEDURE|ROUTINE|TYPE|DOMAIN|EXTENSION|LANGUAGE|TABLESPACE|FOREIGN\s+DATA\s+WRAPPER|FOREIGN\s+SERVER|PARAMETER|LARGE\s+OBJECT)\b(?:\s+|$))/i;
 
-const SQL_IDENT_PART = '(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)';
+const SQL_IDENT_PART = '(?:"(?:[^"]|"")+"|[A-Za-z_\\x80-\\uffff][A-Za-z0-9_$\\x80-\\uffff]*)';
 const CREATE_TABLE_HEADER_PATTERN =
   /\bCREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:TEMP|TEMPORARY|UNLOGGED|FOREIGN)\s+)?TABLE\b/gi;
 const IF_NOT_EXISTS_PREFIX_PATTERN = /^IF\s+NOT\s+EXISTS\s+/i;
@@ -82,6 +82,88 @@ const RENAME_COLUMN_PATTERN = new RegExp(
   "i",
 );
 const COLUMN_DECL_PATTERN = new RegExp(`^(${SQL_IDENT_PART})\\s+`);
+const SELECT_CLAUSE_END_PATTERN =
+  /\b(?:FROM|WHERE|GROUP|HAVING|WINDOW|UNION|INTERSECT|EXCEPT|ORDER|LIMIT|FETCH|FOR)\b/i;
+const SELECT_ALIAS_PATTERN = new RegExp(`\\bAS\\s+(${SQL_IDENT_PART})\\s*$`, "i");
+const BARE_COLUMN_REF_PATTERN = new RegExp(
+  `^(?:${SQL_IDENT_PART}\\s*\\.\\s*)*(${SQL_IDENT_PART})$`,
+);
+
+function validateSqlTableTarget(
+  ctx: SqlCheckContext,
+  parts: readonly string[],
+  rawTarget: string,
+  line: number,
+  checkPlural: boolean,
+  violations: GuardrailViolation[],
+): void {
+  if (parts.length !== 2) {
+    violations.push({
+      file: ctx.filePath,
+      line,
+      rule: "sql-schema",
+      message: `Table "${rawTarget}" must be schema-qualified.`,
+    });
+    return;
+  }
+  const schema = unquoteSqlIdentifier(parts[0]!);
+  const table = unquoteSqlIdentifier(parts[1]!);
+  if (!ctx.allowedSchemas.has(schema)) {
+    violations.push({
+      file: ctx.filePath,
+      line,
+      rule: "sql-schema",
+      message: `Schema "${schema}" is not in allowedSchemas.`,
+    });
+  }
+  if (checkPlural && ctx.enforcePlural && !isValidPluralTableName(table)) {
+    violations.push({
+      file: ctx.filePath,
+      line,
+      rule: "sql-table-name",
+      message: `Table "${rawTarget}" must be a single lowercase plural word.`,
+    });
+  }
+}
+
+function checkCtasOutputLabels(
+  ctx: SqlCheckContext,
+  queryStart: number,
+  queryEnd: number,
+  violations: GuardrailViolation[],
+): void {
+  let cursor = queryStart;
+  while (cursor < queryEnd && /\s/.test(ctx.stripped[cursor]!)) cursor += 1;
+  let end = queryEnd;
+  if (ctx.stripped[cursor] === "(") {
+    const closeParen = findSqlCloseParen(ctx.stripped, cursor);
+    if (closeParen === -1 || closeParen >= queryEnd) return;
+    cursor += 1;
+    end = closeParen;
+    while (cursor < end && /\s/.test(ctx.stripped[cursor]!)) cursor += 1;
+  }
+  const selectMatch = /^SELECT\s+(?:ALL\s+|DISTINCT\s+)?/i.exec(ctx.stripped.slice(cursor, end));
+  if (!selectMatch) return;
+  const listStart = cursor + selectMatch[0].length;
+  const maskedTail = maskSqlQuotesAndParens(ctx.stripped.slice(listStart, end), true);
+  const endMatch = SELECT_CLAUSE_END_PATTERN.exec(maskedTail);
+  const listEnd = endMatch ? listStart + endMatch.index : end;
+  for (const item of splitTopLevelSqlItems(ctx.stripped.slice(listStart, listEnd))) {
+    const aliasMatch = SELECT_ALIAS_PATTERN.exec(item.text);
+    const bareMatch = aliasMatch ? null : BARE_COLUMN_REF_PATTERN.exec(item.text);
+    const rawCol = aliasMatch?.[1] ?? bareMatch?.[1];
+    if (!rawCol) continue;
+    const col = unquoteSqlIdentifier(rawCol);
+    if (BOOLEAN_PREFIX_PATTERN.test(col)) {
+      violations.push({
+        file: ctx.filePath,
+        line: lineNumberAt(ctx.stripped, listStart + item.offset),
+        rule: "sql-boolean-prefix",
+        message: `Column "${col}" uses forbidden boolean prefix.`,
+      });
+    }
+  }
+}
 
 export function isValidPluralTableName(table: string): boolean {
   if (!/^[a-z]+$/.test(table) || table.length < 2) return false;
@@ -120,46 +202,47 @@ function checkCreateTableStatements(ctx: SqlCheckContext, violations: GuardrailV
     if (!parsedTarget) continue;
     const rawTarget = ctx.stripped.slice(afterHeader, parsedTarget.end).trim();
     const line = lineNumberAt(ctx.stripped, offset);
-    if (parsedTarget.parts.length !== 2) {
-      violations.push({
-        file: ctx.filePath,
-        line,
-        rule: "sql-schema",
-        message: `Table "${rawTarget}" must be schema-qualified.`,
-      });
-    } else {
-      const schema = unquoteSqlIdentifier(parsedTarget.parts[0]!);
-      const table = unquoteSqlIdentifier(parsedTarget.parts[1]!);
-      if (!ctx.allowedSchemas.has(schema)) {
-        violations.push({
-          file: ctx.filePath,
-          line,
-          rule: "sql-schema",
-          message: `Schema "${schema}" is not in allowedSchemas.`,
-        });
-      }
-      if (ctx.enforcePlural && !isValidPluralTableName(table)) {
-        violations.push({
-          file: ctx.filePath,
-          line,
-          rule: "sql-table-name",
-          message: `Table "${rawTarget}" must be a single lowercase plural word.`,
-        });
-      }
-    }
+    validateSqlTableTarget(ctx, parsedTarget.parts, rawTarget, line, true, violations);
     if (!ctx.forbidBooleanPrefix) continue;
-    const openParen = findNextTopLevelSqlChar(ctx.stripped, parsedTarget.end, "(");
     const semi = findNextTopLevelSqlChar(ctx.stripped, parsedTarget.end, ";");
-    if (openParen === -1 || (semi !== -1 && openParen >= semi)) continue;
-    const between = maskSqlQuotesAndParens(ctx.stripped.slice(parsedTarget.end, openParen), true);
-    if (/\bAS\s+SELECT\b|\bPARTITION\s+OF\b/i.test(between)) continue;
+    const stmtEnd = semi === -1 ? ctx.stripped.length : semi;
+    const openParen = findNextTopLevelSqlChar(ctx.stripped, parsedTarget.end, "(");
+    const hasParenBeforeSemi = openParen !== -1 && openParen < stmtEnd;
+    const beforeParenEnd = hasParenBeforeSemi ? openParen : stmtEnd;
+    const beforeParenMask = maskSqlQuotesAndParens(
+      ctx.stripped.slice(parsedTarget.end, beforeParenEnd),
+      true,
+    );
+    if (/\bPARTITION\s+OF\b/i.test(beforeParenMask)) continue;
+    const asMatch = /\bAS\b/i.exec(beforeParenMask);
+    if (asMatch && (!hasParenBeforeSemi || asMatch.index < openParen - parsedTarget.end)) {
+      checkCtasOutputLabels(
+        ctx,
+        parsedTarget.end + asMatch.index + asMatch[0].length,
+        stmtEnd,
+        violations,
+      );
+      continue;
+    }
+    if (!hasParenBeforeSemi) continue;
     const closeParen = findSqlCloseParen(ctx.stripped, openParen);
     if (closeParen === -1) continue;
+    const afterParenMask = maskSqlQuotesAndParens(
+      ctx.stripped.slice(closeParen + 1, stmtEnd),
+      true,
+    );
+    const isCtasWithCols = /^\s*AS\b/i.test(afterParenMask);
     for (const item of splitTopLevelSqlItems(ctx.stripped.slice(openParen + 1, closeParen))) {
-      const colMatch = COLUMN_DECL_PATTERN.exec(item.text);
+      const colMatch = isCtasWithCols
+        ? new RegExp(`^(${SQL_IDENT_PART})$`).exec(item.text)
+        : COLUMN_DECL_PATTERN.exec(item.text);
       const rawCol = colMatch?.[1];
       if (!rawCol) continue;
-      if (!rawCol.startsWith('"') && SQL_TABLE_CONSTRAINT_KEYWORDS.has(rawCol.toLowerCase())) {
+      if (
+        !isCtasWithCols &&
+        !rawCol.startsWith('"') &&
+        SQL_TABLE_CONSTRAINT_KEYWORDS.has(rawCol.toLowerCase())
+      ) {
         continue;
       }
       const col = unquoteSqlIdentifier(rawCol);
@@ -184,6 +267,15 @@ function checkAlterTableStatement(
   if (!header) return;
   const parsedTarget = readQualifiedSqlTargetAt(stmt.text, header[0].length);
   if (!parsedTarget) return;
+  const rawTarget = stmt.text.slice(header[0].length, parsedTarget.end).trim();
+  validateSqlTableTarget(
+    ctx,
+    parsedTarget.parts,
+    rawTarget,
+    lineNumberAt(ctx.stripped, stmt.startOffset),
+    false,
+    violations,
+  );
   let actionsStart = parsedTarget.end;
   while (actionsStart < stmt.text.length && /\s/.test(stmt.text[actionsStart]!)) actionsStart += 1;
   if (stmt.text[actionsStart] === "*") {

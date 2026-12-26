@@ -11,19 +11,11 @@ export interface SqlTextSlice {
 }
 
 function isSqlIdentChar(ch: string | undefined): boolean {
-  return ch !== undefined && /[A-Za-z0-9_$]/.test(ch);
+  return ch !== undefined && /[A-Za-z0-9_$\x80-\uffff]/.test(ch);
 }
 
 function isSqlIdentStart(ch: string | undefined): boolean {
-  return ch !== undefined && /[A-Za-z_$]/.test(ch);
-}
-
-function isDollarTagStart(ch: string | undefined): boolean {
   return ch !== undefined && /[A-Za-z_\x80-\uffff]/.test(ch);
-}
-
-function isDollarTagPart(ch: string | undefined): boolean {
-  return ch !== undefined && /[A-Za-z0-9_\x80-\uffff]/.test(ch);
 }
 
 export function skipSqlDoubleQuoted(text: string, quoteStart: number): number {
@@ -43,9 +35,9 @@ function matchDollarQuoteTagEnd(source: string, dollarIndex: number): number {
   if (isSqlIdentChar(source[dollarIndex - 1])) return -1;
   const next = source[dollarIndex + 1];
   if (next === "$") return dollarIndex + 2;
-  if (!isDollarTagStart(next)) return -1;
+  if (!isSqlIdentStart(next)) return -1;
   let cursor = dollarIndex + 2;
-  while (cursor < source.length && isDollarTagPart(source[cursor])) cursor += 1;
+  while (cursor < source.length && isSqlIdentChar(source[cursor])) cursor += 1;
   return source[cursor] === "$" ? cursor + 1 : -1;
 }
 

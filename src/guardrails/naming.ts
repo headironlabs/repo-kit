@@ -363,7 +363,14 @@ export function checkIdentifierNaming(
       const stripped = stripSqlCommentsAndStrings(file.content);
       for (const match of stripped.matchAll(/(?:"(?:[^"]|"")+"|\b[A-Za-z_][A-Za-z0-9_$]*)/g)) {
         const rawToken = match[0];
-        const ident = rawToken.startsWith('"') ? unquoteSqlIdentifier(rawToken) : rawToken;
+        const isQuoted = rawToken.startsWith('"');
+        const ident = isQuoted ? unquoteSqlIdentifier(rawToken) : rawToken;
+        if (!isQuoted) {
+          const after = stripped.slice((match.index ?? 0) + rawToken.length);
+          if (ident.toLowerCase() === "admin" && /^\s+(?:OPTION|TRUE|FALSE)\b/i.test(after)) {
+            continue;
+          }
+        }
         const banned = findBannedToken(file.path, ident, bannedTokens, allowlist);
         if (banned) {
           violations.push({

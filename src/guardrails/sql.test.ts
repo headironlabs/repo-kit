@@ -27,6 +27,7 @@ test("CREATE TABLE enforces schema qualification, allowed schemas, plural names,
     "CREATE TABLE scheduling.criteria (id uuid PRIMARY KEY);",
     "CREATE TABLE Scheduling.Periods (id uuid PRIMARY KEY);",
     "CREATE TABLE scheduling.summaries AS SELECT count(*) FROM scheduling.periods;",
+    "CREATE TABLE scheduling.activeitems AS (SELECT id, is_active AS active FROM scheduling.periods);",
     "CREATE TABLE scheduling.archives PARTITION OF scheduling.periods FOR VALUES FROM (1) TO (2);",
   ].join("\n");
   assert.deepEqual(checkSqlFile("migrations/clean.sql", clean, DEFAULT_SQL_CONFIG), []);
@@ -42,12 +43,16 @@ test("CREATE TABLE enforces schema qualification, allowed schemas, plural names,
     'CREATE TABLE "SCHEDULING"."ASSIGNMENTS" (id uuid);',
     'CREATE TABLE scheduling.shift_assignment (id uuid, "col)1" text, is_active boolean);',
     "CREATE TABLE scheduling.assignments$archive (id uuid, has_override boolean, can_edit boolean);",
+    "CREATE TABLE scheduling.summaries AS SELECT active AS is_flag FROM scheduling.periods;",
+    "CREATE TABLE scheduling.deriveditems (is_derived) AS SELECT active FROM scheduling.periods;",
   ].join("\n");
   const hits = checkSqlFile("migrations/bad.sql", bad, DEFAULT_SQL_CONFIG);
   assert.equal(hits.filter((item) => item.rule === "sql-schema").length, 3);
   assert.equal(hits.filter((item) => item.rule === "sql-table-name").length, 4);
-  assert.equal(hits.filter((item) => item.rule === "sql-boolean-prefix").length, 3);
+  assert.equal(hits.filter((item) => item.rule === "sql-boolean-prefix").length, 5);
   assert.ok(hits.some((item) => item.line === 5 && item.rule === "sql-boolean-prefix"));
+  assert.ok(hits.some((item) => item.line === 7 && item.rule === "sql-boolean-prefix"));
+  assert.ok(hits.some((item) => item.line === 8 && item.rule === "sql-boolean-prefix"));
 });
 
 test("ALTER TABLE, lock ordering, and direct/default GRANT UPDATE enforce least privilege", () => {
@@ -84,6 +89,7 @@ test("ALTER TABLE, lock ordering, and direct/default GRANT UPDATE enforce least 
     "ALTER TABLE scheduling.assignments RENAME COLUMN active TO is_active;",
     "ALTER TABLE scheduling.assignments RENAME TO shift_assignment;",
     "ALTER TABLE scheduling.assignments SET SCHEMA public;",
+    "ALTER TABLE public.assignments ADD COLUMN archived boolean;",
     "SELECT id FROM scheduling.assignments WHERE id IN (SELECT id FROM scheduling.assignments ORDER BY id) LIMIT 5 FOR UPDATE;",
     "SELECT id FROM scheduling.assignments FETCH FIRST 5 ROWS ONLY FOR UPDATE;",
     'SELECT id AS "order by" FROM scheduling.assignments LIMIT 5 FOR UPDATE;',
@@ -106,7 +112,7 @@ test("ALTER TABLE, lock ordering, and direct/default GRANT UPDATE enforce least 
   assert.equal(hits.filter((item) => item.rule === "sql-limit-for-update").length, 4);
   assert.equal(hits.filter((item) => item.rule === "sql-blanket-update-grant").length, 12);
   assert.equal(hits.filter((item) => item.rule === "sql-table-name").length, 1);
-  assert.equal(hits.filter((item) => item.rule === "sql-schema").length, 1);
+  assert.equal(hits.filter((item) => item.rule === "sql-schema").length, 2);
 });
 
 test("SQL lexer handles nested comments, backslash strings, double quotes, and dollar quoting", () => {
@@ -116,16 +122,18 @@ test("SQL lexer handles nested comments, backslash strings, double quotes, and d
     "SELECT E'escaped\\'; GRANT ALL ON scheduling.assignments TO acme_app; -- ';",
     'CREATE TABLE scheduling."fake--" (id uuid, "semi;col" text);',
     "SELECT $$GRANT ALL ON scheduling.assignments TO acme_app;$$;",
+    "SELECT 1 AS β$tag$; GRANT UPDATE ON scheduling.assignments TO acme_app; SELECT 2 AS γ$tag$;",
     "GRANT UPDATE ON scheduling.assignments TO acme_app;",
   ].join("\n");
   const stripped = stripSqlCommentsAndStrings(sql);
-  assert.equal(splitSqlStatements(stripped).length, 5);
+  assert.equal(splitSqlStatements(stripped).length, 8);
   const hits = checkSqlFile("migrations/lexer.sql", sql, DEFAULT_SQL_CONFIG);
   assert.deepEqual(
     hits.map((item) => [item.line, item.rule]),
     [
       [4, "sql-table-name"],
       [6, "sql-blanket-update-grant"],
+      [7, "sql-blanket-update-grant"],
     ],
   );
 });
@@ -137,6 +145,8 @@ test("SQL toggles and naming integration work through evaluateCoreGuardrails", (
     `/* ${banned[1]} block ignored */`,
     `SELECT '${banned[2]} literal ignored';`,
     `CREATE TABLE scheduling.single_item (id uuid, is_flag boolean, ${banned[0]}_user_id uuid, "${banned[2]}Pool" text);`,
+    `GRANT acme_migrator TO acme_app WITH ${banned[0]!.toUpperCase()} OPTION;`,
+    "GRANT UPDATE ON scheduling.single_item TO acme_app;",
     "SELECT id FROM scheduling.single_item LIMIT 1 FOR UPDATE;",
   ].join("\n");
   const namingHits = checkIdentifierNaming([{ path: "migrations/001.SQL", content: sql }], {
@@ -173,6 +183,6 @@ test("SQL toggles and naming integration work through evaluateCoreGuardrails", (
   );
   assert.deepEqual(
     violations.map((item) => item.rule),
-    ["identifier-abbreviation", "identifier-abbreviation"],
+    ["identifier-abbreviation", "identifier-abbreviation", "sql-blanket-update-grant"],
   );
 });
