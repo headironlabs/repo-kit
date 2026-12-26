@@ -33,8 +33,71 @@ export interface CoreGuardrailRunOptions extends LimitCheckOptions {
   readonly repoRoot: string;
 }
 
-const CHECKABLE_TEXT_SOURCE_PATTERN =
-  /(?:^|\/)(?:Cargo\.toml|Cargo\.lock|clippy\.toml|package\.json)$|\.(?:rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|sh|sql|css|ya?ml|toml|json)$/;
+const CHECKABLE_TEXT_BASENAMES = new Set([
+  ".editorconfig",
+  ".gitattributes",
+  ".gitignore",
+  ".npmrc",
+  ".prettierignore",
+  ".prettierrc",
+  ".tool-versions",
+  "cargo.lock",
+  "cargo.toml",
+  "clippy.toml",
+  "codeowners",
+  "dockerfile",
+  "license",
+  "makefile",
+  "package.json",
+]);
+
+const CHECKABLE_TEXT_EXTENSIONS = new Set([
+  ".adoc",
+  ".bash",
+  ".cfg",
+  ".cjs",
+  ".conf",
+  ".css",
+  ".csv",
+  ".cts",
+  ".diff",
+  ".htm",
+  ".html",
+  ".ini",
+  ".js",
+  ".json",
+  ".jsonc",
+  ".jsx",
+  ".lock",
+  ".markdown",
+  ".md",
+  ".mdx",
+  ".mjs",
+  ".mts",
+  ".patch",
+  ".rs",
+  ".rst",
+  ".scss",
+  ".sh",
+  ".sql",
+  ".svg",
+  ".toml",
+  ".ts",
+  ".tsv",
+  ".tsx",
+  ".txt",
+  ".xml",
+  ".yaml",
+  ".yml",
+  ".zsh",
+]);
+
+function isCheckableTextPath(relPath: string): boolean {
+  const base = posix.basename(relPath).toLowerCase();
+  if (CHECKABLE_TEXT_BASENAMES.has(base)) return true;
+  const ext = posix.extname(base);
+  return ext.length > 0 && CHECKABLE_TEXT_EXTENSIONS.has(ext);
+}
 
 const cmpAscii = (left: string, right: string): number =>
   left < right ? -1 : left > right ? 1 : 0;
@@ -156,7 +219,7 @@ export function evaluateCoreGuardrails(
   const { guardrails } = config;
   const violations: GuardrailViolation[] = [];
   for (const file of files.rawFiles) {
-    if (file.raw.includes(0) && CHECKABLE_TEXT_SOURCE_PATTERN.test(file.path)) {
+    if (file.raw.includes(0) && isCheckableTextPath(file.path)) {
       violations.push({
         file: file.path,
         line: 1,
