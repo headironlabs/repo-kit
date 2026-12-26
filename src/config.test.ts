@@ -1,0 +1,301 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { defineRepoKitConfig, type RepoKitConfig } from "./config.ts";
+
+function baseConfig(): RepoKitConfig {
+  return {
+    identity: {
+      repository: "acme/ledger",
+      repositoryId: 1001,
+      organizationId: 2002,
+      operatorActorIds: [3003],
+      app: {
+        id: 4004,
+        slug: "gatekeeper",
+        botLogin: "gatekeeper[bot]",
+        clientIdEnv: "GATEKEEPER_CLIENT_ID",
+        privateKeyEnv: "GATEKEEPER_PRIVATE_KEY",
+      },
+    },
+    guardrails: {
+      limits: {
+        mode: "zero-debt",
+        maxFileLines: 500,
+        maxFunctionLines: 150,
+        includeTestsInFileSize: true,
+      },
+      naming: {
+        bannedTokens: ["admin", "auth", "db"],
+        allowlist: [
+          {
+            pathPrefix: "packages/compat",
+            identifier: "legacyEntry",
+            reason: "Published external contract",
+          },
+        ],
+      },
+      sql: {
+        allowedSchemas: ["identity", "ledger"],
+        runtimeGrantees: ["ledger_app"],
+      },
+      openapi: {
+        specGlobs: ["openapi/**/*.yaml"],
+        requiredPathPrefixes: ["/api/v1/"],
+      },
+    },
+    reviewApproval: {
+      targetBranches: [
+        { base: "dev", allowedHeads: { kind: "non-protected" } },
+        { base: "main", allowedHeads: { kind: "exact", branch: "dev" } },
+      ],
+      reviewProviders: {
+        accepted: ["cubic", "codex"],
+        enforceSecurityReviewWhenPresent: true,
+      },
+      ciVerification: {
+        kind: "ruleset-workflow",
+        trustedWorkflows: [{ path: ".github/workflows/ci.yml", workflowId: 5005 }],
+      },
+      executorFreeze: {
+        mode: "directory-lock",
+        exactFiles: ["pnpm-lock.yaml", "repo-kit.config.ts"],
+        prefixes: [".github/"],
+        allowedBareImports: ["@headironlabs/repo-kit"],
+        frozenPackageJsonScripts: ["check:executor-freeze"],
+      },
+    },
+  };
+}
+
+test("defineRepoKitConfig validates, populates defaults, and deeply freezes a valid configuration", () => {
+  const raw = baseConfig();
+  const frozen = defineRepoKitConfig(raw);
+  assert.equal(frozen.identity.repository, "acme/ledger");
+  assert.equal(Object.isFrozen(frozen), true);
+  assert.equal(Object.isFrozen(frozen.identity), true);
+  assert.equal(Object.isFrozen(frozen.reviewApproval?.targetBranches), true);
+  assert.equal(Object.isFrozen(frozen.reviewApproval?.targetBranches[0]), true);
+  assert.equal(Object.isFrozen(frozen.reviewApproval?.targetBranches[0]?.allowedHeads), true);
+
+  const defaulted = defineRepoKitConfig({
+    ...raw,
+    guardrails: {
+      ...raw.guardrails,
+      limits: { mode: "zero-debt" },
+    },
+  });
+  assert.equal(defaulted.guardrails.limits.maxFileLines, 500);
+  assert.equal(defaulted.guardrails.limits.maxFunctionLines, 150);
+});
+
+test("defineRepoKitConfig rejects invalid repository, actor, and cross-product limit configs", () => {
+  const badRepo = baseConfig();
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...badRepo,
+        identity: {
+          ...badRepo.identity,
+          repository: "../escape" as `${string}/${string}`,
+        },
+      }),
+    /identity\.repository/,
+  );
+
+  const dupActor = baseConfig();
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...dupActor,
+        identity: { ...dupActor.identity, operatorActorIds: [3003, 3003] },
+      }),
+    /duplicate operatorActorId/,
+  );
+
+  const zeroDebtWithBaseline = baseConfig();
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...zeroDebtWithBaseline,
+        guardrails: {
+          ...zeroDebtWithBaseline.guardrails,
+          limits: {
+            mode: "zero-debt",
+            fileSizeBaselinePath: "tools/baseline.json",
+          },
+        },
+      }),
+    /zero-debt mode must not configure baseline paths/,
+  );
+
+  const ratchetWithoutBaseline = baseConfig();
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...ratchetWithoutBaseline,
+        guardrails: {
+          ...ratchetWithoutBaseline.guardrails,
+          limits: { mode: "ratchet" },
+        },
+      }),
+    /ratchet mode requires at least one baseline path/,
+  );
+
+  const ratchetWithTraversal = baseConfig();
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...ratchetWithTraversal,
+        guardrails: {
+          ...ratchetWithTraversal.guardrails,
+          limits: { mode: "ratchet", fileSizeBaselinePath: "../baseline.json" },
+        },
+      }),
+    /without parent traversal/,
+  );
+});
+
+test("defineRepoKitConfig validates SQL, OpenAPI, and reviewApproval constraints", () => {
+  const cfg = baseConfig();
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        guardrails: {
+          ...cfg.guardrails,
+          sql: {
+            allowedSchemas: ["BAD-SCHEMA"],
+            runtimeGrantees: ["ledger_app"],
+          },
+        },
+      }),
+    /invalid SQL schema name/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        guardrails: {
+          ...cfg.guardrails,
+          openapi: {
+            specGlobs: ["api.yaml"],
+            requiredPathPrefixes: ["api/v1"],
+          },
+        },
+      }),
+    /must start with \//,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        guardrails: {
+          ...cfg.guardrails,
+          naming: {
+            allowlist: [{ pathPrefix: "src", identifier: "x", reason: "  " }],
+          },
+        },
+      }),
+    /reason must be non-empty/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        guardrails: {
+          ...cfg.guardrails,
+          naming: {
+            allowlist: [{ pathPrefix: "C:\\outside\\file", identifier: "x", reason: "test" }],
+          },
+        },
+      }),
+    /without parent traversal/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        reviewApproval: {
+          ...cfg.reviewApproval!,
+          targetBranches: [],
+        },
+      }),
+    /targetBranches must be non-empty/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        reviewApproval: {
+          ...cfg.reviewApproval!,
+          targetBranches: [
+            {
+              base: "dev",
+              allowedHeads: { kind: "unknown" } as unknown as {
+                kind: "non-protected";
+              },
+            },
+          ],
+        },
+      }),
+    /unsupported allowedHeads\.kind/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        reviewApproval: {
+          ...cfg.reviewApproval!,
+          ciVerification: { kind: "unknown" } as unknown as {
+            kind: "native-receipt";
+            unifiedWorkflow: string;
+            jobNamePrefix: string;
+            receiptMarker: string;
+          },
+        },
+      }),
+    /unsupported ciVerification\.kind/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        reviewApproval: {
+          ...cfg.reviewApproval!,
+          executorFreeze: {
+            ...cfg.reviewApproval!.executorFreeze,
+            exactFiles: ["../outside.ts"],
+          },
+        },
+      }),
+    /without parent traversal/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        reviewApproval: {
+          ...cfg.reviewApproval!,
+          executorFreeze: {
+            ...cfg.reviewApproval!.executorFreeze,
+            prefixes: ["../escape/"],
+          },
+        },
+      }),
+    /without parent traversal/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        reviewApproval: {
+          ...cfg.reviewApproval!,
+          executorFreeze: {
+            ...cfg.reviewApproval!.executorFreeze,
+            frozenWorkspaceManifests: ["packages/../../secret.toml"],
+          },
+        },
+      }),
+    /without parent traversal/,
+  );
+});
