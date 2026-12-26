@@ -1,6 +1,7 @@
 import {
   MAX_OPENAPI_NESTING_DEPTH,
   MAX_YAML_ALIAS_COUNT,
+  MAX_YAML_ALIAS_EXPANSION_NODES,
   encodeOpenApiPath,
   getOwnProp,
   isPlainRecord,
@@ -14,6 +15,7 @@ import type { GuardrailViolation, TrackedTextFile } from "./scanners.ts";
 export {
   MAX_OPENAPI_NESTING_DEPTH,
   MAX_YAML_ALIAS_COUNT,
+  MAX_YAML_ALIAS_EXPANSION_NODES,
   encodeOpenApiPath,
   getOwnProp,
   isPlainRecord,

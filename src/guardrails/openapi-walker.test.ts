@@ -350,3 +350,85 @@ test("OpenAPI parser bounds deep JSON and YAML nesting without overflowing the s
   assert.equal(yaml150Hit[0]?.rule, "openapi-parse");
   assert.match(yaml150Hit[0]?.message ?? "", /maximum nesting depth/);
 });
+
+test("OpenAPI parser enforces file-wide YAML alias, expansion, cycle, and scalar-key budgets", () => {
+  const manyAnchors = ["openapi: 3.1.0"];
+  for (let i = 0; i < 11; i += 1) {
+    manyAnchors.push(`a${i}: &a${i} { k: v }`);
+    manyAnchors.push(`r${i}: [*a${i}, *a${i}, *a${i}]`);
+  }
+  const countHit = checkOpenApiFileNaming(
+    { path: "openapi.yaml", content: manyAnchors.join("\n") },
+    findFirstBanned,
+  );
+  assert.match(countHit[0]?.message ?? "", /YAML alias budget exceeded \(32\)/);
+
+  const chainBomb = [
+    "openapi: 3.1.0",
+    "l0: &l0 [1, 1, 1]",
+    "l1: &l1 [*l0, *l0, *l0]",
+    "l2: &l2 [*l1, *l1, *l1]",
+    "l3: &l3 [*l2, *l2, *l2]",
+    "l4: &l4 [*l3, *l3, *l3]",
+    "l5: &l5 [*l4, *l4, *l4]",
+    "l6: &l6 [*l5, *l5, *l5]",
+    "l7: &l7 [*l6, *l6, *l6]",
+    "l8: &l8 [*l7, *l7, *l7]",
+  ].join("\n");
+  const expandHit = checkOpenApiFileNaming(
+    { path: "openapi.yaml", content: chainBomb },
+    findFirstBanned,
+  );
+  assert.match(expandHit[0]?.message ?? "", /YAML alias expansion node budget exceeded \(4096\)/);
+
+  const cyclicHit = checkOpenApiFileNaming(
+    { path: "openapi.yaml", content: "openapi: 3.1.0\nself: &self [*self]\n" },
+    findFirstBanned,
+  );
+  assert.match(cyclicHit[0]?.message ?? "", /Cyclic YAML alias/);
+  assert.equal(cyclicHit[0]?.line, 2);
+
+  const missingHit = checkOpenApiFileNaming(
+    { path: "openapi.yaml", content: "openapi: 3.1.0\nx: *missing\n" },
+    findFirstBanned,
+  );
+  assert.match(missingHit[0]?.message ?? "", /Unresolved YAML alias/);
+  assert.equal(missingHit[0]?.line, 2);
+
+  const shadowed = [
+    "openapi: 3.1.0",
+    "info:",
+    "  title: &t Ledger",
+    "paths:",
+    "  /items:",
+    "    get:",
+    `      operationId: &op get_${BANNED[2]}`,
+    "      summary: *t",
+    "  /other:",
+    "    get:",
+    "      operationId: *op",
+    "      summary: &t Updated",
+    "      description: *t",
+  ].join("\n");
+  assert.deepEqual(
+    checkOpenApiFileNaming({ path: "openapi.yaml", content: shadowed }, findFirstBanned).map(
+      (h) => h.line,
+    ),
+    [7, 11],
+  );
+
+  const nonScalarKeyHit = checkOpenApiFileNaming(
+    { path: "openapi.yaml", content: "openapi: 3.1.0\n[a, b]: 1\n" },
+    findFirstBanned,
+  );
+  assert.match(
+    nonScalarKeyHit[0]?.message ?? "",
+    /YAML map keys in OpenAPI documents must be scalars\./,
+  );
+
+  const dupAliasKeyHit = checkOpenApiFileNaming(
+    { path: "openapi.yaml", content: "openapi: 3.1.0\nx: &k paths\n*k : {}\npaths: {}\n" },
+    findFirstBanned,
+  );
+  assert.match(dupAliasKeyHit[0]?.message ?? "", /Duplicate YAML key "paths"\./);
+});
