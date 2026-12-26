@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { GuardrailOpenApiConfig } from "../config.ts";
 import { checkOpenApiFile, checkOpenApiGuardrails } from "./index.ts";
-import { MAX_FILE_OPERATIONS, MAX_SCHEMA_EVALUATIONS } from "./openapi-contract.ts";
+import {
+  MAX_FILE_OPERATIONS,
+  MAX_METHOD_NAME_LENGTH,
+  MAX_OPERATION_PARAMETERS,
+  MAX_PARAM_NAME_LENGTH,
+  MAX_SCHEMA_EVALUATIONS,
+  compilePosixGlobs,
+} from "./openapi-budget.ts";
 import { MAX_OPENAPI_SPEC_FILES, MAX_TOTAL_OPENAPI_VIOLATIONS } from "./openapi.ts";
 
 const CONFIG: GuardrailOpenApiConfig = {
@@ -269,4 +276,134 @@ test("checkOpenApiFile bounds route segments, diagnostics, and total operations"
   const truncHits = totalCapHits.filter((hit) => hit.rule === "openapi-parse");
   assert.equal(truncHits.length, 1);
   assert.match(truncHits[0]?.message ?? "", /aggregate diagnostic budget exceeded/);
+});
+
+test("checkOpenApiFile bounds shared response media, x-* extension work, and identifier lengths", () => {
+  const manyMedia: Record<string, unknown> = {};
+  for (let i = 0; i <= MAX_OPERATION_PARAMETERS; i += 1) manyMedia[`application/x-t-${i}`] = {};
+  manyMedia["image/webp"] = {};
+  const sharedMediaSpec = JSON.stringify({
+    openapi: "3.1.0",
+    components: {
+      responses: { R200: { description: "ok", content: manyMedia } },
+    },
+    paths: {
+      "/api/v1/icons/{id}.webp": {
+        get: {
+          parameters: [{ name: "id", in: "path", required: true }],
+          responses: { "200": { $ref: "#/components/responses/R200" } },
+        },
+      },
+    },
+  });
+  const mediaHits = checkOpenApiFile("api/openapi.json", sharedMediaSpec, CONFIG);
+  assert.equal(mediaHits.length, 1);
+  assert.equal(mediaHits[0]?.rule, "openapi-parse");
+  assert.match(mediaHits[0]?.message ?? "", /media-type budget exceeded/);
+
+  const validSharedWebpSpec = JSON.stringify({
+    openapi: "3.1.0",
+    components: {
+      responses: {
+        R200: { description: "ok", content: { "image/webp; charset=utf-8": {} } },
+      },
+    },
+    paths: {
+      "/api/v1/a/{id}.webp": {
+        get: {
+          parameters: [{ name: "id", in: "path", required: true }],
+          responses: { "200": { $ref: "#/components/responses/R200" } },
+        },
+      },
+      "/api/v1/b/{id}.webp": {
+        get: {
+          parameters: [{ name: "id", in: "path", required: true }],
+          responses: { "200": { $ref: "#/components/responses/R200" } },
+        },
+      },
+    },
+  });
+  assert.deepEqual(checkOpenApiFile("api/openapi.json", validSharedWebpSpec, CONFIG), []);
+
+  const manyExtKeys: Record<string, unknown> = {
+    "application/json": { schema: { type: "object", properties: { id: { type: "string" } } } },
+  };
+  for (let i = 0; i < 1500; i += 1) manyExtKeys[`x-${i}`] = 1;
+  const extPaths: Record<string, unknown> = {};
+  for (let i = 0; i < 200; i += 1) {
+    extPaths[`/api/v1/item-${i}`] = {
+      post: {
+        requestBody: { $ref: "#/components/requestBodies/Shared" },
+        responses: { "200": { description: "ok" } },
+      },
+    };
+  }
+  const xExtSpec = JSON.stringify({
+    openapi: "3.1.0",
+    components: { requestBodies: { Shared: { content: manyExtKeys } } },
+    paths: extPaths,
+  });
+  assert.deepEqual(checkOpenApiFile("api/openapi.json", xExtSpec, CONFIG), []);
+
+  const longMethod = "M".repeat(MAX_METHOD_NAME_LENGTH + 1);
+  const longMethodSpec = JSON.stringify({
+    openapi: "3.2.0",
+    paths: {
+      "/api/v1/items": {
+        additionalOperations: { [longMethod]: { responses: { "200": { description: "ok" } } } },
+      },
+    },
+  });
+  const longMethodHits = checkOpenApiFile("api/openapi.json", longMethodSpec, CONFIG);
+  assert.equal(longMethodHits.length, 1);
+  assert.match(longMethodHits[0]?.message ?? "", /method name budget exceeded/);
+
+  const longParamSpec = JSON.stringify({
+    openapi: "3.1.0",
+    paths: {
+      "/api/v1/items": {
+        get: {
+          parameters: [{ name: "a".repeat(MAX_PARAM_NAME_LENGTH + 1), in: "query" }],
+          responses: { "200": { description: "ok" } },
+        },
+      },
+    },
+  });
+  const longParamHits = checkOpenApiFile("api/openapi.json", longParamSpec, CONFIG);
+  assert.equal(longParamHits.length, 1);
+  assert.match(longParamHits[0]?.message ?? "", /parameter name budget exceeded/);
+});
+
+test("compilePosixGlobs supports braces, globstars, leading slashes, and resists backtracking", () => {
+  const matchSpec = compilePosixGlobs(["api/openapi*.{json,yaml,yml}", "openapi/**/*.yaml"]);
+  assert.equal(matchSpec("api/openapi.json"), true);
+  assert.equal(matchSpec("api/openapi-v2.yaml"), true);
+  assert.equal(matchSpec("openapi/a.yaml"), true);
+  assert.equal(matchSpec("openapi/v1/a.yaml"), true);
+  assert.equal(matchSpec("src/index.ts"), false);
+
+  const matchDownload = compilePosixGlobs(["**/payroll-csv", "/api/v1/*.csv"]);
+  assert.equal(matchDownload("/api/v1/payroll-csv"), true);
+  assert.equal(matchDownload("/payroll-csv"), true);
+  assert.equal(matchDownload("/api/v1/export.csv"), true);
+  assert.equal(matchDownload("api/v1/export.csv"), false);
+
+  const adversarial = compilePosixGlobs(["/api/*a*a*a*a*a*a*a*a*a*a*x"]);
+  assert.equal(adversarial(`/api/${"a".repeat(500)}`), false);
+
+  const matchPlaceholders = compilePosixGlobs([
+    "/api/v1/workspaces/{id}/csv",
+    "/api/v1/{id}/export.{csv,ics}",
+  ]);
+  assert.equal(matchPlaceholders("/api/v1/workspaces/{id}/csv"), true);
+  assert.equal(matchPlaceholders("/api/v1/workspaces/id/csv"), false);
+  assert.equal(matchPlaceholders("/api/v1/{id}/export.ics"), true);
+
+  const matchChildren = compilePosixGlobs(["/api/v1/exports/**"]);
+  assert.equal(matchChildren("/api/v1/exports"), false);
+  assert.equal(matchChildren("/api/v1/exports/1"), true);
+
+  const matchHidden = compilePosixGlobs(["**/*.json"]);
+  assert.equal(matchHidden(".github/openapi.json"), false);
+  assert.equal(matchHidden("api/.hidden/openapi.json"), false);
 });
