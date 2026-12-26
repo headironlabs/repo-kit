@@ -157,7 +157,10 @@ function assertPositiveSafeInt(value: unknown, label: string): void {
 function assertSafeRelativePath(value: unknown, label: string): void {
   assertValid(typeof value === "string" && value.trim().length > 0, `${label} must be non-empty`);
   assertValid(
-    !value.startsWith("/") && !value.startsWith("\\") && !value.split(/[\\/]+/).includes(".."),
+    !value.startsWith("/") &&
+      !value.startsWith("\\") &&
+      !/^[A-Za-z]:/.test(value) &&
+      !value.split(/[\\/]+/).includes(".."),
     `${label} must be a relative path without parent traversal`,
   );
 }
@@ -300,6 +303,17 @@ function validateReviewApproval(review: ReviewApprovalConfig): void {
         rule.allowedHeads.branch.trim().length > 0,
         "exact head branch must be non-empty",
       );
+    } else if (rule.allowedHeads.kind === "non-protected") {
+      if (rule.allowedHeads.forbiddenPrefixes !== undefined) {
+        assertNonEmptyStrings(
+          rule.allowedHeads.forbiddenPrefixes,
+          "reviewApproval.targetBranches[].allowedHeads.forbiddenPrefixes",
+        );
+      }
+    } else {
+      throw new Error(
+        `Invalid RepoKitConfig: unsupported allowedHeads.kind: ${String((rule.allowedHeads as { kind?: unknown }).kind)}`,
+      );
     }
   }
   assertNonEmptyStrings(review.reviewProviders.accepted, "reviewApproval.reviewProviders.accepted");
@@ -319,7 +333,7 @@ function validateReviewApproval(review: ReviewApprovalConfig): void {
       if (wf.workflowId !== undefined)
         assertPositiveSafeInt(wf.workflowId, "trustedWorkflows[].workflowId");
     }
-  } else {
+  } else if (review.ciVerification.kind === "native-receipt") {
     assertSafeRelativePath(review.ciVerification.unifiedWorkflow, "ciVerification.unifiedWorkflow");
     assertValid(
       review.ciVerification.jobNamePrefix.trim().length > 0,
@@ -329,6 +343,10 @@ function validateReviewApproval(review: ReviewApprovalConfig): void {
       review.ciVerification.receiptMarker.trim().length > 0,
       "ciVerification.receiptMarker must be non-empty",
     );
+  } else {
+    throw new Error(
+      `Invalid RepoKitConfig: unsupported ciVerification.kind: ${String((review.ciVerification as { kind?: unknown }).kind)}`,
+    );
   }
   assertValid(
     review.executorFreeze.mode === "directory-lock" ||
@@ -336,6 +354,15 @@ function validateReviewApproval(review: ReviewApprovalConfig): void {
     "executorFreeze.mode must be directory-lock or entrypoint-closure",
   );
   assertNonEmptyStrings(review.executorFreeze.exactFiles, "executorFreeze.exactFiles");
+  for (const filePath of review.executorFreeze.exactFiles) {
+    assertSafeRelativePath(filePath, "executorFreeze.exactFiles[]");
+  }
+  for (const prefix of review.executorFreeze.prefixes) {
+    assertSafeRelativePath(prefix, "executorFreeze.prefixes[]");
+  }
+  for (const manifestPath of review.executorFreeze.frozenWorkspaceManifests ?? []) {
+    assertSafeRelativePath(manifestPath, "executorFreeze.frozenWorkspaceManifests[]");
+  }
 }
 
 function deepFreeze<T>(value: T): Readonly<T> {
@@ -352,5 +379,17 @@ export function defineRepoKitConfig(input: RepoKitConfig): Readonly<RepoKitConfi
   if (input.reviewApproval !== undefined) {
     validateReviewApproval(input.reviewApproval);
   }
-  return deepFreeze(structuredClone(input));
+  const cloned = structuredClone(input);
+  const normalized: RepoKitConfig = {
+    ...cloned,
+    guardrails: {
+      ...cloned.guardrails,
+      limits: {
+        ...cloned.guardrails.limits,
+        maxFileLines: cloned.guardrails.limits.maxFileLines ?? 500,
+        maxFunctionLines: cloned.guardrails.limits.maxFunctionLines ?? 150,
+      },
+    },
+  };
+  return deepFreeze(normalized);
 }

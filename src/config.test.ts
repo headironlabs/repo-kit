@@ -67,13 +67,25 @@ function baseConfig(): RepoKitConfig {
   };
 }
 
-test("defineRepoKitConfig validates and deeply freezes a valid configuration", () => {
+test("defineRepoKitConfig validates, populates defaults, and deeply freezes a valid configuration", () => {
   const raw = baseConfig();
   const frozen = defineRepoKitConfig(raw);
   assert.equal(frozen.identity.repository, "acme/ledger");
   assert.equal(Object.isFrozen(frozen), true);
   assert.equal(Object.isFrozen(frozen.identity), true);
   assert.equal(Object.isFrozen(frozen.reviewApproval?.targetBranches), true);
+  assert.equal(Object.isFrozen(frozen.reviewApproval?.targetBranches[0]), true);
+  assert.equal(Object.isFrozen(frozen.reviewApproval?.targetBranches[0]?.allowedHeads), true);
+
+  const defaulted = defineRepoKitConfig({
+    ...raw,
+    guardrails: {
+      ...raw.guardrails,
+      limits: { mode: "zero-debt" },
+    },
+  });
+  assert.equal(defaulted.guardrails.limits.maxFileLines, 500);
+  assert.equal(defaulted.guardrails.limits.maxFunctionLines, 150);
 });
 
 test("defineRepoKitConfig rejects invalid repository, actor, and cross-product limit configs", () => {
@@ -185,5 +197,105 @@ test("defineRepoKitConfig validates SQL, OpenAPI, and reviewApproval constraints
         },
       }),
     /reason must be non-empty/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        guardrails: {
+          ...cfg.guardrails,
+          naming: {
+            allowlist: [{ pathPrefix: "C:\\outside\\file", identifier: "x", reason: "test" }],
+          },
+        },
+      }),
+    /without parent traversal/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        reviewApproval: {
+          ...cfg.reviewApproval!,
+          targetBranches: [],
+        },
+      }),
+    /targetBranches must be non-empty/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        reviewApproval: {
+          ...cfg.reviewApproval!,
+          targetBranches: [
+            {
+              base: "dev",
+              allowedHeads: { kind: "unknown" } as unknown as {
+                kind: "non-protected";
+              },
+            },
+          ],
+        },
+      }),
+    /unsupported allowedHeads\.kind/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        reviewApproval: {
+          ...cfg.reviewApproval!,
+          ciVerification: { kind: "unknown" } as unknown as {
+            kind: "native-receipt";
+            unifiedWorkflow: string;
+            jobNamePrefix: string;
+            receiptMarker: string;
+          },
+        },
+      }),
+    /unsupported ciVerification\.kind/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        reviewApproval: {
+          ...cfg.reviewApproval!,
+          executorFreeze: {
+            ...cfg.reviewApproval!.executorFreeze,
+            exactFiles: ["../outside.ts"],
+          },
+        },
+      }),
+    /without parent traversal/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        reviewApproval: {
+          ...cfg.reviewApproval!,
+          executorFreeze: {
+            ...cfg.reviewApproval!.executorFreeze,
+            prefixes: ["../escape/"],
+          },
+        },
+      }),
+    /without parent traversal/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        reviewApproval: {
+          ...cfg.reviewApproval!,
+          executorFreeze: {
+            ...cfg.reviewApproval!.executorFreeze,
+            frozenWorkspaceManifests: ["packages/../../secret.toml"],
+          },
+        },
+      }),
+    /without parent traversal/,
   );
 });
