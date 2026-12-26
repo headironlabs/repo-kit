@@ -7,7 +7,13 @@ import {
   type GuardrailViolation,
   type TrackedTextFile,
 } from "./scanners.ts";
-import { stripSqlCommentsAndStrings, unquoteSqlIdentifier } from "./sql-lexer.ts";
+import {
+  SQL_RESERVED_KEYWORDS,
+  isPostgresAdminKeyword,
+  splitSqlStatements,
+  stripSqlCommentsAndStrings,
+  unquoteSqlIdentifier,
+} from "./sql-lexer.ts";
 
 export interface TrackedRawFile {
   readonly path: string;
@@ -361,24 +367,32 @@ export function checkIdentifierNaming(
       }
     } else if (/\.sql$/i.test(file.path)) {
       const stripped = stripSqlCommentsAndStrings(file.content);
-      for (const match of stripped.matchAll(/(?:"(?:[^"]|"")+"|\b[A-Za-z_][A-Za-z0-9_$]*)/g)) {
-        const rawToken = match[0];
-        const isQuoted = rawToken.startsWith('"');
-        const ident = isQuoted ? unquoteSqlIdentifier(rawToken) : rawToken;
-        if (!isQuoted) {
-          const after = stripped.slice((match.index ?? 0) + rawToken.length);
-          if (ident.toLowerCase() === "admin" && /^\s+(?:OPTION|TRUE|FALSE)\b/i.test(after)) {
+      const sqlIdentPattern =
+        /(?:"(?:[^"]|"")+"|(?<![A-Za-z0-9_$\x80-\uffff])[A-Za-z_\x80-\uffff][A-Za-z0-9_$\x80-\uffff]*)/g;
+      for (const stmt of splitSqlStatements(stripped)) {
+        for (const match of stmt.text.matchAll(sqlIdentPattern)) {
+          const rawToken = match[0];
+          const localOffset = match.index ?? 0;
+          const isQuoted = rawToken.startsWith('"');
+          const ident = isQuoted ? unquoteSqlIdentifier(rawToken) : rawToken;
+          const lowered = ident.toLowerCase();
+          if (
+            !isQuoted &&
+            (SQL_RESERVED_KEYWORDS.has(lowered) ||
+              (lowered === "admin" &&
+                isPostgresAdminKeyword(stmt.text, localOffset, rawToken.length)))
+          ) {
             continue;
           }
-        }
-        const banned = findBannedToken(file.path, ident, bannedTokens, allowlist);
-        if (banned) {
-          violations.push({
-            file: file.path,
-            line: lineNumberAt(stripped, match.index ?? 0),
-            rule: "identifier-abbreviation",
-            message: `Identifier "${ident}" uses banned abbreviation token "${banned}".`,
-          });
+          const banned = findBannedToken(file.path, ident, bannedTokens, allowlist);
+          if (banned) {
+            violations.push({
+              file: file.path,
+              line: lineNumberAt(stripped, stmt.startOffset + localOffset),
+              rule: "identifier-abbreviation",
+              message: `Identifier "${ident}" uses banned abbreviation token "${banned}".`,
+            });
+          }
         }
       }
     } else if (/(?:^|\/)package\.json$/.test(file.path)) {

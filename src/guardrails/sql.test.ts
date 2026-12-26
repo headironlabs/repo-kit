@@ -60,6 +60,7 @@ test("ALTER TABLE, lock ordering, and direct/default GRANT UPDATE enforce least 
     "ALTER TABLE scheduling.assignments ADD COLUMN archived boolean NOT NULL DEFAULT false;",
     "ALTER TABLE scheduling.assignments RENAME TO schedules;",
     "ALTER TABLE scheduling.assignments SET SCHEMA workspace;",
+    "ALTER TABLE ALL IN TABLESPACE pg_default SET TABLESPACE fast_ssd;",
     "SELECT id FROM scheduling.assignments ORDER BY id LIMIT 10 FOR UPDATE;",
     'SELECT "limit" FROM scheduling.assignments FOR UPDATE;',
     "WITH selected AS (SELECT id FROM scheduling.assignments ORDER BY id LIMIT 10 FOR UPDATE) UPDATE scheduling.assignments SET active = false WHERE id IN (SELECT id FROM selected);",
@@ -122,18 +123,19 @@ test("SQL lexer handles nested comments, backslash strings, double quotes, and d
     "SELECT E'escaped\\'; GRANT ALL ON scheduling.assignments TO acme_app; -- ';",
     'CREATE TABLE scheduling."fake--" (id uuid, "semi;col" text);',
     "SELECT $$GRANT ALL ON scheduling.assignments TO acme_app;$$;",
+    "SELECT $body$GRANT ALL ON scheduling.assignments TO acme_app;$body$;",
     "SELECT 1 AS β$tag$; GRANT UPDATE ON scheduling.assignments TO acme_app; SELECT 2 AS γ$tag$;",
     "GRANT UPDATE ON scheduling.assignments TO acme_app;",
   ].join("\n");
   const stripped = stripSqlCommentsAndStrings(sql);
-  assert.equal(splitSqlStatements(stripped).length, 8);
+  assert.equal(splitSqlStatements(stripped).length, 9);
   const hits = checkSqlFile("migrations/lexer.sql", sql, DEFAULT_SQL_CONFIG);
   assert.deepEqual(
     hits.map((item) => [item.line, item.rule]),
     [
       [4, "sql-table-name"],
-      [6, "sql-blanket-update-grant"],
       [7, "sql-blanket-update-grant"],
+      [8, "sql-blanket-update-grant"],
     ],
   );
 });
@@ -146,14 +148,36 @@ test("SQL toggles and naming integration work through evaluateCoreGuardrails", (
     `SELECT '${banned[2]} literal ignored';`,
     `CREATE TABLE scheduling.single_item (id uuid, is_flag boolean, ${banned[0]}_user_id uuid, "${banned[2]}Pool" text);`,
     `GRANT acme_migrator TO acme_app WITH ${banned[0]!.toUpperCase()} OPTION;`,
+    `REVOKE ${banned[0]!.toUpperCase()} OPTION FOR acme_migrator FROM acme_app;`,
+    `CREATE ROLE acme_operator WITH ${banned[0]!.toUpperCase()} acme_migrator;`,
+    `CREATE ROLE ${banned[0]} WITH LOGIN;`,
     "GRANT UPDATE ON scheduling.single_item TO acme_app;",
     "SELECT id FROM scheduling.single_item LIMIT 1 FOR UPDATE;",
   ].join("\n");
   const namingHits = checkIdentifierNaming([{ path: "migrations/001.SQL", content: sql }], {
     bannedTokens: banned,
   });
-  assert.equal(namingHits.length, 2);
-  assert.ok(namingHits.every((item) => item.line === 4 && item.rule === "identifier-abbreviation"));
+  assert.equal(namingHits.length, 3);
+  assert.deepEqual(
+    namingHits.map((item) => [item.line, item.rule]),
+    [
+      [4, "identifier-abbreviation"],
+      [4, "identifier-abbreviation"],
+      [8, "identifier-abbreviation"],
+    ],
+  );
+
+  const keywordHits = checkIdentifierNaming(
+    [
+      {
+        path: "migrations/keys.sql",
+        content:
+          "CREATE TABLE scheduling.keys (id uuid PRIMARY KEY, owner text DEFAULT CURRENT_USER, user_key text);\n",
+      },
+    ],
+    { bannedTokens: banned, scopedExtraBannedTokens: { "migrations/keys.sql": ["key", "user"] } },
+  );
+  assert.equal(keywordHits.length, 1);
 
   const relaxed = defineRepoKitConfig({
     identity: {
@@ -183,6 +207,11 @@ test("SQL toggles and naming integration work through evaluateCoreGuardrails", (
   );
   assert.deepEqual(
     violations.map((item) => item.rule),
-    ["identifier-abbreviation", "identifier-abbreviation", "sql-blanket-update-grant"],
+    [
+      "identifier-abbreviation",
+      "identifier-abbreviation",
+      "identifier-abbreviation",
+      "sql-blanket-update-grant",
+    ],
   );
 });

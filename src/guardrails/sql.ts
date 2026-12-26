@@ -82,6 +82,7 @@ const RENAME_COLUMN_PATTERN = new RegExp(
   "i",
 );
 const COLUMN_DECL_PATTERN = new RegExp(`^(${SQL_IDENT_PART})\\s+`);
+const BARE_IDENT_PATTERN = new RegExp(`^(${SQL_IDENT_PART})$`);
 const SELECT_CLAUSE_END_PATTERN =
   /\b(?:FROM|WHERE|GROUP|HAVING|WINDOW|UNION|INTERSECT|EXCEPT|ORDER|LIMIT|FETCH|FOR)\b/i;
 const SELECT_ALIAS_PATTERN = new RegExp(`\\bAS\\s+(${SQL_IDENT_PART})\\s*$`, "i");
@@ -135,18 +136,18 @@ function checkCtasOutputLabels(
   let cursor = queryStart;
   while (cursor < queryEnd && /\s/.test(ctx.stripped[cursor]!)) cursor += 1;
   let end = queryEnd;
-  if (ctx.stripped[cursor] === "(") {
+  while (ctx.stripped[cursor] === "(") {
     const closeParen = findSqlCloseParen(ctx.stripped, cursor);
     if (closeParen === -1 || closeParen >= queryEnd) return;
     cursor += 1;
     end = closeParen;
     while (cursor < end && /\s/.test(ctx.stripped[cursor]!)) cursor += 1;
   }
-  const selectMatch = /^SELECT\s+(?:ALL\s+|DISTINCT\s+)?/i.exec(ctx.stripped.slice(cursor, end));
+  const maskedSelect = maskSqlQuotesAndParens(ctx.stripped.slice(cursor, end), true);
+  const selectMatch = /^SELECT\s+(?:ALL\s+|DISTINCT(?:\s+ON\b)?\s+)?/i.exec(maskedSelect);
   if (!selectMatch) return;
   const listStart = cursor + selectMatch[0].length;
-  const maskedTail = maskSqlQuotesAndParens(ctx.stripped.slice(listStart, end), true);
-  const endMatch = SELECT_CLAUSE_END_PATTERN.exec(maskedTail);
+  const endMatch = SELECT_CLAUSE_END_PATTERN.exec(maskedSelect.slice(selectMatch[0].length));
   const listEnd = endMatch ? listStart + endMatch.index : end;
   for (const item of splitTopLevelSqlItems(ctx.stripped.slice(listStart, listEnd))) {
     const aliasMatch = SELECT_ALIAS_PATTERN.exec(item.text);
@@ -234,7 +235,7 @@ function checkCreateTableStatements(ctx: SqlCheckContext, violations: GuardrailV
     const isCtasWithCols = /^\s*AS\b/i.test(afterParenMask);
     for (const item of splitTopLevelSqlItems(ctx.stripped.slice(openParen + 1, closeParen))) {
       const colMatch = isCtasWithCols
-        ? new RegExp(`^(${SQL_IDENT_PART})$`).exec(item.text)
+        ? BARE_IDENT_PATTERN.exec(item.text)
         : COLUMN_DECL_PATTERN.exec(item.text);
       const rawCol = colMatch?.[1];
       if (!rawCol) continue;
@@ -265,6 +266,7 @@ function checkAlterTableStatement(
 ): void {
   const header = ALTER_TABLE_HEADER_PATTERN.exec(stmt.text);
   if (!header) return;
+  if (/^ALL\s+IN\s+TABLESPACE\b/i.test(stmt.text.slice(header[0].length))) return;
   const parsedTarget = readQualifiedSqlTargetAt(stmt.text, header[0].length);
   if (!parsedTarget) return;
   const rawTarget = stmt.text.slice(header[0].length, parsedTarget.end).trim();

@@ -18,6 +18,10 @@ function isSqlIdentStart(ch: string | undefined): boolean {
   return ch !== undefined && /[A-Za-z_\x80-\uffff]/.test(ch);
 }
 
+function isDollarTagCont(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9_\x80-\uffff]/.test(ch);
+}
+
 export function skipSqlDoubleQuoted(text: string, quoteStart: number): number {
   let cursor = quoteStart + 1;
   while (cursor < text.length) {
@@ -37,7 +41,7 @@ function matchDollarQuoteTagEnd(source: string, dollarIndex: number): number {
   if (next === "$") return dollarIndex + 2;
   if (!isSqlIdentStart(next)) return -1;
   let cursor = dollarIndex + 2;
-  while (cursor < source.length && isSqlIdentChar(source[cursor])) cursor += 1;
+  while (cursor < source.length && isDollarTagCont(source[cursor])) cursor += 1;
   return source[cursor] === "$" ? cursor + 1 : -1;
 }
 
@@ -291,4 +295,40 @@ export function collectQueryScopes(masked: string): SqlStatementSlice[] {
   }
   while (stack.length > 0) scopes.push(stack.pop()!);
   return scopes;
+}
+
+export const SQL_RESERVED_KEYWORDS: ReadonlySet<string> = new Set(
+  [
+    "select from where create alter drop table column index schema database role user group",
+    "grant revoke with option primary foreign key references unique check constraint default",
+    "not null true false and or in is as on to by for order limit offset fetch first next rows",
+    "only update insert into values delete returning join left right inner outer cross having",
+    "union all distinct case when then else end cast exists like ilike between asc desc nulls",
+    "last cascade restrict set add rename if begin commit rollback transaction function",
+    "procedure trigger view sequence type domain extension privileges public current_user",
+    "session_user authorization",
+  ]
+    .join(" ")
+    .split(" "),
+);
+
+export function isPostgresAdminKeyword(
+  stmtText: string,
+  localOffset: number,
+  tokenLength: number,
+): boolean {
+  const stmtMask = maskSqlQuotesAndParens(stmtText, true);
+  if (stmtMask[localOffset] === " ") return false;
+  if (
+    /^(?:GRANT|REVOKE)\b/i.test(stmtMask) &&
+    /^\s+(?:OPTION|TRUE|FALSE)\b/i.test(stmtMask.slice(localOffset + tokenLength))
+  ) {
+    return true;
+  }
+  const createRole = /^CREATE\s+(?:ROLE|USER|GROUP)\s+/i.exec(stmtMask);
+  if (createRole) {
+    const target = readQualifiedSqlTargetAt(stmtText, createRole[0].length);
+    return target !== null && localOffset >= target.end;
+  }
+  return false;
 }
