@@ -18,6 +18,15 @@ export {
   type TrackedRawFile,
 } from "./naming.ts";
 export {
+  MAX_YAML_ALIAS_COUNT,
+  OPENAPI_HTTP_METHODS,
+  checkOpenApiFileNaming,
+  getOwnProp,
+  isPlainRecord,
+  parseOpenApiDocument,
+  walkOpenApiIdentifiers,
+} from "./openapi-walker.ts";
+export {
   collectTrackedRepositoryFiles,
   evaluateCoreGuardrails,
   runCoreGuardrails,

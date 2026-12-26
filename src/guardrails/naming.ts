@@ -1,5 +1,6 @@
 import ts from "typescript";
 import type { GuardrailAllowlistEntry, GuardrailNamingConfig } from "../config.ts";
+import { checkOpenApiFileNaming } from "./openapi-walker.ts";
 import {
   compareViolations,
   lineNumberAt,
@@ -395,8 +396,14 @@ export function checkIdentifierNaming(
           }
         }
       }
-    } else if (/(?:^|\/)package\.json$/.test(file.path)) {
+    } else if (/(?:^|\/)package\.json$/i.test(file.path)) {
       checkPackageJsonNaming(file, bannedTokens, allowlist, violations);
+    } else if (/\.(?:json|ya?ml)$/i.test(file.path)) {
+      violations.push(
+        ...checkOpenApiFileNaming(file, (ident) =>
+          findBannedToken(file.path, ident, bannedTokens, allowlist),
+        ),
+      );
     }
   }
   return violations.sort(compareViolations);
