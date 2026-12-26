@@ -349,7 +349,10 @@ export function expandRustUsePaths(stripped: string): string[] {
     const next = stripped[useIndex + 3];
     const isValidNext =
       next !== undefined &&
-      (/\s/.test(next) || (next === ":" && stripped[useIndex + 4] === ":") || next === "{");
+      (/\s/.test(next) ||
+        (next === ":" && stripped[useIndex + 4] === ":") ||
+        next === "{" ||
+        next === "*");
     if (
       isIdentifierChar(prev) ||
       prev === ":" ||
@@ -366,6 +369,7 @@ export function expandRustUsePaths(stripped: string): string[] {
     const isValidStarter =
       starter !== undefined &&
       (/[A-Za-z_]/.test(starter) ||
+        starter === "*" ||
         starter === "{" ||
         (starter === ":" && stripped[bodyStart + 1] === ":"));
     if (!isValidStarter) {

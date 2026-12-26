@@ -69,6 +69,12 @@ function isSpecialFileOpenError(error: unknown): boolean {
   );
 }
 
+function assertValidRatchetKey(key: string, label: string): void {
+  if (key.length === 0 || key === "__proto__") {
+    throw new Error(`Invalid ratchet key ${JSON.stringify(key)} in ${label}.`);
+  }
+}
+
 function setOwnEntry<T>(record: Record<string, T>, key: string, value: T): void {
   Object.defineProperty(record, key, {
     value,
@@ -177,9 +183,7 @@ export function readRatchetConfig(
   }
   const baseline: Record<string, number> = {};
   for (const [key, value] of Object.entries(obj.baseline as Record<string, unknown>)) {
-    if (key.length === 0 || key === "__proto__") {
-      throw new Error(`Invalid baseline key ${JSON.stringify(key)} in ${ratchetRelPath}.`);
-    }
+    assertValidRatchetKey(key, ratchetRelPath);
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
       throw new Error(`Invalid baseline line limit for ${key} in ${ratchetRelPath}.`);
     }
@@ -187,9 +191,7 @@ export function readRatchetConfig(
   }
   const exempt: Record<string, ExemptEntry> = {};
   for (const [key, rawEntry] of Object.entries(obj.exempt as Record<string, unknown>)) {
-    if (key.length === 0 || key === "__proto__") {
-      throw new Error(`Invalid exempt key ${JSON.stringify(key)} in ${ratchetRelPath}.`);
-    }
+    assertValidRatchetKey(key, ratchetRelPath);
     if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
       throw new Error(`Invalid exempt entry for ${key} in ${ratchetRelPath}.`);
     }
@@ -217,6 +219,12 @@ export function writeRatchetConfig(
   workspaceRoot?: string,
   exclusive = false,
 ): void {
+  for (const key of Object.keys(config.baseline)) {
+    assertValidRatchetKey(key, ratchetPath);
+  }
+  for (const key of Object.keys(config.exempt)) {
+    assertValidRatchetKey(key, ratchetPath);
+  }
   const parentDir = dirname(ratchetPath);
   if (workspaceRoot !== undefined) {
     ensureRegularDirectoryTree(parentDir, workspaceRoot);
@@ -277,6 +285,7 @@ function loadOrUpdateRatchetConfig(
     }
     const baseline: Record<string, number> = {};
     for (const [relPath, lines] of lineCounts) {
+      assertValidRatchetKey(relPath, ratchetRelPath);
       if (relPath !== selfPath && lines > threshold) {
         setOwnEntry(baseline, relPath, lines);
       }

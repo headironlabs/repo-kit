@@ -55,6 +55,7 @@ test("expandRustUsePaths handles leading ::, nested braces, self, aliases, and m
     ),
     ["std::fs::File"],
   );
+  assert.deepEqual(expandRustUsePaths("use *;\nuse*;\n"), ["*", "*"]);
   assert.deepEqual(expandRustUsePaths("use " + " ".repeat(5000) + "std::fs"), []);
   assert.deepEqual(expandRustUsePaths("use std::fs" + " ".repeat(5000) + "not_an_alias;"), [
     "std::fsnot_an_alias",
@@ -201,7 +202,28 @@ test("ratchet config rejects symlinks, symlinked parents, existing initBaseline,
     writeFileSync(protoPath, '{"baseline":{"__proto__":120},"exempt":{}}\n', "utf8");
     assert.throws(
       () => readRatchetConfig(protoPath, "tools/proto.json", [], undefined, root),
-      /Invalid baseline key/,
+      /Invalid ratchet key/,
+    );
+    assert.throws(
+      () =>
+        evaluateRatchet({
+          ratchetPath: join(root, "tools", "proto-init.json"),
+          ratchetRelPath: "tools/proto-init.json",
+          workspaceRoot: root,
+          threshold: 100,
+          lineCounts: new Map([["__proto__", 140]]),
+          initBaseline: true,
+        }),
+      /Invalid ratchet key/,
+    );
+    assert.throws(
+      () =>
+        writeRatchetConfig(
+          join(root, "tools", "proto-write.json"),
+          { baseline: JSON.parse('{"__proto__":140}') as Record<string, number>, exempt: {} },
+          root,
+        ),
+      /Invalid ratchet key/,
     );
 
     if (process.platform !== "win32") {
