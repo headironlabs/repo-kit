@@ -85,8 +85,7 @@ function tryReclaimStaleLockEntries(
 
   if (entries.length === 0) {
     if (Date.now() - dirMtimeMs > staleUnownedMs) {
-      tryRmdir(lockDir);
-      return "reclaimed";
+      return tryRmdir(lockDir) ? "reclaimed" : "active";
     }
     return "active";
   }
@@ -122,21 +121,28 @@ function tryReclaimStaleLockEntries(
   }
 
   if (!hasLiveOwner) {
-    tryRmdir(lockDir);
-    return "reclaimed";
+    return tryRmdir(lockDir) || removedAny ? "reclaimed" : "active";
   }
   return removedAny ? "reclaimed" : "active";
 }
 
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
 export function withInstallLock<T>(
   lockDir: string,
-  fn: () => T,
+  fn: () => Exclude<T, PromiseLike<unknown>>,
   options: {
     timeoutMs?: number;
     pollMs?: number;
     staleUnownedMs?: number;
   } = {},
-): T {
+): Exclude<T, PromiseLike<unknown>> {
   const timeoutMs = options.timeoutMs ?? 120_000;
   const pollMs = options.pollMs ?? 100;
   const staleUnownedMs = options.staleUnownedMs ?? DEFAULT_STALE_UNOWNED_MS;
@@ -163,14 +169,18 @@ export function withInstallLock<T>(
         const code = (error as NodeJS.ErrnoException).code;
         if (code !== "EEXIST" && code !== "ENOTEMPTY") throw error;
         const state = tryReclaimStaleLockEntries(lockDir, staleUnownedMs);
-        if (state === "missing" || state === "reclaimed") continue;
         if (Date.now() >= deadline) {
           throw new Error(`Timed out waiting for install lock: ${lockDir}`);
         }
+        if (state === "missing" || state === "reclaimed") continue;
         Atomics.wait(SLEEP_BUFFER, 0, 0, pollMs);
       }
     }
-    return fn();
+    const result = fn();
+    if (isPromiseLike(result)) {
+      throw new TypeError("withInstallLock requires a synchronous callback");
+    }
+    return result;
   } finally {
     if (acquired) {
       tryUnlink(join(lockDir, ownerEntry));

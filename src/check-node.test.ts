@@ -56,6 +56,18 @@ test("verifyRepositoryNodeVersion rejects symlinked .tool-versions and path trav
         }),
       /safe relative path/,
     );
+
+    const outsideDir = mkdtempSync(join(tmpdir(), "repo-kit-check-node-outside-"));
+    try {
+      writeFileSync(join(outsideDir, "node.version"), `${process.versions.node}\n`, "utf8");
+      symlinkSync(outsideDir, join(dir, "linked"));
+      assert.throws(
+        () => verifyRepositoryNodeVersion(dir, { secondaryVersionFile: "linked/node.version" }),
+        /must not traverse symlinks/,
+      );
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -210,11 +210,24 @@ export function resolveToolSpec(name: string): ManagedToolSpec {
   return MANAGED_TOOLS[name as ManagedToolName];
 }
 
+function hasGlibcRuntime(): boolean {
+  const report = process.report?.getReport?.() as
+    { readonly header?: { readonly glibcVersionRuntime?: string } } | undefined;
+  return Boolean(report?.header?.glibcVersionRuntime);
+}
+
 export function resolveHostRelease(
   spec: ManagedToolSpec,
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
+  options: { readonly isGlibc?: boolean } = {},
 ): ReleaseSpec {
+  if (platform === "linux") {
+    const isGlibc = options.isGlibc ?? hasGlibcRuntime();
+    if (!isGlibc) {
+      throw new Error(`Unsupported Linux libc (musl/non-glibc) for ${spec.name} ${spec.version}`);
+    }
+  }
   const key = `${platform}-${arch}` as HostTarget;
   if (!Object.hasOwn(spec.releases, key)) {
     throw new Error(`Unsupported host target "${key}" for ${spec.name} ${spec.version}`);

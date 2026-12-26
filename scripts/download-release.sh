@@ -18,7 +18,9 @@ if [[ -e $output || -L $output ]]; then
   echo 'Release download destination already exists' >&2
   exit 1
 fi
-scratch=$(mktemp -d "${output}.download.XXXXXXXX")
+scratch_template="${output}.download.XXXXXXXX"
+if [[ $scratch_template != /* ]]; then scratch_template="./$scratch_template"; fi
+scratch=$(mktemp -d "$scratch_template")
 trap 'rm -rf -- "$scratch"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -43,8 +45,8 @@ for attempt in 1 2 3; do
       echo 'Release download budget exhausted' >&2
       exit 1
     fi
-    # An exclusive hard link cannot overwrite a destination created meanwhile.
-    ln -- "$scratch/body" "$output"
+    # link(2) fails atomically if destination already exists (including a directory) without following symlinks.
+    node --input-type=module -e 'import { linkSync } from "node:fs"; linkSync(process.argv[1], process.argv[2]);' -- "$scratch/body" "$output"
     exit 0
   fi
   remaining=$((budget - SECONDS))

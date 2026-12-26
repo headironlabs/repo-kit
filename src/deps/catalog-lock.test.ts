@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,7 +31,14 @@ test("MANAGED_TOOLS pins 6 tools with 48 valid SHA-256 digests", () => {
 test("resolveToolSpec, resolveHostRelease, and matchVersion validate inputs strictly", () => {
   assert.equal(resolveToolSpec("pnpm").version, "12.25.1");
   assert.throws(() => resolveToolSpec("unknown-tool"), /Unknown managed tool/);
-  assert.equal(resolveHostRelease(MANAGED_TOOLS.gitleaks, "linux", "x64").sha256.length, 64);
+  assert.equal(
+    resolveHostRelease(MANAGED_TOOLS.gitleaks, "linux", "x64", { isGlibc: true }).sha256.length,
+    64,
+  );
+  assert.throws(
+    () => resolveHostRelease(MANAGED_TOOLS.gitleaks, "linux", "x64", { isGlibc: false }),
+    /Unsupported Linux libc/,
+  );
   assert.throws(
     () => resolveHostRelease(MANAGED_TOOLS.gitleaks, "freebsd", "x64"),
     /Unsupported host target/,
@@ -61,10 +69,13 @@ test("assertRegularDirectory rejects symlinks and regular files", () => {
 test("withInstallLock reclaims stale owner entries from exited processes", () => {
   const root = mkdtempSync(join(tmpdir(), "repo-kit-lock-stale-"));
   try {
+    const child = spawnSync(process.execPath, ["-e", ""], { encoding: "utf8" });
+    assert.equal(child.status, 0);
+    assert.ok(typeof child.pid === "number" && child.pid > 0);
     const lockDir = join(root, "tool.lock");
     mkdirSync(lockDir, { mode: 0o700 });
-    const deadOwner = join(lockDir, "owner-999999-stale.json");
-    writeFileSync(deadOwner, '{"pid":999999,"token":"stale"}', "utf8");
+    const deadOwner = join(lockDir, `owner-${child.pid}-stale.json`);
+    writeFileSync(deadOwner, JSON.stringify({ pid: child.pid, token: "stale" }), "utf8");
     const past = new Date(Date.now() - 60_000);
     utimesSync(deadOwner, past, past);
     const result = withInstallLock(lockDir, () => "acquired", {
@@ -73,6 +84,36 @@ test("withInstallLock reclaims stale owner entries from exited processes", () =>
       staleUnownedMs: 1_000,
     });
     assert.equal(result, "acquired");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("withInstallLock times out on unremovable stale subdir and rejects async callbacks", () => {
+  const root = mkdtempSync(join(tmpdir(), "repo-kit-lock-stuck-"));
+  try {
+    const lockDir = join(root, "stuck.lock");
+    const nested = join(lockDir, "nested");
+    mkdirSync(nested, { recursive: true, mode: 0o700 });
+    writeFileSync(join(nested, "marker"), "x", "utf8");
+    const past = new Date(Date.now() - 60_000);
+    utimesSync(nested, past, past);
+    utimesSync(lockDir, past, past);
+    assert.throws(
+      () =>
+        withInstallLock(lockDir, () => "never", {
+          timeoutMs: 150,
+          pollMs: 20,
+          staleUnownedMs: 1_000,
+        }),
+      /Timed out waiting for install lock/,
+    );
+
+    const asyncLock = join(root, "async.lock");
+    assert.throws(
+      () => withInstallLock(asyncLock, (() => Promise.resolve("bad")) as unknown as () => never),
+      /synchronous callback/,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { lstatSync, readFileSync } from "node:fs";
-import { isAbsolute, join, normalize, resolve } from "node:path";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 
 export type NodeVersionCheckOptions = {
   readonly secondaryPinnedVersion?: string;
@@ -25,7 +25,27 @@ function resolveSafeRelativePath(root: string, relPath: string): string {
   if (!relPath || isAbsolute(relPath) || relPath.split(/[\\/]+/).includes("..")) {
     throw new Error(`Secondary version file must be a safe relative path: ${relPath}`);
   }
-  return normalize(join(root, relPath));
+  const canonicalRoot = realpathSync(root);
+  const parts = normalize(relPath)
+    .split(sep)
+    .filter((part) => part.length > 0 && part !== ".");
+  if (parts.length === 0) {
+    throw new Error(`Secondary version file must be a safe relative path: ${relPath}`);
+  }
+  let cursor = canonicalRoot;
+  for (const part of parts) {
+    cursor = join(cursor, part);
+    const info = lstatSync(cursor);
+    if (info.isSymbolicLink()) {
+      throw new Error(`Secondary version file must not traverse symlinks: ${relPath}`);
+    }
+  }
+  const canonicalTarget = realpathSync(cursor);
+  const rel = relative(canonicalRoot, canonicalTarget);
+  if (rel.startsWith("..") || isAbsolute(rel)) {
+    throw new Error(`Secondary version file escapes workspace root: ${relPath}`);
+  }
+  return canonicalTarget;
 }
 
 export function pinnedNodeVersion(toolVersionsContent: string): string | undefined {
