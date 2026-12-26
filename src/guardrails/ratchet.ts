@@ -1,0 +1,299 @@
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { compareViolations, type GuardrailViolation } from "./scanners.ts";
+
+export const DEFAULT_EXEMPT_REASONS = [
+  "data-table",
+  "external-protocol",
+  "solver-invariant",
+] as const;
+
+export interface ExemptEntry {
+  readonly lines: number;
+  readonly reason: string;
+}
+
+export interface RatchetConfig {
+  readonly baseline: Record<string, number>;
+  readonly exempt: Record<string, ExemptEntry>;
+}
+
+export interface RatchetEvaluateOptions {
+  readonly ratchetPath: string;
+  readonly ratchetRelPath: string;
+  readonly threshold: number;
+  readonly lineCounts: ReadonlyMap<string, number>;
+  readonly writeBaseline?: boolean;
+  readonly initBaseline?: boolean;
+  readonly selfPath?: string;
+  readonly selfLineLimit?: number;
+  readonly limitRuleName?: string;
+  readonly allowedExemptReasons?: readonly string[];
+}
+
+export interface RatchetEvaluateResult {
+  readonly config: RatchetConfig;
+  readonly baselineCount: number;
+  readonly exemptCount: number;
+  readonly baselineUpdated: boolean;
+  readonly violations: GuardrailViolation[];
+}
+
+const cmpAscii = (left: string, right: string): number =>
+  left < right ? -1 : left > right ? 1 : 0;
+
+function sortRecord<T>(entries: Record<string, T>): Record<string, T> {
+  const sorted: Record<string, T> = {};
+  for (const key of Object.keys(entries).sort(cmpAscii)) sorted[key] = entries[key]!;
+  return sorted;
+}
+
+function assertRegularFileIfPresent(filePath: string, label: string): void {
+  const info = lstatSync(filePath, { throwIfNoEntry: false });
+  if (info && (info.isSymbolicLink() || !info.isFile())) {
+    throw new Error(`${label} must be a regular non-symlink file: ${filePath}`);
+  }
+}
+
+export function splitSignalHint(threshold: number): string {
+  return `${threshold}-line cap is a split signal: split by responsibility when possible; otherwise record an exempt entry with a reason; never split purely to hit the line count`;
+}
+
+export function readRatchetConfig(
+  ratchetPath: string,
+  ratchetRelPath: string,
+  violations: GuardrailViolation[],
+  allowedExemptReasons: readonly string[] = DEFAULT_EXEMPT_REASONS,
+): RatchetConfig {
+  assertRegularFileIfPresent(ratchetPath, ratchetRelPath);
+  const allowedSet = new Set(allowedExemptReasons);
+  const parsed: unknown = JSON.parse(readFileSync(ratchetPath, "utf8"));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${ratchetRelPath} must be a JSON object with "baseline" and "exempt" maps.`);
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (!obj.baseline || typeof obj.baseline !== "object" || Array.isArray(obj.baseline)) {
+    throw new Error(`${ratchetRelPath} must contain a "baseline" object.`);
+  }
+  if (!obj.exempt || typeof obj.exempt !== "object" || Array.isArray(obj.exempt)) {
+    throw new Error(`${ratchetRelPath} must contain an "exempt" object.`);
+  }
+  const baseline: Record<string, number> = {};
+  for (const [key, value] of Object.entries(obj.baseline as Record<string, unknown>)) {
+    if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+      throw new Error(`Invalid baseline line limit for ${key} in ${ratchetRelPath}.`);
+    }
+    baseline[key] = value;
+  }
+  const exempt: Record<string, ExemptEntry> = {};
+  for (const [key, rawEntry] of Object.entries(obj.exempt as Record<string, unknown>)) {
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+      throw new Error(`Invalid exempt entry for ${key} in ${ratchetRelPath}.`);
+    }
+    const entry = rawEntry as Record<string, unknown>;
+    if (typeof entry.lines !== "number" || !Number.isInteger(entry.lines) || entry.lines <= 0) {
+      throw new Error(`Invalid exempt line limit for ${key} in ${ratchetRelPath}.`);
+    }
+    const reason = typeof entry.reason === "string" ? entry.reason : "";
+    if (!allowedSet.has(reason)) {
+      violations.push({
+        file: ratchetRelPath,
+        line: 1,
+        rule: "invalid-exempt-reason",
+        message: `${key} has invalid exempt reason ${JSON.stringify(entry.reason ?? null)}; expected one of: ${[...allowedSet].join(", ")}.`,
+      });
+    }
+    exempt[key] = { lines: entry.lines, reason };
+  }
+  return { baseline: sortRecord(baseline), exempt: sortRecord(exempt) };
+}
+
+export function writeRatchetConfig(ratchetPath: string, config: RatchetConfig): void {
+  mkdirSync(dirname(ratchetPath), { recursive: true });
+  assertRegularFileIfPresent(ratchetPath, ratchetPath);
+  const payload = JSON.stringify(
+    { baseline: sortRecord(config.baseline), exempt: sortRecord(config.exempt) },
+    null,
+    2,
+  );
+  writeFileSync(ratchetPath, `${payload}\n`, "utf8");
+}
+
+function tightenEntries<T>(
+  entries: Record<string, T>,
+  lineCounts: ReadonlyMap<string, number>,
+  threshold: number,
+  excludedPath: string | undefined,
+  mapEntry: (entry: T, current: number) => T,
+): Record<string, T> {
+  const next: Record<string, T> = {};
+  for (const [relPath, entry] of Object.entries(entries)) {
+    if (relPath === excludedPath) continue;
+    const current = lineCounts.get(relPath);
+    if (current !== undefined && current > threshold) next[relPath] = mapEntry(entry, current);
+  }
+  return sortRecord(next);
+}
+
+function loadOrUpdateRatchetConfig(
+  options: RatchetEvaluateOptions,
+  violations: GuardrailViolation[],
+): { config: RatchetConfig; baselineUpdated: boolean } {
+  const { ratchetPath, ratchetRelPath, threshold, lineCounts, selfPath, allowedExemptReasons } =
+    options;
+  if (options.initBaseline && options.writeBaseline) {
+    throw new Error("Cannot combine initBaseline and writeBaseline.");
+  }
+  if (options.initBaseline) {
+    const existingExempt = existsSync(ratchetPath)
+      ? readRatchetConfig(ratchetPath, ratchetRelPath, violations, allowedExemptReasons).exempt
+      : {};
+    const exempt = tightenEntries(
+      existingExempt,
+      lineCounts,
+      threshold,
+      selfPath,
+      (entry, current) => ({ lines: current, reason: entry.reason }),
+    );
+    const baseline: Record<string, number> = {};
+    for (const [relPath, lines] of lineCounts) {
+      if (relPath !== selfPath && !Object.hasOwn(exempt, relPath) && lines > threshold) {
+        baseline[relPath] = lines;
+      }
+    }
+    const config: RatchetConfig = { baseline: sortRecord(baseline), exempt };
+    writeRatchetConfig(ratchetPath, config);
+    return { config, baselineUpdated: true };
+  }
+  if (!existsSync(ratchetPath)) {
+    throw new Error(`Missing ${ratchetRelPath}; run with --init-baseline to generate it.`);
+  }
+  let config = readRatchetConfig(ratchetPath, ratchetRelPath, violations, allowedExemptReasons);
+  let baselineUpdated = false;
+  if (options.writeBaseline) {
+    config = {
+      baseline: tightenEntries(
+        config.baseline,
+        lineCounts,
+        threshold,
+        selfPath,
+        (recorded, current) => Math.min(recorded, current),
+      ),
+      exempt: tightenEntries(config.exempt, lineCounts, threshold, selfPath, (entry, current) => ({
+        lines: Math.min(entry.lines, current),
+        reason: entry.reason,
+      })),
+    };
+    writeRatchetConfig(ratchetPath, config);
+    baselineUpdated = true;
+  }
+  return { config, baselineUpdated };
+}
+
+export function evaluateRatchet(options: RatchetEvaluateOptions): RatchetEvaluateResult {
+  const { ratchetRelPath, threshold, lineCounts, selfPath, selfLineLimit } = options;
+  const limitRuleName = options.limitRuleName ?? "file-size-limit";
+  const violations: GuardrailViolation[] = [];
+
+  if (selfPath && selfLineLimit !== undefined) {
+    const selfLines = lineCounts.get(selfPath);
+    if (selfLines !== undefined && selfLines > selfLineLimit) {
+      violations.push({
+        file: selfPath,
+        line: selfLines,
+        rule: "self-size-limit",
+        message: `${selfPath} has ${selfLines} lines (limit ${selfLineLimit}).`,
+      });
+    }
+  }
+
+  const { config, baselineUpdated } = loadOrUpdateRatchetConfig(options, violations);
+
+  if (
+    selfPath &&
+    (Object.hasOwn(config.baseline, selfPath) || Object.hasOwn(config.exempt, selfPath))
+  ) {
+    violations.push({
+      file: ratchetRelPath,
+      line: 1,
+      rule: "self-in-ratchet",
+      message: `${selfPath} must not appear in ${ratchetRelPath}.`,
+    });
+  }
+
+  const hint = splitSignalHint(threshold);
+  const checkEntry = (relPath: string, maxLines: number, label: string, regressedRule: string) => {
+    const current = lineCounts.get(relPath);
+    if (current === undefined) {
+      violations.push({
+        file: ratchetRelPath,
+        line: 1,
+        rule: "stale-baseline",
+        message: `${relPath} (${label} ${maxLines}) no longer exists; run with --write-baseline to prune.`,
+      });
+    } else if (current <= threshold) {
+      violations.push({
+        file: ratchetRelPath,
+        line: 1,
+        rule: "stale-baseline",
+        message: `${relPath} shrunk to ${current} lines (<= ${threshold}); run with --write-baseline to prune.`,
+      });
+    } else if (current < maxLines) {
+      violations.push({
+        file: ratchetRelPath,
+        line: 1,
+        rule: "stale-baseline",
+        message: `${relPath} shrunk to ${current} lines (${label} ${maxLines}); run with --write-baseline to tighten.`,
+      });
+    } else if (current > maxLines) {
+      violations.push({
+        file: relPath,
+        line: maxLines + 1,
+        rule: regressedRule,
+        message: `${relPath} grew to ${current} lines (${label} ${maxLines}; ${hint}).`,
+      });
+    }
+  };
+
+  for (const [relPath, maxLines] of Object.entries(config.baseline)) {
+    if (relPath === selfPath) continue;
+    if (Object.hasOwn(config.exempt, relPath)) {
+      violations.push({
+        file: ratchetRelPath,
+        line: 1,
+        rule: "duplicate-ratchet-entry",
+        message: `${relPath} cannot appear in both baseline and exempt.`,
+      });
+    }
+    checkEntry(relPath, maxLines, "ratchet baseline", "ratchet-regressed");
+  }
+  for (const [relPath, entry] of Object.entries(config.exempt)) {
+    if (relPath !== selfPath) {
+      checkEntry(relPath, entry.lines, `exempt limit (${entry.reason})`, "exempt-regressed");
+    }
+  }
+  for (const [relPath, current] of lineCounts) {
+    if (
+      relPath !== selfPath &&
+      !Object.hasOwn(config.baseline, relPath) &&
+      !Object.hasOwn(config.exempt, relPath) &&
+      current > threshold
+    ) {
+      violations.push({
+        file: relPath,
+        line: threshold + 1,
+        rule: limitRuleName,
+        message: `${relPath} has ${current} lines (${hint}).`,
+      });
+    }
+  }
+
+  violations.sort(compareViolations);
+  return {
+    config,
+    baselineCount: Object.keys(config.baseline).length,
+    exemptCount: Object.keys(config.exempt).length,
+    baselineUpdated,
+    violations,
+  };
+}
