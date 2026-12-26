@@ -200,3 +200,121 @@ test("OpenAPI walker skips literal sample payloads while checking links, xml nam
   );
   assert.equal(hits.length, 6);
 });
+
+test("OpenAPI parser rejects duplicate JSON keys, broken inferred JSON, and Swagger 2.0", () => {
+  const dupJson = JSON.stringify({ openapi: "3.1.0", paths: {} }).replace(
+    '"paths":{}',
+    '"paths":{},"paths":{}',
+  );
+  const dupHit = checkOpenApiFileNaming(
+    { path: "openapi.json", content: dupJson },
+    findFirstBanned,
+  );
+  assert.equal(dupHit.length, 1);
+  assert.equal(dupHit[0]?.rule, "openapi-parse");
+  assert.match(dupHit[0]?.message ?? "", /Duplicate JSON key "paths"/);
+
+  const dupEscaped = '{\n  "openapi": "3.1.0",\n  "paths": {},\n  "\\u0070aths": {}\n}';
+  const dupEscapedHit = checkOpenApiFileNaming(
+    { path: "openapi.json", content: dupEscaped },
+    findFirstBanned,
+  );
+  assert.equal(dupEscapedHit[0]?.rule, "openapi-parse");
+  assert.equal(dupEscapedHit[0]?.line, 4);
+
+  const brokenInferred = '{\n  "openapi": "3.1.0",\n  "paths": {\n';
+  const brokenInferredHit = checkOpenApiFileNaming(
+    { path: "api/spec.json", content: brokenInferred },
+    findFirstBanned,
+  );
+  assert.equal(brokenInferredHit[0]?.rule, "openapi-parse");
+
+  const jsoncTsconfig = '{\n  // "openapi": "3.1.0"\n  "compilerOptions": { "strict": true },\n}';
+  assert.deepEqual(
+    checkOpenApiFileNaming({ path: "tsconfig.json", content: jsoncTsconfig }, findFirstBanned),
+    [],
+  );
+
+  const namedSwagger = JSON.stringify({ swagger: "2.0", info: { title: "Legacy" }, paths: {} });
+  assert.equal(
+    checkOpenApiFileNaming({ path: "openapi.json", content: namedSwagger }, findFirstBanned)[0]
+      ?.rule,
+    "openapi-parse",
+  );
+  const badVersionYaml = 'openapi: "2.0"\ninfo:\n  title: Legacy\n';
+  const badVersionHit = checkOpenApiFileNaming(
+    { path: "api/spec.yaml", content: badVersionYaml },
+    findFirstBanned,
+  );
+  assert.equal(badVersionHit[0]?.rule, "openapi-parse");
+  assert.equal(badVersionHit[0]?.line, 1);
+});
+
+test("OpenAPI walker reports exact 1-based lines and skips x- specification extensions", () => {
+  const [first, second, third] = [BANNED[1], BANNED[2], BANNED[0]];
+  const yaml = [
+    "openapi: 3.1.0",
+    "info:",
+    "  title: Ledger",
+    "paths:",
+    `  x-${third}-ext:`,
+    `    get: { operationId: ignored_${third} }`,
+    "  /items:",
+    "    get:",
+    `      operationId: get_${second}`,
+    "      responses:",
+    `        x-${first}-meta: { description: ignored }`,
+    '        "200":',
+    "          description: ok",
+    "          content:",
+    "            application/json:",
+    "              schema:",
+    "                type: object",
+    "                properties:",
+    `                  ${first}Token: { type: string }`,
+    "      callbacks:",
+    "        onEvent:",
+    `          x-${third}-hook: { post: { operationId: ignored_${third}_hook } }`,
+    '          "{$request.body#/url}":',
+    "            post:",
+    `              operationId: notify_${first}`,
+    "components:",
+    `  x-${third}-section:`,
+    `    ${second}Entry: { type: string }`,
+    "  securitySchemes:",
+    "    oauth:",
+    "      type: oauth2",
+    "      flows:",
+    `        x-${first}-flow: { scopes: { ${third}: ignored } }`,
+  ].join("\n");
+  const yamlHits = checkOpenApiFileNaming({ path: "openapi.yaml", content: yaml }, findFirstBanned);
+  assert.deepEqual(
+    yamlHits.map((hit) => hit.line),
+    [9, 19, 25],
+  );
+
+  const json = [
+    "{",
+    '  "openapi": "3.1.0",',
+    '  "paths": {',
+    '    "/items": {',
+    '      "get": {',
+    `        "operationId": "get_${second}",`,
+    '        "responses": {',
+    '          "200": {',
+    '            "headers": {',
+    `              "X-${first}": {}`,
+    "            }",
+    "          }",
+    "        }",
+    "      }",
+    "    }",
+    "  }",
+    "}",
+  ].join("\n");
+  const jsonHits = checkOpenApiFileNaming({ path: "openapi.json", content: json }, findFirstBanned);
+  assert.deepEqual(
+    jsonHits.map((hit) => hit.line),
+    [6, 10],
+  );
+});
