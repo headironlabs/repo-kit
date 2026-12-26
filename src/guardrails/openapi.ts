@@ -18,42 +18,18 @@ import { compareViolations, type GuardrailViolation, type TrackedTextFile } from
 
 export { DEFAULT_ALLOWED_LEAF_EXTENSIONS };
 
-export const BANNED_ACTION_SEGMENTS: ReadonlySet<string> = new Set([
-  "create",
-  "update",
-  "delete",
-  "list",
-  "get",
-  "publish",
-  "accept",
-  "reject",
-  "cancel",
-  "transfer",
-  "solve",
-  "generate",
-  "approve",
-  "run",
-  "export",
-  "import",
-  "check-in",
-]);
+export const BANNED_ACTION_SEGMENTS: ReadonlySet<string> = new Set(
+  "create update delete list get publish accept reject cancel transfer solve generate approve run export import check-in".split(
+    " ",
+  ),
+);
 
-const OPENAPI_30_HTTP_METHODS = [
-  "get",
-  "put",
-  "post",
-  "delete",
-  "options",
-  "head",
-  "patch",
-  "trace",
-] as const;
-
+const OPENAPI_30_HTTP_METHODS = "get put post delete options head patch trace".split(" ");
 const PLACEHOLDER_NAME_PATTERN = /^[a-z]+(?:-[a-z]+)*$/;
 const STATIC_SEGMENT_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const FROZEN_SEGMENT_PATTERN = /^[A-Za-z0-9_-]+$/;
 const OPENAPI_32_VERSION_PATTERN = /^3\.(?:[2-9]|\d{2,})\./;
-const BASE_PATH_ITEM_KEYS: ReadonlySet<string> = new Set([
+const BASE_PATH_ITEM_KEYS = new Set([
   "$ref",
   "summary",
   "description",
@@ -61,7 +37,7 @@ const BASE_PATH_ITEM_KEYS: ReadonlySet<string> = new Set([
   "parameters",
   ...OPENAPI_30_HTTP_METHODS,
 ]);
-const OPENAPI_32_PATH_ITEM_KEYS: ReadonlySet<string> = new Set([
+const OPENAPI_32_PATH_ITEM_KEYS = new Set([
   ...BASE_PATH_ITEM_KEYS,
   "query",
   "additionalOperations",
@@ -231,6 +207,7 @@ export function checkOpenApiFile(
       config.sameOriginDownloadPathPatterns,
       "sameOriginDownloadPathPatterns",
     ),
+    schemaBudget: { count: 0 },
   };
   const violations: GuardrailViolation[] = [];
   const pushAt = (line: number, rule: string, message: string): void => {

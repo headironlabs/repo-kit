@@ -32,6 +32,7 @@ export {
   type OpenApiPathSegment,
   type ParsedOpenApiDocument,
 } from "./openapi-walker.ts";
+export { MAX_FILE_SCHEMA_EVALUATIONS, MAX_SCHEMA_EVALUATIONS } from "./openapi-contract.ts";
 export {
   BANNED_ACTION_SEGMENTS,
   DEFAULT_ALLOWED_LEAF_EXTENSIONS,

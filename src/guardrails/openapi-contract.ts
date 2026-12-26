@@ -4,51 +4,41 @@ import { MAX_OPENAPI_NESTING_DEPTH, getOwnProp, isPlainRecord } from "./openapi-
 import type { GuardrailViolation } from "./scanners.ts";
 
 export const DEFAULT_ALLOWED_LEAF_EXTENSIONS = ["webp", "png", "jpg", "jpeg", "ics"] as const;
+export const MAX_SCHEMA_EVALUATIONS = 2_048;
+export const MAX_FILE_SCHEMA_EVALUATIONS = 65_536;
 
-export const KNOWN_LEAF_EXTENSION_MIMES: ReadonlyMap<string, string> = new Map<string, string>([
+export const KNOWN_LEAF_EXTENSION_MIMES: ReadonlyMap<string, string> = new Map([
   ["webp", "image/webp"],
   ["png", "image/png"],
   ["jpg", "image/jpeg"],
   ["jpeg", "image/jpeg"],
   ["ics", "text/calendar"],
 ]);
-
 const QUERY_PARAM_PATTERN = /^[a-z]+(?:-[a-z0-9]+)*$/;
 const INVALID_ORIGIN_PATTERN = /\binvalid_origin\b/i;
 const ARRAY_INDEX_PATTERN = /^(?:0|[1-9]\d*)$/;
 const VALID_LOCATIONS = new Set(["path", "query", "header", "cookie"]);
 const COMBINATOR_KEYS = new Set(["allOf", "anyOf", "oneOf"]);
-const SCHEMA_ANNOTATION_KEYS = new Set([
-  "description",
-  "default",
-  "nullable",
-  "title",
-  "summary",
-  "example",
-  "examples",
-  "deprecated",
-  "externalDocs",
-  "readOnly",
-  "writeOnly",
-  "$comment",
-]);
+const SCHEMA_ANNOTATION_KEYS = new Set(
+  "description default nullable title summary example examples deprecated externalDocs readOnly writeOnly $comment".split(
+    " ",
+  ),
+);
 
 export type ComponentSection =
   "schemas" | "parameters" | "requestBodies" | "responses" | "pathItems";
-
 export interface ResolvedRef {
   readonly target: Record<string, unknown> | null;
+  readonly booleanSchema?: boolean;
   readonly refName: string | null;
   readonly unresolvedRef: string | null;
 }
-
 export interface ParsedRoute {
   readonly isFrozenPath: boolean;
   readonly expectedPathParams: ReadonlySet<string>;
   readonly staticSegments: readonly string[];
   readonly leafExtension: string | null;
 }
-
 export interface OpenApiCheckContext {
   readonly filePath: string;
   readonly doc: Record<string, unknown>;
@@ -58,8 +48,8 @@ export interface OpenApiCheckContext {
   readonly allowedDeprecatedIds: ReadonlySet<string>;
   readonly allowedEmptySchemas: ReadonlySet<string>;
   readonly downloadPatterns: readonly string[];
+  readonly schemaBudget: { count: number };
 }
-
 interface OperationContext {
   readonly ctx: OpenApiCheckContext;
   readonly route: string;
@@ -68,45 +58,50 @@ interface OperationContext {
   readonly isFrozenPath: boolean;
   readonly push: (rule: string, message: string) => void;
 }
-
 interface ValidatedParameter {
   readonly normalizedKey: string;
   readonly location: string;
   readonly name: string;
   readonly param: Record<string, unknown>;
 }
+interface SchemaEvalState {
+  readonly op: OperationContext;
+  readonly active: Set<object>;
+  readonly memo: Map<object, boolean>;
+  evaluations: number;
+  aborted: boolean;
+}
 
-export function resolveComponentRef(
+function resolveComponentRef(
   doc: Record<string, unknown>,
   section: ComponentSection,
   node: unknown,
   visited = new Set<string>(),
 ): ResolvedRef {
+  if (section === "schemas" && typeof node === "boolean") {
+    return { target: null, booleanSchema: node, refName: null, unresolvedRef: null };
+  }
+  const fail = (refName: string | null, unresolvedRef: string): ResolvedRef => ({
+    target: null,
+    refName,
+    unresolvedRef,
+  });
   let current: unknown = node;
   let lastRefName: string | null = null;
   let hops = 0;
   while (isPlainRecord(current) && Object.hasOwn(current, "$ref")) {
     const rawRef = getOwnProp(current, "$ref");
-    if (typeof rawRef !== "string") {
-      return { target: null, refName: null, unresolvedRef: String(rawRef) };
-    }
+    if (typeof rawRef !== "string") return fail(null, String(rawRef));
     const prefix = `#/components/${section}/`;
-    if (!rawRef.startsWith(prefix)) return { target: null, refName: null, unresolvedRef: rawRef };
-    if (visited.has(rawRef)) {
-      return { target: null, refName: null, unresolvedRef: `${rawRef} (cyclic $ref)` };
-    }
-    if (hops >= MAX_OPENAPI_NESTING_DEPTH) {
-      return { target: null, refName: null, unresolvedRef: `${rawRef} (ref depth exceeded)` };
-    }
+    if (!rawRef.startsWith(prefix)) return fail(null, rawRef);
+    if (visited.has(rawRef)) return fail(null, `${rawRef} (cyclic $ref)`);
+    if (hops >= MAX_OPENAPI_NESTING_DEPTH) return fail(null, `${rawRef} (ref depth exceeded)`);
     visited.add(rawRef);
     hops += 1;
     const rawTail = rawRef.slice(prefix.length);
     const rawTokens = rawTail.split("/");
-    if (
-      rawTail.length === 0 ||
-      rawTokens.some((tok) => tok.length === 0 || /~(?![01])/.test(tok))
-    ) {
-      return { target: null, refName: null, unresolvedRef: rawRef };
+    if (!rawTail || rawTokens.some((tok) => !tok || /~(?![01])/.test(tok))) {
+      return fail(null, rawRef);
     }
     const decodedTokens = rawTokens.map((tok) => tok.replaceAll("~1", "/").replaceAll("~0", "~"));
     const components = getOwnProp(doc, "components");
@@ -119,16 +114,20 @@ export function resolveComponentRef(
         break;
       }
     }
+    const joined = decodedTokens.join("/");
     if (!isPlainRecord(cursor)) {
-      return { target: null, refName: decodedTokens.join("/"), unresolvedRef: rawRef };
+      return section === "schemas" && typeof cursor === "boolean"
+        ? { target: null, booleanSchema: cursor, refName: joined, unresolvedRef: null }
+        : fail(joined, rawRef);
     }
-    lastRefName = decodedTokens.join("/");
+    lastRefName = joined;
     current = cursor;
   }
   return isPlainRecord(current)
     ? { target: current, refName: lastRefName, unresolvedRef: null }
     : { target: null, refName: null, unresolvedRef: null };
 }
+export { resolveComponentRef };
 
 function validateParameterList(
   op: OperationContext,
@@ -185,10 +184,10 @@ function collectAndValidateParameters(
   expectedPathParams: ReadonlySet<string>,
 ): { readonly hasQueryParams: boolean; readonly hasExpectedUserIdHeader: boolean } {
   const effective = new Map<string, ValidatedParameter>();
-  for (const param of validateParameterList(op, pathParamsRaw, "path item")) {
-    effective.set(param.normalizedKey, param);
-  }
-  for (const param of validateParameterList(op, opParamsRaw, "operation")) {
+  for (const param of [
+    ...validateParameterList(op, pathParamsRaw, "path item"),
+    ...validateParameterList(op, opParamsRaw, "operation"),
+  ]) {
     effective.set(param.normalizedKey, param);
   }
   const actualPathParams = new Set<string>();
@@ -257,19 +256,15 @@ function ownSchemaAcceptsEmptyObject(schema: Record<string, unknown>): boolean {
   };
   if (hasEntries("properties") || hasEntries("patternProperties")) return false;
   const required = getOwnProp(schema, "required");
-  const minProperties = getOwnProp(schema, "minProperties");
+  const minProps = getOwnProp(schema, "minProperties");
   if (
     (Array.isArray(required) && required.length > 0) ||
-    (typeof minProperties === "number" && minProperties > 0)
-  ) {
+    (typeof minProps === "number" && minProps > 0)
+  )
     return false;
-  }
-  const additional = getOwnProp(schema, "additionalProperties");
-  const unevaluated = getOwnProp(schema, "unevaluatedProperties");
-  return (
-    (additional === undefined || additional === false) &&
-    (unevaluated === undefined || unevaluated === false)
-  );
+  const add = getOwnProp(schema, "additionalProperties");
+  const uneval = getOwnProp(schema, "unevaluatedProperties");
+  return (add === undefined || add === false) && (uneval === undefined || uneval === false);
 }
 
 function isSchemaExempt(op: OperationContext, refName: string | null): boolean {
@@ -280,42 +275,73 @@ function isSchemaExempt(op: OperationContext, refName: string | null): boolean {
   );
 }
 
-function schemaAcceptsEmptyObject(
-  op: OperationContext,
+function evalSchemaNode(
+  state: SchemaEvalState,
   node: unknown,
-  activeObjects: ReadonlySet<object>,
-  visitedRefs: ReadonlySet<string>,
   depth: number,
-): boolean {
-  if (depth > MAX_OPENAPI_NESTING_DEPTH) {
-    op.push("openapi-parse", `Schema nesting depth exceeded in ${op.label}.`);
-    return false;
+): { readonly accepts: boolean; readonly tainted: boolean } {
+  const { op } = state;
+  const done = (accepts: boolean, tainted = false) => ({ accepts, tainted });
+  if (state.aborted) return done(false, true);
+  state.evaluations += 1;
+  op.ctx.schemaBudget.count += 1;
+  if (
+    state.evaluations > MAX_SCHEMA_EVALUATIONS ||
+    op.ctx.schemaBudget.count > MAX_FILE_SCHEMA_EVALUATIONS
+  ) {
+    state.aborted = true;
+    op.push("openapi-parse", `Schema evaluation budget exceeded in ${op.label}.`);
+    return done(false, true);
   }
-  const resolved = resolveComponentRef(op.ctx.doc, "schemas", node, new Set(visitedRefs));
+  if (depth > MAX_OPENAPI_NESTING_DEPTH) {
+    state.aborted = true;
+    op.push("openapi-parse", `Schema nesting depth exceeded in ${op.label}.`);
+    return done(false, true);
+  }
+  const resolved = resolveComponentRef(op.ctx.doc, "schemas", node);
   if (resolved.unresolvedRef !== null) {
     op.push(
       "openapi-unresolved-ref",
       `Unresolved schema $ref "${resolved.unresolvedRef}" in ${op.label}.`,
     );
-    return false;
+    return done(false);
   }
+  if (isSchemaExempt(op, resolved.refName)) return done(false);
+  if (typeof resolved.booleanSchema === "boolean") return done(resolved.booleanSchema);
   const target = resolved.target;
-  if (!target || activeObjects.has(target) || isSchemaExempt(op, resolved.refName)) return false;
-  const nextActive = new Set(activeObjects);
-  nextActive.add(target);
-  const evalList = (key: string, mode: "every" | "some" | "one"): boolean => {
-    const list = getOwnProp(target, key);
-    if (!Array.isArray(list) || list.length === 0) return true;
-    const matches = list.filter((branch) =>
-      schemaAcceptsEmptyObject(op, branch, nextActive, visitedRefs, depth + 1),
-    ).length;
-    if (mode === "every") return matches === list.length;
-    return mode === "one" ? matches === 1 : matches >= 1;
-  };
-  const allOfAccepts = evalList("allOf", "every");
-  const anyOfAccepts = evalList("anyOf", "some");
-  const oneOfAccepts = evalList("oneOf", "one");
-  return ownSchemaAcceptsEmptyObject(target) && allOfAccepts && anyOfAccepts && oneOfAccepts;
+  if (!target) return done(false);
+  if (state.active.has(target)) return done(false, true);
+  const cached = state.memo.get(target);
+  if (cached !== undefined) return done(cached);
+  state.active.add(target);
+  let tainted = false;
+  try {
+    const evalList = (key: string, mode: "every" | "some" | "one"): boolean => {
+      const list = getOwnProp(target, key);
+      if (!Array.isArray(list) || list.length === 0) return true;
+      let matches = 0;
+      for (const branch of list) {
+        if (state.aborted) return ((tainted = true), false);
+        const res = evalSchemaNode(state, branch, depth + 1);
+        tainted ||= res.tainted;
+        if (res.accepts) matches += 1;
+      }
+      return mode === "every"
+        ? matches === list.length
+        : mode === "one"
+          ? matches === 1
+          : matches >= 1;
+    };
+    const allOfOk = evalList("allOf", "every");
+    const anyOfOk = evalList("anyOf", "some");
+    const oneOfOk = evalList("oneOf", "one");
+    const accepts =
+      !state.aborted && ownSchemaAcceptsEmptyObject(target) && allOfOk && anyOfOk && oneOfOk;
+    if (!tainted && !state.aborted) state.memo.set(target, accepts);
+    return done(accepts, tainted);
+  } finally {
+    state.active.delete(target);
+  }
 }
 
 function checkOperationRequestBody(op: OperationContext, rawRequestBody: unknown): void {
@@ -347,7 +373,15 @@ function checkOperationRequestBody(op: OperationContext, rawRequestBody: unknown
       continue;
     }
     const topRef = resolveComponentRef(op.ctx.doc, "schemas", schema);
-    if (schemaAcceptsEmptyObject(op, schema, new Set(), new Set(), 0)) {
+    const state: SchemaEvalState = {
+      op,
+      active: new Set(),
+      memo: new Map(),
+      evaluations: 0,
+      aborted: false,
+    };
+    const res = evalSchemaNode(state, schema, 0);
+    if (!state.aborted && res.accepts) {
       const label = topRef.refName ? ` "${topRef.refName}"` : "";
       op.push(
         "openapi-empty-request-body",
