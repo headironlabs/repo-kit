@@ -21,6 +21,7 @@ import { checkForbiddenRepoTerms, checkIdentifierNaming, type TrackedRawFile } f
 import { checkRustCrateGraph } from "./rust-crates.ts";
 import { checkRustModuleLayout, checkRustTooManyLinesAllow } from "./rust.ts";
 import { compareViolations, type GuardrailViolation, type TrackedTextFile } from "./scanners.ts";
+import { checkSqlGuardrails } from "./sql.ts";
 
 export interface TrackedRepositoryFiles {
   readonly repoRoot: string;
@@ -343,6 +344,9 @@ export function evaluateCoreGuardrails(
     }
     violations.push(...checkRustTooManyLinesAllow(scannedTextFiles));
     violations.push(...checkRustCrateGraph(scannedTextFiles, guardrails.rust));
+  }
+  if (guardrails.sql !== undefined) {
+    violations.push(...checkSqlGuardrails(scannedTextFiles, guardrails.sql));
   }
   return violations.sort(compareViolations);
 }

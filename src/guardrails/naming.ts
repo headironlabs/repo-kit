@@ -7,6 +7,7 @@ import {
   type GuardrailViolation,
   type TrackedTextFile,
 } from "./scanners.ts";
+import { stripSqlCommentsAndStrings, unquoteSqlIdentifier } from "./sql-lexer.ts";
 
 export interface TrackedRawFile {
   readonly path: string;
@@ -343,7 +344,7 @@ export function checkIdentifierNaming(
         ts.forEachChild(node, visit);
       };
       visit(sf);
-    } else if (file.path.endsWith(".rs")) {
+    } else if (/\.rs$/i.test(file.path)) {
       const stripped = stripRustCommentsAndStrings(file.content);
       for (const match of stripped.matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\b/g)) {
         const word = match[0];
@@ -355,6 +356,21 @@ export function checkIdentifierNaming(
             line: lineNumberAt(stripped, match.index ?? 0),
             rule: "identifier-abbreviation",
             message: `Identifier "${word}" uses banned abbreviation token "${banned}".`,
+          });
+        }
+      }
+    } else if (/\.sql$/i.test(file.path)) {
+      const stripped = stripSqlCommentsAndStrings(file.content);
+      for (const match of stripped.matchAll(/(?:"(?:[^"]|"")+"|\b[A-Za-z_][A-Za-z0-9_$]*)/g)) {
+        const rawToken = match[0];
+        const ident = rawToken.startsWith('"') ? unquoteSqlIdentifier(rawToken) : rawToken;
+        const banned = findBannedToken(file.path, ident, bannedTokens, allowlist);
+        if (banned) {
+          violations.push({
+            file: file.path,
+            line: lineNumberAt(stripped, match.index ?? 0),
+            rule: "identifier-abbreviation",
+            message: `Identifier "${ident}" uses banned abbreviation token "${banned}".`,
           });
         }
       }

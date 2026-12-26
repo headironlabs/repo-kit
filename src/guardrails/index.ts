@@ -58,3 +58,12 @@ export {
   type GuardrailViolation,
   type TrackedTextFile,
 } from "./scanners.ts";
+export {
+  checkSqlFile,
+  checkSqlGuardrails,
+  isValidPluralTableName,
+  splitSqlStatements,
+  stripSqlCommentsAndStrings,
+  unquoteSqlIdentifier,
+  type SqlStatementSlice,
+} from "./sql.ts";
