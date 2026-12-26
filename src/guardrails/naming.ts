@@ -77,16 +77,19 @@ export function tokenizeIdentifier(name: string): string[] {
       const prev = part[index - 1]!;
       const cur = part[index]!;
       const next = part[index + 1];
+      const startsOAuthHere =
+        cur === "O" &&
+        part.startsWith("Auth", index + 1) &&
+        (index + 5 === part.length || !isLower(part[index + 5]!));
       const keepOAuth =
         prev === "O" &&
-        (index - 1 === start || !isUpper(part[index - 2]!)) &&
         part.startsWith("Auth", index) &&
         (index + 4 === part.length || !isLower(part[index + 4]!));
       const splitCamel = isLower(prev) && isUpper(cur);
       const splitAcronym =
         !keepOAuth && isUpper(prev) && isUpper(cur) && next !== undefined && isLower(next);
       const splitDigit = (isDigit(prev) && isAlpha(cur)) || (isAlpha(prev) && isDigit(cur));
-      if (splitCamel || splitAcronym || splitDigit) {
+      if (startsOAuthHere || splitCamel || splitAcronym || splitDigit) {
         tokens.push(part.slice(start, index).toLowerCase());
         start = index;
       }
@@ -183,10 +186,8 @@ export function isDeclaredName(
     return false;
   }
   if (ts.isBindingElement(parent)) return parent.name === node;
-  if (
-    (ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent)) &&
-    (parent.propertyName === node || !parent.propertyName)
-  ) {
+  if (ts.isImportSpecifier(parent)) return parent.name === node;
+  if (ts.isExportSpecifier(parent) && (parent.propertyName === node || !parent.propertyName)) {
     return false;
   }
   if (
@@ -217,7 +218,9 @@ export function staticDeclarationNameText(node: ts.Node): string | null {
 }
 
 function matchesPathPrefix(relPath: string, prefix: string): boolean {
-  const normalized = prefix.replace(/\/+$/, "");
+  let end = prefix.length;
+  while (end > 0 && prefix[end - 1] === "/") end -= 1;
+  const normalized = prefix.slice(0, end);
   return relPath === normalized || relPath.startsWith(`${normalized}/`);
 }
 
@@ -261,30 +264,38 @@ function checkPackageJsonNaming(
   allowlist: readonly GuardrailAllowlistEntry[],
   violations: GuardrailViolation[],
 ): void {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(file.content);
-  } catch {
-    return;
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-  const root = parsed as Record<string, unknown>;
-  const inspect = (label: string, value: string): void => {
+  const sourceFile = ts.parseJsonText(file.path, file.content);
+  if (sourceFile.statements.length === 0) return;
+  const rootExpression = sourceFile.statements[0]!.expression;
+  if (!ts.isObjectLiteralExpression(rootExpression)) return;
+  const inspect = (label: string, value: string, node: ts.Node): void => {
     const banned = findBannedToken(file.path, value, bannedTokens, allowlist);
     if (banned) {
+      const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
       violations.push({
         file: file.path,
-        line: 1,
+        line,
         rule: "identifier-abbreviation",
         message: `${label} "${value}" uses banned abbreviation token "${banned}".`,
       });
     }
   };
-  if (typeof root.name === "string") inspect("name", root.name);
-  for (const field of ["scripts", "bin", "exports"] as const) {
-    const section = root[field];
-    if (section && typeof section === "object" && !Array.isArray(section)) {
-      for (const key of Object.keys(section as Record<string, unknown>)) inspect(field, key);
+  const keyText = (nameNode: ts.PropertyName): string | null =>
+    ts.isStringLiteral(nameNode) || ts.isIdentifier(nameNode) ? nameNode.text : null;
+  for (const property of rootExpression.properties) {
+    if (!ts.isPropertyAssignment(property)) continue;
+    const section = keyText(property.name);
+    if (section === "name" && ts.isStringLiteral(property.initializer)) {
+      inspect("name", property.initializer.text, property.initializer);
+    } else if (
+      (section === "scripts" || section === "bin" || section === "exports") &&
+      ts.isObjectLiteralExpression(property.initializer)
+    ) {
+      for (const entry of property.initializer.properties) {
+        if (!ts.isPropertyAssignment(entry)) continue;
+        const entryKey = keyText(entry.name);
+        if (entryKey !== null) inspect(section, entryKey, entry.name);
+      }
     }
   }
 }
