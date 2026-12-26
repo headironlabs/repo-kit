@@ -5,3 +5,23 @@ export {
   type NodeVersionCheckOptions,
   type VerifyNodeOptions,
 } from "./check-node.ts";
+export {
+  defineRepoKitConfig,
+  type AppIdentityConfig,
+  type BranchAdmissionRule,
+  type CiVerificationPolicy,
+  type ExecutorFreezeConfig,
+  type GuardrailAllowlistEntry,
+  type GuardrailLimitsConfig,
+  type GuardrailNamingConfig,
+  type GuardrailOpenApiConfig,
+  type GuardrailOpenApiExemptions,
+  type GuardrailRegistryDocConfig,
+  type GuardrailRustConfig,
+  type GuardrailSqlConfig,
+  type GuardrailsConfig,
+  type RepoKitConfig,
+  type RepositoryIdentityConfig,
+  type ReviewApprovalConfig,
+  type ReviewProvidersConfig,
+} from "./config.ts";
