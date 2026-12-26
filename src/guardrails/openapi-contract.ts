@@ -297,7 +297,10 @@ function evalSchemaNode(
   state: SchemaEvalState,
   node: unknown,
   depth: number,
-): { readonly accepts: boolean; readonly tainted: boolean } {
+): {
+  readonly accepts: boolean;
+  readonly tainted: boolean;
+} {
   const { op } = state;
   const done = (accepts: boolean, tainted = false) => ({ accepts, tainted });
   if (state.aborted) return done(false, true);
@@ -405,11 +408,7 @@ function checkOperationRequestBody(op: OperationContext, rawRequestBody: unknown
   }
 }
 
-function resolveResponse(
-  op: OperationContext,
-  responses: unknown,
-  status: string,
-): { readonly target: Record<string, unknown> | null; readonly failed: boolean } {
+function resolveResponse(op: OperationContext, responses: unknown, status: string) {
   const raw = isPlainRecord(responses) ? getOwnProp(responses, status) : undefined;
   const resolved = resolveComponentRef(op.ctx.doc, "responses", raw);
   if (resolved.unresolvedRef === null) return { target: resolved.target, failed: false };

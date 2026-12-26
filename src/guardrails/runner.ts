@@ -350,7 +350,9 @@ export function evaluateCoreGuardrails(
     violations.push(...checkSqlGuardrails(scannedTextFiles, guardrails.sql));
   }
   if (guardrails.openapi !== undefined) {
-    violations.push(...checkOpenApiGuardrails(scannedTextFiles, guardrails.openapi));
+    for (const hit of checkOpenApiGuardrails(scannedTextFiles, guardrails.openapi)) {
+      violations.push(hit);
+    }
   }
   return violations.sort(compareViolations);
 }

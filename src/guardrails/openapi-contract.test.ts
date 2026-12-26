@@ -3,6 +3,7 @@ import test from "node:test";
 import type { GuardrailOpenApiConfig } from "../config.ts";
 import { checkOpenApiFile, checkOpenApiGuardrails } from "./index.ts";
 import { MAX_FILE_OPERATIONS, MAX_SCHEMA_EVALUATIONS } from "./openapi-contract.ts";
+import { MAX_OPENAPI_SPEC_FILES, MAX_TOTAL_OPENAPI_VIOLATIONS } from "./openapi.ts";
 
 const CONFIG: GuardrailOpenApiConfig = {
   specGlobs: ["api/openapi*.json"],
@@ -249,4 +250,23 @@ test("checkOpenApiFile bounds route segments, diagnostics, and total operations"
     CONFIG,
   );
   assert.equal(multiHits.length, 260);
+
+  const tooManyFiles = Array.from({ length: MAX_OPENAPI_SPEC_FILES + 1 }, (_, i) => ({
+    path: `api/openapi-${i}.json`,
+    content: makeInvalidRoutes(`f${i}`, 1),
+  }));
+  const fileCapHits = checkOpenApiGuardrails(tooManyFiles, CONFIG);
+  assert.equal(fileCapHits.length, 1);
+  assert.equal(fileCapHits[0]?.rule, "openapi-parse");
+  assert.match(fileCapHits[0]?.message ?? "", /spec file budget exceeded/);
+
+  const manyViolationsFiles = Array.from({ length: 6 }, (_, i) => ({
+    path: `api/openapi-big-${i}.json`,
+    content: makeInvalidRoutes(`b${i}`, 200),
+  }));
+  const totalCapHits = checkOpenApiGuardrails(manyViolationsFiles, CONFIG);
+  assert.equal(totalCapHits.length, MAX_TOTAL_OPENAPI_VIOLATIONS + 1);
+  const truncHits = totalCapHits.filter((hit) => hit.rule === "openapi-parse");
+  assert.equal(truncHits.length, 1);
+  assert.match(truncHits[0]?.message ?? "", /aggregate diagnostic budget exceeded/);
 });

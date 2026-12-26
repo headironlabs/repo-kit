@@ -25,6 +25,8 @@ import {
 import { compareViolations, type GuardrailViolation, type TrackedTextFile } from "./scanners.ts";
 
 export { DEFAULT_ALLOWED_LEAF_EXTENSIONS };
+export const MAX_OPENAPI_SPEC_FILES = 64;
+export const MAX_TOTAL_OPENAPI_VIOLATIONS = 1_024;
 
 export const BANNED_ACTION_SEGMENTS: ReadonlySet<string> = new Set(
   "create update delete list get publish accept reject cancel transfer solve generate approve run export import check-in".split(
@@ -69,12 +71,7 @@ function matchRoutePrefix(route: string, prefixes: readonly string[]): string | 
   return best;
 }
 
-function singleViolation(
-  file: string,
-  line: number,
-  rule: string,
-  message: string,
-): GuardrailViolation[] {
+function singleViolation(file: string, line: number, rule: string, message: string) {
   return [{ file, line, rule, message }];
 }
 
@@ -118,18 +115,14 @@ function parseRouteSegments(
     let stem = segment;
     if (segment.includes(".")) {
       if (!isLast) {
-        push(
-          "openapi-leaf-extension",
-          `Route "${route}" uses extension segment "${segment}" outside leaf position.`,
-        );
+        const msg = `Route "${route}" uses extension segment "${segment}" outside leaf position.`;
+        push("openapi-leaf-extension", msg);
       } else {
         const dotIndex = segment.lastIndexOf(".");
         const ext = segment.slice(dotIndex + 1);
         if (!ctx.allowedExts.has(ext)) {
-          push(
-            "openapi-leaf-extension",
-            `Route "${route}" uses disallowed leaf extension ".${ext}".`,
-          );
+          const msg = `Route "${route}" uses disallowed leaf extension ".${ext}".`;
+          push("openapi-leaf-extension", msg);
         } else {
           leafExtension = ext;
           stem = segment.slice(0, dotIndex);
@@ -140,10 +133,8 @@ function parseRouteSegments(
       const inner = stem.startsWith("{") && stem.endsWith("}") ? stem.slice(1, -1) : "";
       const validPattern = isFrozenPath ? FROZEN_SEGMENT_PATTERN : PLACEHOLDER_NAME_PATTERN;
       if (!inner || inner.includes("{") || inner.includes("}") || !validPattern.test(inner)) {
-        push(
-          "openapi-path-segment",
-          `Path placeholder "${stem}" in "${route}" must be ${segLabel}.`,
-        );
+        const msg = `Path placeholder "${stem}" in "${route}" must be ${segLabel}.`;
+        push("openapi-path-segment", msg);
       } else if (expectedPathParams.has(inner)) {
         push("openapi-path-segment", `Duplicate path placeholder "{${inner}}" in "${route}".`);
       } else {
@@ -320,9 +311,20 @@ export function checkOpenApiGuardrails(
     const msg = "No tracked files matched guardrails.openapi.specGlobs.";
     return singleViolation(specGlobs[0] ?? "openapi.json", 1, "openapi-missing-spec", msg);
   }
+  if (matched.length > MAX_OPENAPI_SPEC_FILES) {
+    const msg = `OpenAPI spec file budget exceeded (${MAX_OPENAPI_SPEC_FILES}).`;
+    return singleViolation(matched[0]!.path, 1, "openapi-parse", msg);
+  }
   const violations: GuardrailViolation[] = [];
   for (const file of matched) {
-    violations.push(...checkOpenApiFile(file.path, file.content, config));
+    for (const hit of checkOpenApiFile(file.path, file.content, config)) {
+      if (violations.length >= MAX_TOTAL_OPENAPI_VIOLATIONS) {
+        const msg = `OpenAPI aggregate diagnostic budget exceeded (${MAX_TOTAL_OPENAPI_VIOLATIONS}).`;
+        violations.push({ file: hit.file, line: hit.line, rule: "openapi-parse", message: msg });
+        return violations.sort(compareViolations);
+      }
+      violations.push(hit);
+    }
   }
   return violations.sort(compareViolations);
 }
