@@ -1,4 +1,5 @@
 import type { GuardrailOpenApiConfig } from "../config.ts";
+import { checkRequestBodySchema } from "./openapi-schema.ts";
 import { MAX_OPENAPI_NESTING_DEPTH, getOwnProp, isPlainRecord } from "./openapi-walker.ts";
 
 export const DEFAULT_ALLOWED_LEAF_EXTENSIONS = ["webp", "png", "jpg", "jpeg", "ics"] as const;
@@ -38,10 +39,15 @@ export interface OpenApiCheckContext {
   readonly allowedExts: ReadonlySet<string>;
   readonly bannedActionSegments: ReadonlySet<string>;
   readonly allowedDeprecatedIds: ReadonlySet<string>;
+  readonly allowedEmptySchemas: ReadonlySet<string>;
+  readonly hasScopedEmptySchemas: boolean;
+  readonly schemaBudget: { count: number };
+  readonly ownSchemaMemo: WeakMap<object, boolean>;
+  readonly globalSchemaMemo: Map<object, boolean>;
   readonly respMimeMemo: WeakMap<object, ReadonlySet<string>>;
   readonly pushAt: (line: number, rule: string, message: string) => void;
 }
-interface OperationContext {
+export interface OperationContext {
   readonly ctx: OpenApiCheckContext;
   readonly route: string;
   readonly label: string;
@@ -260,7 +266,9 @@ function checkOperationRequestBody(op: OperationContext, rawRequestBody: unknown
         "openapi-empty-request-body",
         `requestBody media "${mediaType}" in ${op.label} must declare a schema.`,
       );
+      continue;
     }
+    checkRequestBodySchema(op, schema);
   }
 }
 

@@ -311,6 +311,16 @@ export function checkOpenApiFile(
     allowedDeprecatedIds: new Set(
       asStringList(ex?.deprecatedOperationIds, "frozenCompatExemptions.deprecatedOperationIds"),
     ),
+    allowedEmptySchemas: new Set(
+      asStringList(ex?.emptyRequestBodySchemas, "frozenCompatExemptions.emptyRequestBodySchemas"),
+    ),
+    hasScopedEmptySchemas: asStringList(
+      ex?.emptyRequestBodySchemas,
+      "frozenCompatExemptions.emptyRequestBodySchemas",
+    ).some((entry) => entry.includes(" ")),
+    schemaBudget: { count: 0 },
+    ownSchemaMemo: new WeakMap(),
+    globalSchemaMemo: new Map(),
     respMimeMemo: new WeakMap(),
     pushAt,
   };
