@@ -11,7 +11,7 @@ Domain-neutral deterministic engineering guardrails and review-admission engine.
 - `@headironlabs/repo-kit/check-node` — `.tool-versions` Node.js version enforcement
 - `@headironlabs/repo-kit/config` — `defineRepoKitConfig` validator and `RepoKitConfig` types
 - `@headironlabs/repo-kit/deps` — pinned managed binary release catalog and installer (`pnpm`, `gitleaks`, `actionlint`, `zizmor`, `shellcheck`, `lychee`)
-- `@headironlabs/repo-kit/guardrails` — Rust/source scanners, monotonic baseline ratchet engine, file-size/function-length limits, and identifier naming/term checks
+- `@headironlabs/repo-kit/guardrails` — Rust/source scanners, monotonic baseline ratchet engine, file-size/function-length limits, identifier naming, Rust layout/crate DAG checks, and tracked-file runner
 
 ## Local Verification
 
