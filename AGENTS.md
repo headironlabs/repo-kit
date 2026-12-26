@@ -12,9 +12,10 @@ Delta-only repository contract for **@headironlabs/repo-kit** (`headironlabs/rep
 
 - **Naming**: Write whole-word identifiers. Never use `admin`, `auth`, or `db` abbreviations in identifiers, filenames, script names, or JSON keys.
 - **Size caps**: Source files, test files, scripts, and workflows must stay `<= 500` lines; TypeScript functions must stay `<= 150` lines.
-- **Supply-chain hardening**: Managed binary release entries (`pnpm`, `gitleaks`, `actionlint`, `zizmor`, `shellcheck`, `lychee`) pin both archive SHA-256 and binary SHA-256 across Linux and macOS targets; installers reject symlinks and enforce atomic directory locking.
+- **Supply-chain hardening**: Managed binaries (`pnpm`, `gitleaks`, `actionlint`, `zizmor`, `shellcheck`, `lychee`) verify both archive SHA-256 and binary SHA-256, reject symlinks, refuse installs under `target/` or `node_modules/`, and enforce `O_NOFOLLOW` regular-file I/O.
+- **Consumer workspace isolation**: Default caches and lock directories resolve from the consumer workspace root (`REPO_KIT_WORKSPACE_ROOT` or `process.cwd()`), never from inside the installed package directory.
 
 ## 3. Verification & Delivery
 
-- **Local gate (Node 26)**: Run `node --run check:preflight` before pushing or opening a pull request. It executes `check:node`, `check:typecheck`, `check:build`, `test`, `check:format`, and `check:docs`.
+- **Local gate (Node 26)**: Run `bash scripts/pnpm.sh run check:preflight` before pushing or opening a pull request. It executes `check:node`, `check:typecheck`, `check:build`, `test`, `check:format`, `check:docs`, and `check:security`.
 - **Branch rules**: `dev` uses Draft-first review convergence, `Foundation & Docs` CI (`strict: false`), and squash-only merges. `main` promotions originate from `dev` and use merge-only (`strict: true`).

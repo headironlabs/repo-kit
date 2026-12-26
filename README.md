@@ -9,11 +9,11 @@ Domain-neutral deterministic engineering guardrails and review-admission engine.
 
 - `@headironlabs/repo-kit` — Node version helpers
 - `@headironlabs/repo-kit/check-node` — `.tool-versions` Node.js version enforcement
-- `@headironlabs/repo-kit/deps` — pinned managed binary release catalog and atomic install lock
+- `@headironlabs/repo-kit/deps` — pinned managed binary release catalog and installer (`pnpm`, `gitleaks`, `actionlint`, `zizmor`, `shellcheck`, `lychee`)
 
 ## Local Verification
 
 ```sh
-pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
-node --run check:preflight
+bash scripts/pnpm.sh install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+bash scripts/pnpm.sh run check:preflight
 ```
