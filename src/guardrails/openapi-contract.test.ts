@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { GuardrailOpenApiConfig } from "../config.ts";
-import { checkOpenApiFile } from "./index.ts";
+import { checkOpenApiFile, checkOpenApiGuardrails } from "./index.ts";
 import { MAX_FILE_OPERATIONS, MAX_SCHEMA_EVALUATIONS } from "./openapi-contract.ts";
 
 const CONFIG: GuardrailOpenApiConfig = {
@@ -195,7 +195,13 @@ test("checkOpenApiFile bounds route segments, diagnostics, and total operations"
   const hugeHits = checkOpenApiFile("api/openapi.json", build32Spec(hugeRoute, 400), CONFIG);
   assert.equal(hugeHits.length, 1);
   assert.equal(hugeHits[0]?.rule, "openapi-parse");
-  assert.match(hugeHits[0]?.message ?? "", /route segment budget exceeded/);
+  assert.match(hugeHits[0]?.message ?? "", /route length budget exceeded/);
+
+  const segRoute = `/api/v1/${Array.from({ length: 70 }, () => "a").join("/")}`;
+  const segHits = checkOpenApiFile("api/openapi.json", build32Spec(segRoute, 1), CONFIG);
+  assert.equal(segHits.length, 1);
+  assert.equal(segHits[0]?.rule, "openapi-parse");
+  assert.match(segHits[0]?.message ?? "", /route segment budget exceeded/);
 
   const ampRoute = `/api/v1/${Array.from({ length: 50 }, () => "create").join("/")}`;
   const ampHits = checkOpenApiFile("api/openapi.json", build32Spec(ampRoute, 20), CONFIG);
@@ -211,4 +217,36 @@ test("checkOpenApiFile bounds route segments, diagnostics, and total operations"
   assert.equal(opHits.length, 1);
   assert.equal(opHits[0]?.rule, "openapi-parse");
   assert.match(opHits[0]?.message ?? "", /operation budget exceeded/);
+
+  const makeParams = (prefix: string, count: number) =>
+    Array.from({ length: count }, (_, i) => ({ name: `${prefix}-${i}`, in: "query" }));
+  const paramSpec = JSON.stringify({
+    openapi: "3.1.0",
+    paths: {
+      "/api/v1/items": {
+        parameters: makeParams("p", 80),
+        get: { parameters: makeParams("o", 80), responses: { "200": { description: "ok" } } },
+      },
+    },
+  });
+  const paramHits = checkOpenApiFile("api/openapi.json", paramSpec, CONFIG);
+  assert.equal(paramHits.length, 1);
+  assert.equal(paramHits[0]?.rule, "openapi-parse");
+  assert.match(paramHits[0]?.message ?? "", /parameter budget exceeded/);
+
+  const makeInvalidRoutes = (tag: string, count: number): string => {
+    const paths: Record<string, unknown> = {};
+    for (let i = 0; i < count; i += 1) {
+      paths[`/outside/${tag}-${i}`] = { get: { responses: { "200": { description: "ok" } } } };
+    }
+    return JSON.stringify({ openapi: "3.1.0", paths });
+  };
+  const multiHits = checkOpenApiGuardrails(
+    [
+      { path: "api/openapi-a.json", content: makeInvalidRoutes("a", 130) },
+      { path: "api/openapi-b.json", content: makeInvalidRoutes("b", 130) },
+    ],
+    CONFIG,
+  );
+  assert.equal(multiHits.length, 260);
 });

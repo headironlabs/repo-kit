@@ -161,8 +161,6 @@ function validateParameterList(
     op.push("openapi-path-parameter", `Malformed ${levelLabel} parameters list in ${op.label}.`);
     return [];
   }
-  if (listRaw.length > MAX_OPERATION_PARAMETERS)
-    exceedBudget(op.line, "parameter", MAX_OPERATION_PARAMETERS);
   const levelSeen = new Set<string>();
   const valid: ValidatedParameter[] = [];
   for (const rawParam of listRaw) {
@@ -202,6 +200,11 @@ function collectAndValidateParameters(
   opParamsRaw: unknown,
   expectedPathParams: ReadonlySet<string>,
 ): { readonly hasQueryParams: boolean; readonly hasExpectedUserIdHeader: boolean } {
+  const paramCount =
+    (Array.isArray(pathParamsRaw) ? pathParamsRaw.length : 0) +
+    (Array.isArray(opParamsRaw) ? opParamsRaw.length : 0);
+  if (paramCount > MAX_OPERATION_PARAMETERS)
+    exceedBudget(op.line, "parameter", MAX_OPERATION_PARAMETERS);
   const effective = new Map<string, ValidatedParameter>();
   for (const p of validateParameterList(op, pathParamsRaw, "path item").concat(
     validateParameterList(op, opParamsRaw, "operation"),
@@ -257,12 +260,9 @@ function ownSchemaAcceptsEmptyObject(schema: Record<string, unknown>): boolean {
   );
   if (nonMetaKeys.length === 0) return true;
   const schemaType = getOwnProp(schema, "type");
-  const hasObjectKey = [
-    "properties",
-    "additionalProperties",
-    "patternProperties",
-    "unevaluatedProperties",
-  ].some((k) => Object.hasOwn(schema, k));
+  const hasObjectKey = "properties additionalProperties patternProperties unevaluatedProperties"
+    .split(" ")
+    .some((k) => Object.hasOwn(schema, k));
   const isObjectLike =
     schemaType === "object" ||
     (Array.isArray(schemaType) && schemaType.includes("object")) ||

@@ -83,9 +83,10 @@ function parseRouteSegments(
   route: string,
   routeLine: number,
 ): ParsedRoute | null {
+  if (route.length > MAX_ROUTE_LENGTH) exceedBudget(routeLine, "route length", MAX_ROUTE_LENGTH);
   let rawSegments = 0;
   for (const part of route.split("/")) if (part !== "") rawSegments += 1;
-  if (route.length > MAX_ROUTE_LENGTH || rawSegments > MAX_ROUTE_SEGMENTS)
+  if (rawSegments > MAX_ROUTE_SEGMENTS)
     exceedBudget(routeLine, "route segment", MAX_ROUTE_SEGMENTS);
   const push = (rule: string, message: string): void => ctx.pushAt(routeLine, rule, message);
   if (route.includes("//") || (route.length > 1 && route.endsWith("/"))) {
@@ -321,12 +322,7 @@ export function checkOpenApiGuardrails(
   }
   const violations: GuardrailViolation[] = [];
   for (const file of matched) {
-    const fileHits = checkOpenApiFile(file.path, file.content, config);
-    if (violations.length + fileHits.length > MAX_FILE_VIOLATIONS) {
-      const msg = `OpenAPI diagnostic budget exceeded (${MAX_FILE_VIOLATIONS}).`;
-      return singleViolation(file.path, 1, "openapi-parse", msg);
-    }
-    violations.push(...fileHits);
+    violations.push(...checkOpenApiFile(file.path, file.content, config));
   }
   return violations.sort(compareViolations);
 }
