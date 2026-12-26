@@ -37,7 +37,7 @@ export interface CoreGuardrailRunOptions extends CoreGuardrailOptions {
   readonly repoRoot: string;
 }
 
-export const DEFAULT_BINARY_ASSET_EXTENSIONS: ReadonlySet<string> = new Set([
+export const DEFAULT_BINARY_ASSET_EXTENSIONS: readonly string[] = Object.freeze([
   ".7z",
   ".a",
   ".aac",
@@ -110,12 +110,14 @@ export const DEFAULT_BINARY_ASSET_EXTENSIONS: ReadonlySet<string> = new Set([
   ".zst",
 ]);
 
+const DEFAULT_BINARY_EXTENSION_SET: ReadonlySet<string> = new Set(DEFAULT_BINARY_ASSET_EXTENSIONS);
+
 function buildBinaryExtensionSet(extra?: readonly string[]): ReadonlySet<string> {
-  if (!extra || extra.length === 0) return DEFAULT_BINARY_ASSET_EXTENSIONS;
-  const merged = new Set(DEFAULT_BINARY_ASSET_EXTENSIONS);
+  if (!extra || extra.length === 0) return DEFAULT_BINARY_EXTENSION_SET;
+  const merged = new Set(DEFAULT_BINARY_EXTENSION_SET);
   for (const raw of extra) {
     const normalized = raw.trim().toLowerCase();
-    if (!normalized) continue;
+    if (!normalized || normalized === ".") continue;
     merged.add(normalized.startsWith(".") ? normalized : `.${normalized}`);
   }
   return merged;

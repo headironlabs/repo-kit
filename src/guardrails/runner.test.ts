@@ -5,7 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { defineRepoKitConfig } from "../config.ts";
-import { collectTrackedRepositoryFiles, runCoreGuardrails } from "./index.ts";
+import {
+  DEFAULT_BINARY_ASSET_EXTENSIONS,
+  collectTrackedRepositoryFiles,
+  runCoreGuardrails,
+} from "./index.ts";
 
 test("collectTrackedRepositoryFiles skips symlinks, symlinked parents, and deleted files", () => {
   const root = mkdtempSync(join(tmpdir(), "repo-kit-runner-"));
@@ -115,6 +119,7 @@ test("collectTrackedRepositoryFiles preserves BOM filenames and rejects unsafe b
 });
 
 test("runCoreGuardrails rejects NUL-bearing non-binary files while allowing binary assets", () => {
+  assert.equal(Object.isFrozen(DEFAULT_BINARY_ASSET_EXTENSIONS), true);
   const root = mkdtempSync(join(tmpdir(), "repo-kit-nul-"));
   try {
     execFileSync("git", ["init", "-q"], { cwd: root });
