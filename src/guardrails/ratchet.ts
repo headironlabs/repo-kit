@@ -1,5 +1,19 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  writeSync,
+} from "node:fs";
 import { dirname } from "node:path";
+import {
+  assertExistingAncestorDirectories,
+  ensureRegularDirectoryTree,
+} from "../deps/fs-guards.ts";
+import { assertRegularDirectory } from "../deps/install-lock.ts";
 import { compareViolations, type GuardrailViolation } from "./scanners.ts";
 
 export const DEFAULT_EXEMPT_REASONS = [
@@ -21,6 +35,7 @@ export interface RatchetConfig {
 export interface RatchetEvaluateOptions {
   readonly ratchetPath: string;
   readonly ratchetRelPath: string;
+  readonly workspaceRoot?: string;
   readonly threshold: number;
   readonly lineCounts: ReadonlyMap<string, number>;
   readonly writeBaseline?: boolean;
@@ -48,10 +63,35 @@ function sortRecord<T>(entries: Record<string, T>): Record<string, T> {
   return sorted;
 }
 
-function assertRegularFileIfPresent(filePath: string, label: string): void {
-  const info = lstatSync(filePath, { throwIfNoEntry: false });
-  if (info && (info.isSymbolicLink() || !info.isFile())) {
-    throw new Error(`${label} must be a regular non-symlink file: ${filePath}`);
+function readRegularUtf8NoFollow(filePath: string, label: string): string {
+  const fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    if (!fstatSync(fd).isFile()) {
+      throw new Error(`${label} must be a regular non-symlink file: ${filePath}`);
+    }
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function writeRegularUtf8NoFollow(filePath: string, content: string, label: string): void {
+  const fd = openSync(
+    filePath,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0),
+    0o644,
+  );
+  try {
+    if (!fstatSync(fd).isFile()) {
+      throw new Error(`${label} must be a regular non-symlink file: ${filePath}`);
+    }
+    const bytes = Buffer.from(content, "utf8");
+    let written = 0;
+    while (written < bytes.length) {
+      written += writeSync(fd, bytes, written, bytes.length - written);
+    }
+  } finally {
+    closeSync(fd);
   }
 }
 
@@ -64,10 +104,15 @@ export function readRatchetConfig(
   ratchetRelPath: string,
   violations: GuardrailViolation[],
   allowedExemptReasons: readonly string[] = DEFAULT_EXEMPT_REASONS,
+  workspaceRoot?: string,
 ): RatchetConfig {
-  assertRegularFileIfPresent(ratchetPath, ratchetRelPath);
+  if (workspaceRoot !== undefined) {
+    assertExistingAncestorDirectories(dirname(ratchetPath), workspaceRoot);
+  } else {
+    assertRegularDirectory(dirname(ratchetPath));
+  }
   const allowedSet = new Set(allowedExemptReasons);
-  const parsed: unknown = JSON.parse(readFileSync(ratchetPath, "utf8"));
+  const parsed: unknown = JSON.parse(readRegularUtf8NoFollow(ratchetPath, ratchetRelPath));
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error(`${ratchetRelPath} must be a JSON object with "baseline" and "exempt" maps.`);
   }
@@ -108,15 +153,24 @@ export function readRatchetConfig(
   return { baseline: sortRecord(baseline), exempt: sortRecord(exempt) };
 }
 
-export function writeRatchetConfig(ratchetPath: string, config: RatchetConfig): void {
-  mkdirSync(dirname(ratchetPath), { recursive: true });
-  assertRegularFileIfPresent(ratchetPath, ratchetPath);
+export function writeRatchetConfig(
+  ratchetPath: string,
+  config: RatchetConfig,
+  workspaceRoot?: string,
+): void {
+  const parentDir = dirname(ratchetPath);
+  if (workspaceRoot !== undefined) {
+    ensureRegularDirectoryTree(parentDir, workspaceRoot);
+  } else {
+    mkdirSync(parentDir, { recursive: true });
+    assertRegularDirectory(parentDir);
+  }
   const payload = JSON.stringify(
     { baseline: sortRecord(config.baseline), exempt: sortRecord(config.exempt) },
     null,
     2,
   );
-  writeFileSync(ratchetPath, `${payload}\n`, "utf8");
+  writeRegularUtf8NoFollow(ratchetPath, `${payload}\n`, ratchetPath);
 }
 
 function tightenEntries<T>(
@@ -139,36 +193,44 @@ function loadOrUpdateRatchetConfig(
   options: RatchetEvaluateOptions,
   violations: GuardrailViolation[],
 ): { config: RatchetConfig; baselineUpdated: boolean } {
-  const { ratchetPath, ratchetRelPath, threshold, lineCounts, selfPath, allowedExemptReasons } =
-    options;
+  const {
+    ratchetPath,
+    ratchetRelPath,
+    workspaceRoot,
+    threshold,
+    lineCounts,
+    selfPath,
+    allowedExemptReasons,
+  } = options;
   if (options.initBaseline && options.writeBaseline) {
     throw new Error("Cannot combine initBaseline and writeBaseline.");
   }
   if (options.initBaseline) {
-    const existingExempt = existsSync(ratchetPath)
-      ? readRatchetConfig(ratchetPath, ratchetRelPath, violations, allowedExemptReasons).exempt
-      : {};
-    const exempt = tightenEntries(
-      existingExempt,
-      lineCounts,
-      threshold,
-      selfPath,
-      (entry, current) => ({ lines: current, reason: entry.reason }),
-    );
+    if (existsSync(ratchetPath)) {
+      throw new Error(
+        `${ratchetRelPath} already exists; refusing to overwrite existing limits with --init-baseline.`,
+      );
+    }
     const baseline: Record<string, number> = {};
     for (const [relPath, lines] of lineCounts) {
-      if (relPath !== selfPath && !Object.hasOwn(exempt, relPath) && lines > threshold) {
+      if (relPath !== selfPath && lines > threshold) {
         baseline[relPath] = lines;
       }
     }
-    const config: RatchetConfig = { baseline: sortRecord(baseline), exempt };
-    writeRatchetConfig(ratchetPath, config);
+    const config: RatchetConfig = { baseline: sortRecord(baseline), exempt: {} };
+    writeRatchetConfig(ratchetPath, config, workspaceRoot);
     return { config, baselineUpdated: true };
   }
   if (!existsSync(ratchetPath)) {
     throw new Error(`Missing ${ratchetRelPath}; run with --init-baseline to generate it.`);
   }
-  let config = readRatchetConfig(ratchetPath, ratchetRelPath, violations, allowedExemptReasons);
+  let config = readRatchetConfig(
+    ratchetPath,
+    ratchetRelPath,
+    violations,
+    allowedExemptReasons,
+    workspaceRoot,
+  );
   let baselineUpdated = false;
   if (options.writeBaseline) {
     config = {
@@ -184,7 +246,7 @@ function loadOrUpdateRatchetConfig(
         reason: entry.reason,
       })),
     };
-    writeRatchetConfig(ratchetPath, config);
+    writeRatchetConfig(ratchetPath, config, workspaceRoot);
     baselineUpdated = true;
   }
   return { config, baselineUpdated };

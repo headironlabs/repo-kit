@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -36,15 +36,19 @@ test("stripRustCommentsAndStrings preserves lifetimes and strips nested comments
   assert.ok(stripped.includes("std::io::stdin"));
 });
 
-test("expandRustUsePaths handles leading ::, nested braces, self, and aliases", () => {
+test("expandRustUsePaths handles leading ::, nested braces, self, aliases, and missing semicolons", () => {
   const paths = expandRustUsePaths(
     "use ::std::{fs, io::{self, stdin as input_stream}, time::SystemTime};\n",
   );
   assert.deepEqual(paths, ["std::fs", "std::io", "std::io::stdin", "std::time::SystemTime"]);
+  assert.deepEqual(expandRustUsePaths("use " + " ".repeat(5000) + "std::fs"), []);
+  assert.deepEqual(expandRustUsePaths("use std::fs" + " ".repeat(5000) + "not_an_alias;"), [
+    "std::fsnot_an_alias",
+  ]);
 });
 
-test("countRustProductionLines excludes inline cfg(test) blocks", () => {
-  const source = [
+test("countRustProductionLines excludes inline cfg(test) blocks including CRLF and indented attributes", () => {
+  const lfSource = [
     "pub fn add(a: u32, b: u32) -> u32 {",
     "    a + b",
     "}",
@@ -57,16 +61,29 @@ test("countRustProductionLines excludes inline cfg(test) blocks", () => {
     "    }",
     "}",
   ].join("\n");
-  assert.equal(countRustProductionLines(source), 4);
+  assert.equal(countRustProductionLines(lfSource), 4);
+
+  const crlfIndented = [
+    "mod inner {",
+    "    pub fn ok() -> u32 { 1 }",
+    "    #[cfg(test)]",
+    "    mod tests {",
+    "        #[test]",
+    "        fn works() {}",
+    "    }",
+    "}",
+  ].join("\r\n");
+  assert.equal(countRustProductionLines(crlfIndented), 3);
 });
 
-test("ratchet config rejects symlinks and supports init, tighten, regress, and stale checks", () => {
+test("ratchet config rejects symlinks, symlinked parents, existing initBaseline, and enforces monotonic updates", () => {
   const root = mkdtempSync(join(tmpdir(), "repo-kit-ratchet-"));
   try {
     const ratchetPath = join(root, "tools", "file-size-ratchet.json");
     const init = evaluateRatchet({
       ratchetPath,
       ratchetRelPath: "tools/file-size-ratchet.json",
+      workspaceRoot: root,
       threshold: 100,
       lineCounts: new Map([
         ["src/big.ts", 140],
@@ -78,9 +95,23 @@ test("ratchet config rejects symlinks and supports init, tighten, regress, and s
     assert.equal(init.baselineCount, 1);
     assert.deepEqual(init.violations, []);
 
+    assert.throws(
+      () =>
+        evaluateRatchet({
+          ratchetPath,
+          ratchetRelPath: "tools/file-size-ratchet.json",
+          workspaceRoot: root,
+          threshold: 100,
+          lineCounts: new Map([["src/big.ts", 200]]),
+          initBaseline: true,
+        }),
+      /already exists/,
+    );
+
     const regressed = evaluateRatchet({
       ratchetPath,
       ratchetRelPath: "tools/file-size-ratchet.json",
+      workspaceRoot: root,
       threshold: 100,
       lineCounts: new Map([["src/big.ts", 155]]),
     });
@@ -89,6 +120,7 @@ test("ratchet config rejects symlinks and supports init, tighten, regress, and s
     const tightened = evaluateRatchet({
       ratchetPath,
       ratchetRelPath: "tools/file-size-ratchet.json",
+      workspaceRoot: root,
       threshold: 100,
       lineCounts: new Map([["src/big.ts", 120]]),
       writeBaseline: true,
@@ -98,6 +130,7 @@ test("ratchet config rejects symlinks and supports init, tighten, regress, and s
     const stale = evaluateRatchet({
       ratchetPath,
       ratchetRelPath: "tools/file-size-ratchet.json",
+      workspaceRoot: root,
       threshold: 100,
       lineCounts: new Map([["src/big.ts", 90]]),
     });
@@ -105,10 +138,23 @@ test("ratchet config rejects symlinks and supports init, tighten, regress, and s
 
     const symlinkPath = join(root, "tools", "link.json");
     symlinkSync(ratchetPath, symlinkPath);
-    assert.throws(() => readRatchetConfig(symlinkPath, "link.json", []), /non-symlink/);
     assert.throws(
-      () => writeRatchetConfig(symlinkPath, { baseline: {}, exempt: {} }),
-      /non-symlink/,
+      () => readRatchetConfig(symlinkPath, "link.json", [], undefined, root),
+      /ELOOP|non-symlink/,
+    );
+    assert.throws(
+      () => writeRatchetConfig(symlinkPath, { baseline: {}, exempt: {} }, root),
+      /ELOOP|non-symlink/,
+    );
+
+    const outside = join(root, "outside");
+    mkdirSync(outside, { recursive: true });
+    const symlinkParent = join(root, "tools", "linked-dir");
+    symlinkSync(outside, symlinkParent);
+    assert.throws(
+      () =>
+        writeRatchetConfig(join(symlinkParent, "ratchet.json"), { baseline: {}, exempt: {} }, root),
+      /symlink|regular directory/i,
     );
 
     assert.ok(readFileSync(ratchetPath, "utf8").endsWith("\n"));

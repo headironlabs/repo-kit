@@ -245,16 +245,23 @@ export function countRustProductionLines(content: string): number {
   if (content.length === 0) return 0;
   const stripped = stripRustCommentsAndStrings(content);
   const spans = findInlineCfgTestSpans(stripped);
-  const totalLines = countLines(content);
-  if (spans.length === 0) return totalLines;
-  let offset = 0;
+  if (spans.length === 0) return countLines(content);
+  let lineStart = 0;
   let productionLines = 0;
-  const rawLines = content.replace(/\r?\n$/, "").split(/\r?\n/);
-  for (const line of rawLines) {
-    const lineEnd = offset + line.length;
-    const fullyInsideTest = spans.some((span) => offset >= span.start && lineEnd <= span.end);
+  while (lineStart < content.length) {
+    const lfIndex = content.indexOf("\n", lineStart);
+    const hasLf = lfIndex !== -1;
+    const isCrlf = hasLf && lfIndex > lineStart && content[lfIndex - 1] === "\r";
+    const lineEnd = hasLf ? (isCrlf ? lfIndex - 1 : lfIndex) : content.length;
+    let firstNonWs = lineStart;
+    while (firstNonWs < lineEnd && (content[firstNonWs] === " " || content[firstNonWs] === "\t")) {
+      firstNonWs += 1;
+    }
+    const checkStart = firstNonWs < lineEnd ? firstNonWs : lineStart;
+    const fullyInsideTest = spans.some((span) => checkStart >= span.start && lineEnd <= span.end);
     if (!fullyInsideTest) productionLines += 1;
-    offset = lineEnd + 1;
+    if (!hasLf) break;
+    lineStart = lfIndex + 1;
   }
   return productionLines;
 }
@@ -276,13 +283,33 @@ function splitTopLevelCommas(tree: string): string[] {
   return parts;
 }
 
+function stripTrailingAlias(rawTree: string): string {
+  const trimmed = rawTree.trimEnd();
+  let identStart = trimmed.length;
+  while (identStart > 0 && isIdentifierChar(trimmed[identStart - 1])) {
+    identStart -= 1;
+  }
+  if (identStart === trimmed.length || /[0-9]/.test(trimmed[identStart]!)) {
+    return trimmed.trim();
+  }
+  let wsStart = identStart;
+  while (wsStart > 0 && /\s/.test(trimmed[wsStart - 1]!)) {
+    wsStart -= 1;
+  }
+  if (wsStart === identStart || wsStart < 2 || trimmed.slice(wsStart - 2, wsStart) !== "as") {
+    return trimmed.trim();
+  }
+  const beforeAs = wsStart - 2;
+  if (beforeAs > 0 && !/\s/.test(trimmed[beforeAs - 1]!)) {
+    return trimmed.trim();
+  }
+  return trimmed.slice(0, beforeAs).trim();
+}
+
 export function expandRustUsePaths(stripped: string): string[] {
   const expanded: string[] = [];
   const expand = (prefix: string, rawTree: string): void => {
-    const tree = rawTree
-      .trim()
-      .replace(/\s+as\s+[A-Za-z_][A-Za-z0-9_]*$/, "")
-      .trim();
+    const tree = stripTrailingAlias(rawTree);
     if (!tree) return;
     const normalized = prefix ? tree : tree.replace(/^::/, "");
     const braceStart = normalized.indexOf("{");
@@ -303,9 +330,23 @@ export function expandRustUsePaths(stripped: string): string[] {
       expand(nextPrefix, part);
     }
   };
-  for (const match of stripped.matchAll(/\buse\s+([^;]+);/g)) {
-    const statement = match[1]?.trim();
+  let cursor = 0;
+  while (cursor < stripped.length) {
+    const useIndex = stripped.indexOf("use", cursor);
+    if (useIndex === -1) break;
+    const prev = stripped[useIndex - 1];
+    const next = stripped[useIndex + 3];
+    if (isIdentifierChar(prev) || !next || !/\s/.test(next)) {
+      cursor = useIndex + 3;
+      continue;
+    }
+    let bodyStart = useIndex + 3;
+    while (bodyStart < stripped.length && /\s/.test(stripped[bodyStart]!)) bodyStart += 1;
+    const semiIndex = stripped.indexOf(";", bodyStart);
+    if (semiIndex === -1) break;
+    const statement = stripped.slice(bodyStart, semiIndex).trim();
     if (statement) expand("", statement);
+    cursor = semiIndex + 1;
   }
   return expanded;
 }

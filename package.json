@@ -56,13 +56,11 @@
     "check:docs": "node src/check-node.ts && prettier --check README.md AGENTS.md && markdownlint-cli2 README.md AGENTS.md",
     "check:preflight": "node --run check:node && node --run check:typecheck && node --run check:build && node --run test && node --run check:format && node --run check:docs && node --run check:security"
   },
-  "dependencies": {
-    "typescript": "6.0.3"
-  },
   "devDependencies": {
     "@types/node": "26.6.6",
     "markdownlint": "0.42.2",
     "markdownlint-cli2": "0.24.2",
-    "prettier": "3.10.1"
+    "prettier": "3.10.1",
+    "typescript": "6.0.3"
   }
 }
