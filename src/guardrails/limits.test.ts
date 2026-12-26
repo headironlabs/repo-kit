@@ -104,6 +104,34 @@ test("checkFunctionLineLimits ratchet mode tracks named functions and flags anon
         { repoRoot: root },
       ).some((v) => v.rule === "anonymous-function-length"),
     );
+    const testFile = {
+      path: "src/sample.test.ts",
+      content: `export function hugeTest() {\n${body}  return v;\n}\n`,
+    };
+    assert.equal(
+      checkFunctionLineLimits(
+        [testFile],
+        {
+          mode: "ratchet",
+          functionLengthBaselinePath: "tools/fn-baseline.json",
+          includeTestsInFileSize: false,
+        },
+        { repoRoot: root },
+      ).some((v) => v.file.startsWith("src/sample.test.ts")),
+      false,
+    );
+    assert.equal(
+      checkFunctionLineLimits(
+        [testFile],
+        {
+          mode: "ratchet",
+          functionLengthBaselinePath: "tools/fn-baseline.json",
+          includeTestsInFileSize: true,
+        },
+        { repoRoot: root },
+      ).some((v) => v.file.startsWith("src/sample.test.ts#") && v.rule === "function-length-limit"),
+      true,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -117,7 +145,7 @@ test("checkClippyThreshold validates clippy.toml with comments and CRLF only whe
       { path: "packages/core/src/lib.rs", content: "" },
       {
         path: "clippy.toml",
-        content: "# comment\r\ntoo-many-lines-threshold = 150 # strict cap\r\n",
+        content: "# comment\r\ntoo-many-lines-threshold = 1_50 # strict cap\r\n",
       },
     ]),
     [],

@@ -300,6 +300,7 @@ function scanScriptFunctionsForRatchet(
     const checked = asCheckedFunction(node);
     let pushedFn = false;
     if (checked && checked.body) {
+      // Ratchet mode measures function bodies (not signatures) for baseline parity.
       const startLine = sf.getLineAndCharacterOfPosition(checked.body.getStart(sf)).line;
       const endLine = sf.getLineAndCharacterOfPosition(checked.body.getEnd()).line;
       const lines = endLine - startLine + 1;
@@ -312,6 +313,7 @@ function scanScriptFunctionsForRatchet(
         keyCounts.set(baseKey, count);
         lineCounts.set(count === 1 ? baseKey : `${baseKey}#${count}`, lines);
       } else if (checkedDepth === 0 && lines > maxLines) {
+        // Only top-level anonymous functions fail unbaselined; nested ones fall inside their enclosing function span.
         const line = sf.getLineAndCharacterOfPosition(checked.getStart(sf)).line + 1;
         anonymousViolations.push({
           file: file.path,
@@ -342,8 +344,9 @@ export function checkFunctionLineLimits(
     const lineCounts = new Map<string, number>();
     const anonymousViolations: GuardrailViolation[] = [];
     for (const file of files) {
+      // Ratchet baseline tracks JS/TS functions; Rust uses clippy::too_many_lines via checkClippyThreshold.
       if (!JS_SOURCE_PATTERN.test(file.path) || isGeneratedFilePath(file.path)) continue;
-      if (isTestFilePath(file.path)) continue;
+      if (!includeTests && isTestFilePath(file.path)) continue;
       scanScriptFunctionsForRatchet(file, maxLines, lineCounts, anonymousViolations);
     }
     const resolved = resolveBaselinePath(options.repoRoot, limits.functionLengthBaselinePath);
@@ -426,7 +429,10 @@ export function checkClippyThreshold(
     const key = line.slice(0, eqIndex).trim();
     if (key !== "too-many-lines-threshold") continue;
     const value = line.slice(eqIndex + 1).trim();
-    if (!/^\d+$/.test(value) || Number(value) > maxFunctionLines) {
+    const numeric = /^\+?(?:0|[1-9](?:_?\d)*)$/.test(value)
+      ? Number(value.replaceAll("_", ""))
+      : Number.NaN;
+    if (!Number.isSafeInteger(numeric) || numeric > maxFunctionLines) {
       return [
         {
           file: "clippy.toml",
