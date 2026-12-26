@@ -5,11 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { defineRepoKitConfig } from "../config.ts";
-import {
-  DEFAULT_BINARY_ASSET_EXTENSIONS,
-  collectTrackedRepositoryFiles,
-  runCoreGuardrails,
-} from "./index.ts";
+import { collectTrackedRepositoryFiles, runCoreGuardrails } from "./index.ts";
 
 test("collectTrackedRepositoryFiles skips symlinks, symlinked parents, and deleted files", () => {
   const root = mkdtempSync(join(tmpdir(), "repo-kit-runner-"));
@@ -118,13 +114,13 @@ test("collectTrackedRepositoryFiles preserves BOM filenames and rejects unsafe b
   }
 });
 
-test("runCoreGuardrails rejects NUL-bearing non-binary files while allowing binary assets", () => {
-  assert.equal(Object.isFrozen(DEFAULT_BINARY_ASSET_EXTENSIONS), true);
+test("runCoreGuardrails rejects NUL-bearing files unless listed in binaryAssetPaths", () => {
   const root = mkdtempSync(join(tmpdir(), "repo-kit-nul-"));
   try {
     execFileSync("git", ["init", "-q"], { cwd: root });
-    writeFileSync(join(root, "asset.dat"), Buffer.from([0x01, 0x00, 0x02]));
-    writeFileSync(join(root, "fixture.custombin"), Buffer.from([0x01, 0x00, 0x02]));
+    mkdirSync(join(root, "assets"), { recursive: true });
+    writeFileSync(join(root, "assets/fixture.bin"), Buffer.from([0x01, 0x00, 0x02]));
+    writeFileSync(join(root, "payload.dat"), Buffer.from([0x01, 0x00, 0x02]));
     writeFileSync(join(root, "clippy.toml"), "too-many-lines-threshold = 150\n", "utf8");
     const nulLine = Buffer.concat([
       Buffer.from("// comment with "),
@@ -148,16 +144,33 @@ test("runCoreGuardrails rejects NUL-bearing non-binary files while allowing bina
         naming: { forbiddenRepoTerms: ["secret-word"] },
       },
     });
-    const violations = runCoreGuardrails({
+    const defaultViolations = runCoreGuardrails({ repoRoot: root, config });
+    assert.deepEqual(
+      defaultViolations.map((item) => item.file),
+      [".dockerignore", "README.md", "assets/fixture.bin", "lib.rs", "notes.txt", "payload.dat"],
+    );
+    assert.ok(defaultViolations.every((item) => item.rule === "nul-byte-in-source"));
+
+    const exemptedViolations = runCoreGuardrails({
       repoRoot: root,
       config,
-      binaryAssetExtensions: ["custombin"],
+      binaryAssetPaths: ["assets/fixture.bin"],
     });
     assert.deepEqual(
-      violations.map((item) => item.file),
-      [".dockerignore", "README.md", "lib.rs", "notes.txt"],
+      exemptedViolations.map((item) => item.file),
+      [".dockerignore", "README.md", "lib.rs", "notes.txt", "payload.dat"],
     );
-    assert.ok(violations.every((item) => item.rule === "nul-byte-in-source"));
+    assert.ok(exemptedViolations.every((item) => item.rule === "nul-byte-in-source"));
+
+    assert.throws(
+      () =>
+        runCoreGuardrails({
+          repoRoot: root,
+          config,
+          binaryAssetPaths: ["../escape.bin"],
+        }),
+      /Invalid binaryAssetPaths entry/,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -29,7 +29,7 @@ export interface TrackedRepositoryFiles {
 }
 
 export interface CoreGuardrailOptions extends LimitCheckOptions {
-  readonly binaryAssetExtensions?: readonly string[];
+  readonly binaryAssetPaths?: readonly string[];
 }
 
 export interface CoreGuardrailRunOptions extends CoreGuardrailOptions {
@@ -37,95 +37,16 @@ export interface CoreGuardrailRunOptions extends CoreGuardrailOptions {
   readonly repoRoot: string;
 }
 
-export const DEFAULT_BINARY_ASSET_EXTENSIONS: readonly string[] = Object.freeze([
-  ".7z",
-  ".a",
-  ".aac",
-  ".avif",
-  ".bin",
-  ".bmp",
-  ".br",
-  ".bz2",
-  ".class",
-  ".dat",
-  ".db",
-  ".der",
-  ".dll",
-  ".doc",
-  ".docx",
-  ".dylib",
-  ".eot",
-  ".exe",
-  ".flac",
-  ".gif",
-  ".gz",
-  ".heic",
-  ".heif",
-  ".ico",
-  ".jar",
-  ".jpeg",
-  ".jpg",
-  ".lib",
-  ".lz4",
-  ".m4a",
-  ".mkv",
-  ".mov",
-  ".mp3",
-  ".mp4",
-  ".o",
-  ".ogg",
-  ".onnx",
-  ".opus",
-  ".otf",
-  ".p12",
-  ".parquet",
-  ".pb",
-  ".pdf",
-  ".pfx",
-  ".png",
-  ".ppt",
-  ".pptx",
-  ".psd",
-  ".pyc",
-  ".rar",
-  ".rlib",
-  ".so",
-  ".sqlite",
-  ".sqlite3",
-  ".tar",
-  ".tgz",
-  ".tif",
-  ".tiff",
-  ".ttf",
-  ".wasm",
-  ".wav",
-  ".webm",
-  ".webp",
-  ".woff",
-  ".woff2",
-  ".xls",
-  ".xlsx",
-  ".xz",
-  ".zip",
-  ".zst",
-]);
-
-const DEFAULT_BINARY_EXTENSION_SET: ReadonlySet<string> = new Set(DEFAULT_BINARY_ASSET_EXTENSIONS);
-
-function buildBinaryExtensionSet(extra?: readonly string[]): ReadonlySet<string> {
-  if (!extra || extra.length === 0) return DEFAULT_BINARY_EXTENSION_SET;
-  const merged = new Set(DEFAULT_BINARY_EXTENSION_SET);
-  for (const raw of extra) {
-    const normalized = raw.trim().toLowerCase();
-    if (!normalized || normalized === ".") continue;
-    merged.add(normalized.startsWith(".") ? normalized : `.${normalized}`);
+function buildBinaryAssetPathSet(paths?: readonly string[]): ReadonlySet<string> {
+  const allowed = new Set<string>();
+  if (!paths || paths.length === 0) return allowed;
+  for (const entry of paths) {
+    if (!isSafeTrackedRelativePath(entry)) {
+      throw new Error(`Invalid binaryAssetPaths entry: ${JSON.stringify(entry)}`);
+    }
+    allowed.add(entry);
   }
-  return merged;
-}
-
-function isBinaryAssetPath(relPath: string, binaryExtensions: ReadonlySet<string>): boolean {
-  const ext = posix.extname(posix.basename(relPath).toLowerCase());
-  return ext.length > 0 && binaryExtensions.has(ext);
+  return allowed;
 }
 
 const cmpAscii = (left: string, right: string): number =>
@@ -245,11 +166,11 @@ export function evaluateCoreGuardrails(
     ...options,
     repoRoot: options.repoRoot ?? files.repoRoot,
   };
-  const binaryExtensions = buildBinaryExtensionSet(options.binaryAssetExtensions);
+  const allowedBinaryPaths = buildBinaryAssetPathSet(options.binaryAssetPaths);
   const { guardrails } = config;
   const violations: GuardrailViolation[] = [];
   for (const file of files.rawFiles) {
-    if (file.raw.includes(0) && !isBinaryAssetPath(file.path, binaryExtensions)) {
+    if (file.raw.includes(0) && !allowedBinaryPaths.has(file.path)) {
       violations.push({
         file: file.path,
         line: 1,
