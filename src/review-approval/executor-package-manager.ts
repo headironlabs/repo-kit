@@ -21,7 +21,8 @@ const SUPPORTED_MANAGERS = words("npm pnpm pnpm.sh");
 const UNSUPPORTED_MANAGERS = words("yarn bun corepack");
 const PACKAGE_RUNNERS = words("npx pnpx bunx");
 const INERT_BOOLEAN_FLAGS = words("--silent -s --quiet -q --if-present --color --no-color");
-const DIRECTORY_FLAGS = words("--dir -C --prefix --cwd");
+const NPM_DIRECTORY_FLAGS = words("--prefix -C");
+const PNPM_DIRECTORY_FLAGS = words("--dir -C --prefix");
 const NPM_WORKSPACE_FLAGS = words("--workspace -w");
 const NPM_RUN_SUBCOMMANDS = words("run run-script rum urn");
 const PNPM_RUN_SUBCOMMANDS = words("run run-script");
@@ -35,10 +36,17 @@ const NPM_SAFE_NON_DELEGATING_SUBCOMMANDS = words(
   "ci clean-install install i pack publish audit ls list outdated why explain fund cache prefix root whoami ping",
 );
 const PNPM_FORBIDDEN_SUBCOMMANDS = words(
-  "add remove rm un unlink link ln update up upgrade rebuild rb patch patch-commit patch-remove config c set env setup init import deploy server",
+  "recursive multi m pipeline tasks workspaces with " +
+    "add remove rm uninstall un uni unlink dislink link ln update up upgrade rebuild rb " +
+    "patch patch-commit patch-remove install-test it ci clean-install ic install-clean ci-clean " +
+    "init import deploy edit set-script ss pkg restart stop change version lane stage peers " +
+    "config c set env runtime rt shim setup server self-update approve-builds ignored-builds " +
+    "approve permissions login adduser logout token team owner owners access deprecate " +
+    "undeprecate unpublish star unstar dist-tag dist-tags completion",
 );
 const PNPM_SAFE_NON_DELEGATING_SUBCOMMANDS = words(
-  "install i pack publish fetch prune store cache list ls ll la outdated audit licenses why root bin doctor dedupe get cat-index cat-file find-hash",
+  "install i pack publish fetch prune store cache list ls ll la outdated audit licenses licences " +
+    "why root prefix bin doctor dedupe get cat-index cat-file find-hash sbom whoami ping fund view info show v",
 );
 
 const isDoubleDash = (token: ShellToken): boolean =>
@@ -118,7 +126,8 @@ function consumeFlag(
   ) {
     return rejectFlag(result, `Unsupported package manager flag "${flagName}"`);
   }
-  if (DIRECTORY_FLAGS.has(flagName)) {
+  const directoryFlags = isNpm ? NPM_DIRECTORY_FLAGS : PNPM_DIRECTORY_FLAGS;
+  if (directoryFlags.has(flagName)) {
     return readUniqueSelector(tokens, index, flagName, "directoryOverride", result);
   }
   if (isNpm && NPM_WORKSPACE_FLAGS.has(flagName)) {
