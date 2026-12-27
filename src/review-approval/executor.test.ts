@@ -102,19 +102,68 @@ describe("executor-freeze change policy", () => {
 });
 
 describe("validateExecutorFreeze local closure checks", () => {
-  it("extracts static, re-export, bare, and non-literal dynamic specifiers", () => {
+  it("extracts static, re-export, bare, import-attribute, and non-literal dynamic specifiers", () => {
     const extracted = extractModuleSpecifiers(
       "tools/check.ts",
       [
         'import fs from "node:fs";',
         'import YAML from "yaml";',
         'export { helper } from "./helper.ts";',
+        'const data = await import("./data.json", { with: { type: "json" } });',
         "const mod = await import(dynamicPath);",
       ].join("\n"),
     );
-    assert.deepEqual(extracted.localSpecifiers, ["./helper.ts"]);
+    assert.deepEqual(extracted.localSpecifiers, ["./helper.ts", "./data.json"]);
     assert.deepEqual(extracted.bareSpecifiers, ["yaml"]);
     assert.equal(extracted.hasDynamicNonLiteralSpecifier, true);
+  });
+
+  it("ignores workflow path filters, preserves nested script paths, and skips directory entrypoints", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "repo-kit-freeze-edge-"));
+    try {
+      mkdirSync(path.join(root, ".github/workflows"), { recursive: true });
+      mkdirSync(path.join(root, "packages/worker/scripts"), { recursive: true });
+      mkdirSync(path.join(root, "tools/dir-as-file.ts"), { recursive: true });
+      writeFileSync(path.join(root, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+      writeFileSync(
+        path.join(root, "packages/worker/scripts/check.ts"),
+        "export const ok = true;\n",
+      );
+      writeFileSync(
+        path.join(root, "package.json"),
+        JSON.stringify({
+          packageManager: "pnpm@12.25.1",
+          engines: { node: ">=26 <27" },
+          scripts: { "check:preflight": "node packages/worker/scripts/check.ts" },
+        }),
+      );
+      writeFileSync(
+        path.join(root, ".github/workflows/ci.yml"),
+        [
+          "on:",
+          "  pull_request:",
+          "    paths: [src/feature.ts]",
+          "jobs:",
+          "  check:",
+          "    steps:",
+          "      - run: node --run check:preflight",
+        ].join("\n"),
+      );
+      const edgeConfig: ExecutorFreezeConfig = {
+        ...FREEZE_CONFIG,
+        exactFiles: ["pnpm-lock.yaml"],
+        prefixes: [".github/", "packages/worker/scripts/"],
+      };
+      assert.deepEqual(validateExecutorFreeze(root, edgeConfig), []);
+
+      const badEntrypoint = validateExecutorFreeze(root, {
+        ...edgeConfig,
+        exactFiles: ["pnpm-lock.yaml", "tools/dir-as-file.ts"],
+      });
+      assert.ok(badEntrypoint.some((problem) => problem.includes("tools/dir-as-file.ts")));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("passes on clean frozen tree and catches non-frozen imports, unallowlisted packages, symlinks, and workflows", () => {

@@ -2,6 +2,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "
 import { isBuiltin } from "node:module";
 import path from "node:path";
 import ts from "typescript";
+import YAML from "yaml";
 import type { ExecutorFreezeConfig } from "../config.ts";
 import {
   DEFAULT_FORBIDDEN_LIFECYCLE_SCRIPTS,
@@ -16,11 +17,33 @@ export interface ExtractedModuleSpecifiers {
 }
 
 const SCRIPT_PATH_PATTERN =
-  /(?:\.github\/review-approval|tools|scripts|src)\/[A-Za-z0-9._/-]+\.(?:ts|mts|cts|js|mjs|cjs|sh)/g;
-const NODE_RUN_PATTERN = /node\s+--run\s+([A-Za-z0-9:_-]+)/g;
+  /(?:^|[\s"'=;&|()])((?:\.\/)?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+\.(?:ts|mts|cts|js|mjs|cjs|sh))(?=$|[\s"'=;&|()])/g;
+const NODE_RUN_PATTERN = /(?:^|[\s;&|()])node\s+--run\s+([A-Za-z0-9:_-]+)/g;
 const MODULE_EXTENSIONS = ["", ".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json"] as const;
 const SOURCE_FILE_PATTERN = /\.(?:ts|mts|cts|js|mjs|cjs)$/;
 const TEST_FILE_PATTERN = /\.test\.[cm]?[jt]s$/;
+
+function extractScriptPathReferences(command: string): string[] {
+  const paths: string[] = [];
+  for (const match of command.matchAll(SCRIPT_PATH_PATTERN)) {
+    const rawPath = match[1]!;
+    if (rawPath.startsWith("/") || rawPath.includes("://")) continue;
+    paths.push(rawPath.startsWith("./") ? rawPath.slice(2) : rawPath);
+  }
+  return paths;
+}
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+function isRegularEntry(targetPath: string, kind: "file" | "directory"): boolean {
+  try {
+    const stat = lstatSync(targetPath);
+    return kind === "file" ? stat.isFile() : stat.isDirectory();
+  } catch {
+    return false;
+  }
+}
 
 function toPosixRelative(repositoryRoot: string, absolutePath: string): string {
   return path.relative(repositoryRoot, absolutePath).split(path.sep).join("/");
@@ -83,14 +106,15 @@ export function extractModuleSpecifiers(
         hasDynamicNonLiteralSpecifier = true;
       }
     } else if (ts.isCallExpression(node)) {
-      const isDynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
-      const isRequireCall = ts.isIdentifier(node.expression) && node.expression.text === "require";
-      if (isDynamicImport || isRequireCall) {
-        if (node.arguments.length === 1 && ts.isStringLiteral(node.arguments[0]!)) {
+      const isImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
+      const isRequire = ts.isIdentifier(node.expression) && node.expression.text === "require";
+      const validLength = isImport
+        ? node.arguments.length >= 1 && node.arguments.length <= 2
+        : node.arguments.length === 1;
+      if (isImport || isRequire) {
+        if (validLength && ts.isStringLiteral(node.arguments[0]!))
           classify(node.arguments[0]!.text);
-        } else {
-          hasDynamicNonLiteralSpecifier = true;
-        }
+        else hasDynamicNonLiteralSpecifier = true;
       }
     }
     ts.forEachChild(node, visit);
@@ -144,6 +168,24 @@ function resolveRegularLocalModule(fromFile: string, specifier: string): string 
   return null;
 }
 
+function verifyFrozenPath(
+  root: string,
+  target: string,
+  label: string,
+  config: ExecutorFreezeConfig,
+  problems: string[],
+): void {
+  const fullPath = path.join(root, target);
+  if (!isRegularEntry(fullPath, "file")) {
+    problems.push(`${label} references missing or non-regular path "${target}"`);
+  } else if (
+    !isInsideCanonicalRoot(root, realpathSync(fullPath)) ||
+    !isFrozenExecutorPath(target, config)
+  ) {
+    problems.push(`${label} references non-frozen path "${target}"`);
+  }
+}
+
 function checkManifestFile(
   canonicalRoot: string,
   relativePath: string,
@@ -158,12 +200,15 @@ function checkManifestFile(
   if (!isInsideCanonicalRoot(canonicalRoot, realpathSync(fullPath))) {
     return [`Manifest escapes repository root: "${relativePath}"`];
   }
-  const manifestObject = JSON.parse(readFileSync(fullPath, "utf8")) as Record<string, unknown>;
-  const scriptsRaw = manifestObject.scripts;
-  const scripts =
-    scriptsRaw && typeof scriptsRaw === "object" && !Array.isArray(scriptsRaw)
-      ? (scriptsRaw as Record<string, unknown>)
-      : {};
+  let manifestObject: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(fullPath, "utf8"));
+    if (!isPlainObject(parsed)) return [`${relativePath} must be a JSON object`];
+    manifestObject = parsed;
+  } catch {
+    return [`${relativePath} is not valid JSON`];
+  }
+  const scripts = isPlainObject(manifestObject.scripts) ? manifestObject.scripts : {};
   const forbiddenHooks = config.forbiddenLifecycleScripts ?? DEFAULT_FORBIDDEN_LIFECYCLE_SCRIPTS;
   for (const hook of forbiddenHooks) {
     if (Object.hasOwn(scripts, hook)) {
@@ -189,51 +234,86 @@ function checkManifestFile(
         problems.push(`package.json contains forbidden hook "${prefix}${scriptName}"`);
       }
     }
-    for (const match of value.matchAll(SCRIPT_PATH_PATTERN)) {
-      const target = match[0];
-      const targetAbsolute = path.join(canonicalRoot, target);
-      if (!existsSync(targetAbsolute) || !lstatSync(targetAbsolute).isFile()) {
-        problems.push(
-          `Frozen script "${scriptName}" references missing or non-regular "${target}"`,
-        );
-      } else if (!isFrozenExecutorPath(target, config)) {
-        problems.push(`Frozen script "${scriptName}" references non-frozen path "${target}"`);
-      }
+    for (const target of extractScriptPathReferences(value)) {
+      verifyFrozenPath(canonicalRoot, target, `Frozen script "${scriptName}"`, config, problems);
     }
   }
   return problems;
+}
+
+function collectWorkflowRunCommands(
+  workflowPath: string,
+  workflowObject: Record<string, unknown>,
+  config: ExecutorFreezeConfig,
+  root: string,
+  problems: string[],
+): string[] {
+  const commands: string[] = [];
+  if (workflowObject.jobs === undefined) return commands;
+  if (!isPlainObject(workflowObject.jobs)) {
+    problems.push(`Workflow "${workflowPath}" jobs field must be a mapping`);
+    return commands;
+  }
+  for (const [jobName, job] of Object.entries(workflowObject.jobs)) {
+    if (!isPlainObject(job)) {
+      problems.push(`Workflow "${workflowPath}" job "${jobName}" must be a mapping`);
+      continue;
+    }
+    if (typeof job.uses === "string" && job.uses.startsWith("./")) {
+      verifyFrozenPath(root, job.uses.slice(2), `Workflow "${workflowPath}"`, config, problems);
+    }
+    if (job.steps === undefined) continue;
+    if (!Array.isArray(job.steps)) {
+      problems.push(`Workflow "${workflowPath}" job "${jobName}" steps must be a list`);
+      continue;
+    }
+    for (const step of job.steps) {
+      if (!isPlainObject(step) || step.run === undefined) continue;
+      if (typeof step.run === "string") commands.push(step.run);
+      else problems.push(`Workflow "${workflowPath}" job "${jobName}" has non-string run command`);
+    }
+  }
+  return commands;
 }
 
 function checkWorkflowFiles(canonicalRoot: string, config: ExecutorFreezeConfig): string[] {
   const problems: string[] = [];
   const workflowsDirectory = path.join(canonicalRoot, ".github/workflows");
   if (!existsSync(workflowsDirectory)) return ["Missing .github/workflows directory"];
-  if (!lstatSync(workflowsDirectory).isDirectory()) {
+  if (!isRegularEntry(workflowsDirectory, "directory"))
     return [".github/workflows must be a regular directory"];
-  }
   for (const filePath of collectRegularDirectoryFiles(
     canonicalRoot,
     workflowsDirectory,
     problems,
   )) {
     if (!/\.ya?ml$/.test(filePath)) continue;
-    const relativeWorkflow = toPosixRelative(canonicalRoot, filePath);
-    const content = readFileSync(filePath, "utf8");
-    for (const match of content.matchAll(SCRIPT_PATH_PATTERN)) {
-      const target = match[0];
-      const targetAbsolute = path.join(canonicalRoot, target);
-      if (!existsSync(targetAbsolute) || !lstatSync(targetAbsolute).isFile()) {
-        problems.push(
-          `Workflow "${relativeWorkflow}" references missing or non-regular path "${target}"`,
-        );
-      } else if (!isFrozenExecutorPath(target, config)) {
-        problems.push(`Workflow "${relativeWorkflow}" references non-frozen path "${target}"`);
-      }
+    const workflowPath = toPosixRelative(canonicalRoot, filePath);
+    let parsed: unknown;
+    try {
+      parsed = YAML.parse(readFileSync(filePath, "utf8"));
+    } catch {
+      problems.push(`Workflow "${workflowPath}" is not valid YAML`);
+      continue;
     }
-    for (const match of content.matchAll(NODE_RUN_PATTERN)) {
-      const scriptName = match[1]!;
-      if (!config.frozenPackageJsonScripts.includes(scriptName)) {
-        problems.push(`Workflow "${relativeWorkflow}" runs non-frozen script "${scriptName}"`);
+    if (!isPlainObject(parsed)) {
+      problems.push(`Workflow "${workflowPath}" must be a YAML mapping`);
+      continue;
+    }
+    for (const command of collectWorkflowRunCommands(
+      workflowPath,
+      parsed,
+      config,
+      canonicalRoot,
+      problems,
+    )) {
+      for (const target of extractScriptPathReferences(command)) {
+        verifyFrozenPath(canonicalRoot, target, `Workflow "${workflowPath}"`, config, problems);
+      }
+      for (const match of command.matchAll(NODE_RUN_PATTERN)) {
+        if (!config.frozenPackageJsonScripts.includes(match[1]!)) {
+          problems.push(`Workflow "${workflowPath}" runs non-frozen script "${match[1]!}"`);
+        }
       }
     }
   }
@@ -262,7 +342,11 @@ function checkTransitiveClosure(canonicalRoot: string, config: ExecutorFreezeCon
   const visited = new Set<string>();
   while (queue.length > 0) {
     const currentFile = queue.shift()!;
-    if (visited.has(currentFile) || !existsSync(currentFile) || currentFile.endsWith(".json")) {
+    if (
+      visited.has(currentFile) ||
+      !isRegularEntry(currentFile, "file") ||
+      currentFile.endsWith(".json")
+    ) {
       continue;
     }
     visited.add(currentFile);
