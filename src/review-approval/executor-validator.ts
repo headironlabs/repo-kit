@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import path from "node:path";
 import ts from "typescript";
@@ -265,6 +265,8 @@ export function extractModuleSpecifiers(
         property === "dlopen"
       ) {
         hasDynamicNonLiteralSpecifier = true;
+      } else if (property === "createRequire") {
+        hasDynamicNonLiteralSpecifier = true;
       }
     }
   };
@@ -323,14 +325,13 @@ function resolveAllLocalCandidates(fromFile: string, specifier: string): string[
   }
   const existing: string[] = [];
   for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      try {
-        if (lstatSync(candidate).isFile() || lstatSync(candidate).isSymbolicLink()) {
-          existing.push(candidate);
-        }
-      } catch {
-        // Ignore entries removed concurrently during scan.
+    try {
+      const stat = lstatSync(candidate);
+      if (stat.isFile() || stat.isSymbolicLink()) {
+        existing.push(candidate);
       }
+    } catch {
+      // Ignore missing entries or entries removed concurrently during scan.
     }
   }
   return existing;

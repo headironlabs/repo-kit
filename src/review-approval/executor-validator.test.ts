@@ -42,6 +42,18 @@ describe("AST module specifier extraction", () => {
     assert.deepEqual(extracted.invalidSpecifiers, ["/etc/passwd"]);
     assert.equal(extracted.hasDynamicNonLiteralSpecifier, true);
   });
+
+  it("flags namespace-imported createRequire calls as dynamic loader references", () => {
+    const extracted = extractModuleSpecifiers(
+      "tools/namespace-loader.ts",
+      [
+        'import * as moduleNamespace from "node:module";',
+        "const loader = moduleNamespace.createRequire(import.meta.url);",
+        'export const loaded = loader("./escape.ts");',
+      ].join("\n"),
+    );
+    assert.equal(extracted.hasDynamicNonLiteralSpecifier, true);
+  });
 });
 
 describe("canonical executor module closure", () => {
@@ -92,6 +104,29 @@ describe("canonical executor module closure", () => {
       const roots = collectFrozenClosureRoots(canonicalRoot, BASE_FREEZE, problems);
       checkTransitiveClosure(canonicalRoot, BASE_FREEZE, roots, problems);
       assert.ok(problems.some((problem) => problem.includes("src/escape.ts")));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects dangling symlink local imports as not a regular file", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "repo-kit-closure-dangling-"));
+    try {
+      const canonicalRoot = realpathSync(root);
+      mkdirSync(path.join(canonicalRoot, ".github"), { recursive: true });
+      mkdirSync(path.join(canonicalRoot, "tools"), { recursive: true });
+      writeFileSync(path.join(canonicalRoot, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+      writeFileSync(path.join(canonicalRoot, "tools/check.ts"), 'import "./missing-link.ts";\n');
+      symlinkSync(
+        path.join(canonicalRoot, "nonexistent-target.ts"),
+        path.join(canonicalRoot, "tools/missing-link.ts"),
+      );
+
+      const problems: string[] = [];
+      const roots = collectFrozenClosureRoots(canonicalRoot, BASE_FREEZE, problems);
+      checkTransitiveClosure(canonicalRoot, BASE_FREEZE, roots, problems);
+      assert.ok(problems.some((problem) => problem.includes("not a regular file")));
+      assert.ok(!problems.some((problem) => problem.includes("unresolved local import")));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
