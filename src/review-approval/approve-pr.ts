@@ -103,6 +103,25 @@ export function parseApprovePullRequestArgs(argv: readonly string[]): ApprovePul
   };
 }
 
+export function resolveWorkflowIdentifier(workflowFile: string): string {
+  const trimmed = workflowFile.trim();
+  if (/^[1-9][0-9]*$/.test(trimmed)) return trimmed;
+  const candidate = trimmed.startsWith(".github/workflows/")
+    ? trimmed.slice(".github/workflows/".length)
+    : trimmed;
+  if (
+    !candidate ||
+    candidate.includes("/") ||
+    candidate.includes("\\") ||
+    candidate === "." ||
+    candidate === ".." ||
+    !/\.ya?ml$/i.test(candidate)
+  ) {
+    throw new Error(`Invalid workflow identifier: "${workflowFile}"`);
+  }
+  return candidate;
+}
+
 export function resolveGitHubCliToken(
   environment: Readonly<Record<string, string | undefined>> = process.env,
 ): string {
@@ -196,7 +215,7 @@ async function verifyReadyAndLoadReviews(
 
 async function pollDispatchedRun(
   repo: string,
-  workflowFile: string,
+  workflowIdentifier: string,
   expectedTitle: string,
   correlationId: string,
   headSha: string,
@@ -204,12 +223,12 @@ async function pollDispatchedRun(
   opts: GitHubRequestOptions,
   schedule: PollSchedule,
 ): Promise<number> {
-  const path = `/repos/${repo}/actions/workflows/${encodeURIComponent(workflowFile)}/runs?event=workflow_dispatch&per_page=50`;
+  const path = `/repos/${repo}/actions/workflows/${encodeURIComponent(workflowIdentifier)}/runs?event=workflow_dispatch&per_page=50`;
   const marker = `[${correlationId}]`;
   while (true) {
     const payload = asObject(await githubJson(path, opts));
     const runs = Array.isArray(payload?.workflow_runs) ? payload.workflow_runs : null;
-    if (!runs) throw new Error(`Malformed workflow runs response for ${workflowFile}`);
+    if (!runs) throw new Error(`Malformed workflow runs response for ${workflowIdentifier}`);
     const matches = runs.map(asObject).filter((run): run is Record<string, unknown> => {
       if (!run || typeof run.display_title !== "string") return false;
       const createdAt = typeof run.created_at === "string" ? Date.parse(run.created_at) : NaN;
@@ -288,9 +307,10 @@ export async function runApprovePullRequest(
   const mode: ApprovalMode = findFreshBotApproval(initialReviews, appConfig.botLogin, pr.headSha)
     ? "verify"
     : "approve";
+  const workflowIdentifier = resolveWorkflowIdentifier(workflowFile);
   const startedAt = now();
   await githubRequest(
-    `/repos/${repo}/actions/workflows/${encodeURIComponent(workflowFile)}/dispatches`,
+    `/repos/${repo}/actions/workflows/${encodeURIComponent(workflowIdentifier)}/dispatches`,
     {
       ...opts,
       method: "POST",
@@ -308,7 +328,7 @@ export async function runApprovePullRequest(
   const title = `${deriveAppDisplayName(config)} ${mode} PR #${prNumber} [${correlationId}]`;
   const workflowRunId = await pollDispatchedRun(
     repo,
-    workflowFile,
+    workflowIdentifier,
     title,
     correlationId,
     pr.headSha,

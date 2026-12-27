@@ -39,6 +39,7 @@ export interface WorkflowRunnerOptions {
   readonly admitExecutor?: boolean;
   readonly clientId?: string;
   readonly privateKey?: string;
+  readonly readToken?: string;
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly fetchImplementation?: typeof fetch;
   readonly apiBaseUrl?: string;
@@ -153,7 +154,7 @@ async function evaluateLivePullRequest(
   mode: ApprovalMode,
   prNumber: number,
   pr: LivePullRequestState,
-  confirmedHead: string,
+  confirmedHead: string | undefined,
   admitExecutor: boolean,
   opts: GitHubRequestOptions,
 ): Promise<EligibilityOutcome> {
@@ -201,7 +202,8 @@ async function approveAndRevalidate(
   provider: "codex" | "cubic" | null,
   correlationId: string | undefined,
   admitExecutor: boolean,
-  opts: GitHubRequestOptions,
+  readOpts: GitHubRequestOptions,
+  writeOpts: GitHubRequestOptions,
 ): Promise<number> {
   const repo = config.identity.repository;
   const botLogin = config.identity.app!.botLogin;
@@ -210,7 +212,9 @@ async function approveAndRevalidate(
   const body = `${displayName} approved PR #${prNumber} at ${pr.headSha} (${provider ?? "verified"})${tag}.`;
   const dismiss = async (reviewId: number, message: string) => {
     const path = `/repos/${repo}/pulls/${prNumber}/reviews/${reviewId}/dismissals`;
-    const res = asObject(await githubJson(path, { ...opts, method: "PUT", body: { message } }));
+    const res = asObject(
+      await githubJson(path, { ...writeOpts, method: "PUT", body: { message } }),
+    );
     return { state: typeof res?.state === "string" ? res.state : null };
   };
   const { reviewId } = await submitAndRevalidateApproval(
@@ -225,7 +229,7 @@ async function approveAndRevalidate(
       createApproval: async () => {
         const res = asObject(
           await githubJson(`/repos/${repo}/pulls/${prNumber}/reviews`, {
-            ...opts,
+            ...writeOpts,
             method: "POST",
             body: { commit_id: pr.headSha, event: "APPROVE", body },
           }),
@@ -235,29 +239,39 @@ async function approveAndRevalidate(
           commitId: typeof res?.commit_id === "string" ? res.commit_id : null,
         };
       },
-      fetchLivePullRequest: () => fetchPullRequestState(repo, prNumber, opts),
+      fetchLivePullRequest: () => fetchPullRequestState(repo, prNumber, writeOpts),
       dismissApproval: dismiss,
     },
     displayName,
   );
   try {
-    const live = await fetchPullRequestState(repo, prNumber, opts);
-    if (live.headSha !== pr.headSha) {
-      throw new Error(`head drifted from ${pr.headSha} to ${live.headSha}`);
+    const live = await fetchPullRequestState(repo, prNumber, readOpts);
+    if (
+      live.headSha !== pr.headSha ||
+      live.baseRef !== pr.baseRef ||
+      live.headRefName !== pr.headRefName ||
+      live.headRepositoryFullName !== repo ||
+      live.draft
+    ) {
+      throw new Error(`pull request state drifted after approval on ${pr.headSha}`);
     }
-    const post = await evaluateLivePullRequest(
-      config,
-      "verify",
-      prNumber,
-      live,
-      pr.headSha,
-      admitExecutor,
-      opts,
-    );
-    if (!post.eligible) {
-      throw new Error(`post-approval snapshot ineligible: ${post.reasons.join("; ")}`);
+    if (live.state === "OPEN") {
+      const post = await evaluateLivePullRequest(
+        config,
+        "verify",
+        prNumber,
+        live,
+        pr.headSha,
+        admitExecutor,
+        readOpts,
+      );
+      if (!post.eligible) {
+        throw new Error(`post-approval snapshot ineligible: ${post.reasons.join("; ")}`);
+      }
+    } else if (!(live.state === "CLOSED" && live.merged === true)) {
+      throw new Error(`unexpected post-approval state "${live.state}" (merged=${live.merged})`);
     }
-    const reviews = await fetchPullRequestReviews(repo, prNumber, opts);
+    const reviews = await fetchPullRequestReviews(repo, prNumber, readOpts);
     if (!findFreshBotApproval(reviews, botLogin, pr.headSha)) {
       throw new Error(`live approving review from ${botLogin} missing after submit`);
     }
@@ -293,7 +307,17 @@ export async function runReviewApprovalWorkflow(
   if (!clientIdEnv || !privateKeyEnv) {
     throw new Error("GitHub App credential environment variable names are not configured");
   }
+  if (options.mode === "approve" && !options.confirmedHead) {
+    throw new Error("Approve mode requires an explicit confirmedHead SHA");
+  }
   const source = options.environment ?? process.env;
+  const readToken =
+    options.readToken !== undefined
+      ? options.readToken.trim()
+      : source.GH_TOKEN?.trim() || source.GITHUB_TOKEN?.trim() || "";
+  if (!readToken) {
+    throw new Error("Read-capable GitHub token is required for eligibility snapshots");
+  }
   const installation = await mintInstallationToken(options.config.identity, {
     environment: {
       [clientIdEnv]: options.clientId !== undefined ? options.clientId : source[clientIdEnv],
@@ -308,31 +332,38 @@ export async function runReviewApprovalWorkflow(
   let primaryError: unknown;
   let result: WorkflowRunnerResult | undefined;
   try {
-    const opts: GitHubRequestOptions = {
+    const readOpts: GitHubRequestOptions = {
+      token: readToken,
+      fetchImpl: options.fetchImplementation,
+      apiBaseUrl: options.apiBaseUrl,
+    };
+    const writeOpts: GitHubRequestOptions = {
       token: installation.token,
       fetchImpl: options.fetchImplementation,
       apiBaseUrl: options.apiBaseUrl,
     };
     const repo = options.config.identity.repository;
-    const pr = await fetchPullRequestState(repo, prNumber, opts);
+    const pr = await fetchPullRequestState(repo, prNumber, readOpts);
     if (!HEX_COMMIT_SHA_PATTERN.test(pr.headSha)) {
       throw new Error(`Invalid pull request head SHA: ${pr.headSha}`);
     }
     const admitExecutor = options.admitExecutor === true;
+    const confirmedHead =
+      options.mode === "approve" ? options.confirmedHead : (options.confirmedHead ?? pr.headSha);
     const eligibility = await evaluateLivePullRequest(
       options.config,
       options.mode,
       prNumber,
       pr,
-      options.confirmedHead ?? pr.headSha,
+      confirmedHead,
       admitExecutor,
-      opts,
+      readOpts,
     );
     if (!eligibility.eligible) {
       throw new Error(`PR #${prNumber} is ineligible: ${eligibility.reasons.join("; ")}`);
     }
     if (options.mode === "verify") {
-      const reviews = await fetchPullRequestReviews(repo, prNumber, opts);
+      const reviews = await fetchPullRequestReviews(repo, prNumber, readOpts);
       const existing = findFreshBotApproval(reviews, appConfig.botLogin, pr.headSha);
       if (!existing) {
         throw new Error(
@@ -355,7 +386,8 @@ export async function runReviewApprovalWorkflow(
         eligibility.selectedProvider,
         correlationId,
         admitExecutor,
-        opts,
+        readOpts,
+        writeOpts,
       );
       result = {
         mode: "approve",

@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { describe, it } from "node:test";
 import { defineRepoKitConfig, type RepoKitConfig } from "../config.ts";
-import { parseApprovePullRequestArgs, runApprovePullRequest } from "./approve-pr.ts";
+import {
+  parseApprovePullRequestArgs,
+  resolveWorkflowIdentifier,
+  runApprovePullRequest,
+} from "./approve-pr.ts";
 import { CODEX_BOT_USER_ID } from "./thread-policy.ts";
 import { deriveAppDisplayName, runReviewApprovalWorkflow } from "./workflow-runner.ts";
 
@@ -12,6 +16,7 @@ const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const PRIVATE_KEY_PEM = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 const BOT_LOGIN = "sample-approver[bot]";
 const SECRET_TOKEN = "ghs_test_secret_installation_token_999";
+const READ_TOKEN = "ghs_test_read_snapshot_token_111";
 
 function makeConfig(displayName?: string): Readonly<RepoKitConfig> {
   return defineRepoKitConfig({
@@ -70,11 +75,15 @@ interface MockState {
   workflowConclusion?: string;
   throwOnThreads?: boolean;
   driftOnLiveCheck?: boolean;
+  mergeAfterApprove?: boolean;
   omitApprovalAfterRun?: boolean;
   revokedCount: number;
   createdReviews: Array<Record<string, unknown>>;
   dismissedIds: number[];
   dispatchedPayloads: Array<Record<string, unknown>>;
+  workflowRequestUrls: string[];
+  snapshotAuthorizationHeaders: string[];
+  reviewWriteAuthorizationHeaders: string[];
 }
 
 function handleAppAndReviewRoutes(
@@ -208,6 +217,7 @@ function handleSnapshotAndDispatchRoutes(
     ]);
   }
   if (url.includes("/dispatches") && method === "POST") {
+    state.workflowRequestUrls.push(url);
     const payload = JSON.parse(body ?? "{}") as Record<string, unknown>;
     state.dispatchedPayloads.push(payload);
     if (
@@ -225,6 +235,7 @@ function handleSnapshotAndDispatchRoutes(
     return new Response(null, { status: 204 });
   }
   if (url.includes("/actions/workflows/") && url.includes("/runs")) {
+    state.workflowRequestUrls.push(url);
     const last = state.dispatchedPayloads.at(-1)?.inputs as Record<string, string> | undefined;
     return json({
       workflow_runs: [
@@ -248,14 +259,22 @@ function createMockFetch(state: MockState): typeof fetch {
     const url = String(input);
     const method = init?.method ?? "GET";
     const body = typeof init?.body === "string" ? init.body : undefined;
+    const authorization = new Headers(init?.headers).get("authorization") ?? "";
+    if (url.includes("/actions/runs?head_sha=")) {
+      state.snapshotAuthorizationHeaders.push(authorization);
+    }
+    if (url.endsWith("/pulls/7/reviews") && method === "POST") {
+      state.reviewWriteAuthorizationHeaders.push(authorization);
+    }
     const direct = handleAppAndReviewRoutes(url, method, body, state);
     if (direct) return direct;
     if (url.endsWith("/pulls/7")) {
       prFetches += 1;
       const sha = state.driftOnLiveCheck && prFetches >= 2 ? OTHER_SHA : state.headSha;
+      const mergedAfter = state.mergeAfterApprove === true && state.createdReviews.length > 0;
       return json({
-        state: "open",
-        merged: false,
+        state: mergedAfter ? "closed" : "open",
+        merged: mergedAfter,
         draft: state.draft ?? false,
         mergeable: state.mergeable ?? true,
         base: { ref: "dev" },
@@ -273,14 +292,25 @@ const baseState = (): MockState => ({
   createdReviews: [],
   dismissedIds: [],
   dispatchedPayloads: [],
+  workflowRequestUrls: [],
+  snapshotAuthorizationHeaders: [],
+  reviewWriteAuthorizationHeaders: [],
 });
 
-const runWorkflow = (mode: "verify" | "approve", state: MockState, correlationId?: string) =>
+const runWorkflow = (
+  mode: "verify" | "approve",
+  state: MockState,
+  correlationId?: string,
+  confirmedHead: string | null = mode === "approve" ? HEAD_SHA : null,
+  readToken: string | undefined = READ_TOKEN,
+) =>
   runReviewApprovalWorkflow({
     config: makeConfig(),
     mode,
     pullRequestNumber: 7,
+    ...(confirmedHead !== null ? { confirmedHead } : {}),
     ...(correlationId ? { correlationId } : {}),
+    ...(readToken !== undefined ? { readToken } : {}),
     clientId: "Iv1.sample",
     privateKey: PRIVATE_KEY_PEM,
     fetchImplementation: createMockFetch(state),
@@ -333,13 +363,33 @@ describe("runReviewApprovalWorkflow verify mode", () => {
 });
 
 describe("runReviewApprovalWorkflow approve mode", () => {
-  it("approves HEAD, dismisses on TOCTOU head drift, and revokes token", async () => {
+  it("uses split tokens, requires confirmedHead, handles drift and post-approve merge", async () => {
     const ok = baseState();
     const res = await runWorkflow("approve", ok, "run-1");
     assert.equal(res.reviewId, 901);
     assert.equal(ok.createdReviews[0]?.commit_id, HEAD_SHA);
     assert.match(String(ok.createdReviews[0]?.body), /\[run-1\]/);
+    assert.deepEqual(ok.snapshotAuthorizationHeaders, [
+      `Bearer ${READ_TOKEN}`,
+      `Bearer ${READ_TOKEN}`,
+    ]);
+    assert.deepEqual(ok.reviewWriteAuthorizationHeaders, [`Bearer ${SECRET_TOKEN}`]);
     assert.equal(ok.revokedCount, 1);
+
+    await assert.rejects(
+      () => runWorkflow("approve", baseState(), undefined, null),
+      /confirmedHead/,
+    );
+    await assert.rejects(
+      () => runWorkflow("verify", baseState(), undefined, null, ""),
+      /Read-capable/,
+    );
+
+    const merged = baseState();
+    merged.mergeAfterApprove = true;
+    assert.equal((await runWorkflow("approve", merged)).reviewId, 901);
+    assert.deepEqual(merged.dismissedIds, []);
+    assert.equal(merged.revokedCount, 1);
 
     const drifted = baseState();
     drifted.driftOnLiveCheck = true;
@@ -401,10 +451,17 @@ describe("runApprovePullRequest", () => {
       "verify",
     );
 
-    const approveRes = await runApprove(baseState(), "c-approve");
+    const approveState = baseState();
+    const approveRes = await runApprove(approveState, "c-approve");
     assert.equal(approveRes.mode, "approve");
     assert.equal(approveRes.reviewId, 902);
     assert.equal(approveRes.workflowRunId, 700);
+    assert.ok(
+      approveState.workflowRequestUrls.every((url) => url.includes("/workflows/approve.yml/")),
+    );
+    assert.equal(resolveWorkflowIdentifier(".github/workflows/approve.yml"), "approve.yml");
+    assert.equal(resolveWorkflowIdentifier("12345"), "12345");
+    assert.throws(() => resolveWorkflowIdentifier("nested/dir/approve.yml"), /Invalid workflow/);
 
     const failed = baseState();
     failed.workflowConclusion = "failure";
