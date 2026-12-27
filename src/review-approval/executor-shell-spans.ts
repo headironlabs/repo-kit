@@ -40,7 +40,7 @@ const DYNAMIC_DOLLAR = /[A-Za-z_0-9{@*#?$!-]/;
 const ANSI_KEYS = "abeEfnrtv\\'\"?";
 const ANSI_VALUES = "\x07\x08\x1b\x1b\f\n\r\t\v\\'\"?";
 const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
+const utf8Decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 const spanError = (error: string, endIndex = 0): SpanResult => ({
   raw: "",
   endIndex,
@@ -126,7 +126,7 @@ function scanAnsiC(source: string, contentStart: number) {
       const controlChar = source[index + 1];
       if (controlChar === undefined || index + 1 >= closeQuote || controlChar === "\\")
         return { value: "", endIndex: closeQuote, error: "Invalid ANSI-C escape" };
-      pushByte(controlChar.charCodeAt(0) & 0x1f);
+      pushByte(controlChar === "?" ? 0x7f : controlChar.charCodeAt(0) & 0x1f);
       index += 1;
     } else pushText(`\\${next}`);
   }
@@ -150,7 +150,8 @@ function scanBacktick(
     if (character === "\\") {
       const next = source[++index];
       if (next === undefined) return spanError("Unclosed backtick substitution", start);
-      if (next !== "\n") inner += escapable.includes(next) ? next : `\\${next}`;
+      if (next === "\r" && source[index + 1] === "\n") index += 1;
+      else if (next !== "\n") inner += escapable.includes(next) ? next : `\\${next}`;
     } else if (character === "`") {
       const parsed = parse(inner, 0, false);
       return parsed.error
@@ -230,6 +231,7 @@ export function scanBalancedSpan(
     } else if (character === "\\") {
       if (++index >= source.length)
         return spanError(`Trailing backslash in ${mode} expansion`, index);
+      if (source[index] === "\r" && source[index + 1] === "\n") index += 1;
     } else if (
       quote === null &&
       !inDouble &&
@@ -358,7 +360,8 @@ export function scanWord(
     } else if (character === "\\") {
       const next = source[++index];
       if (next === undefined) return out("Trailing lone backslash");
-      if (next !== "\n") {
+      if (next === "\r" && source[index + 1] === "\n") index += 1;
+      else if (next !== "\n") {
         hadEscape = true;
         value += quote === '"' && !'"\\`$'.includes(next) ? `\\${next}` : next;
         bump(1);

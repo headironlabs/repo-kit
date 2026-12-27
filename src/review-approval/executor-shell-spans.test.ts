@@ -71,7 +71,10 @@ describe("ANSI-C quoting via scanWord", () => {
     assert.equal(scanWord("$'😀'", 0, stubParseEvents).value, "😀");
     assert.equal(scanWord("$'a\rb'", 0, stubParseEvents).value, "a\rb");
     assert.equal(scanWord("$'\\xff'", 0, stubParseEvents).value, "\uFFFD");
+    assert.equal(scanWord("$'\\ufeffhello'", 0, stubParseEvents).value, "\ufeffhello");
+    assert.equal(scanWord("$'\\xef\\xbb\\xbfhello'", 0, stubParseEvents).value, "\ufeffhello");
     assert.equal(scanWord("$'\\cA'", 0, stubParseEvents).value, "\x01");
+    assert.equal(scanWord("$'\\c?'", 0, stubParseEvents).value, "\x7f");
   });
 
   it("truncates at first NUL byte across hex, octal, unicode, and control escapes", () => {
@@ -230,6 +233,12 @@ describe("scanWord assignments, continuations, and quoting", () => {
 
     assert.equal(scanWord("'a\rb'", 0, stubParseEvents).value, "a\rb");
     assert.equal(scanWord('"a\rb"', 0, stubParseEvents).value, "a\rb");
+    assert.equal(scanWord("hel\\\r\nlo", 0, stubParseEvents).value, "hello");
+    assert.equal(scanWord('"hel\\\r\nlo"', 0, stubParseEvents).value, "hello");
+    assert.equal(scanWord("hel\\\rlo", 0, stubParseEvents).value, "hel\rlo");
+    const backtickContinuation = scanWord("`echo hel\\\r\nlo`", 0, stubParseEvents);
+    assert.equal(backtickContinuation.error, null);
+    assert.deepEqual(subshellBodies(backtickContinuation.subshells), ["echo hello"]);
   });
 });
 
