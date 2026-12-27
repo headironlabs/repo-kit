@@ -1,6 +1,17 @@
+import {
+  assertCleanString,
+  assertNonEmptyStrings,
+  assertOptionalStringArray,
+  assertPositiveSafeInt,
+  assertSafeRelativePath,
+  assertValid,
+  validateReviewApproval,
+} from "./config-validators.ts";
+
 export interface AppIdentityConfig {
   readonly id: number;
   readonly slug: string;
+  readonly displayName?: string;
   readonly botLogin: string;
   readonly clientIdEnv?: string;
   readonly privateKeyEnv?: string;
@@ -119,6 +130,13 @@ export interface ExecutorFreezeConfig {
   readonly frozenPackageJsonScripts: readonly string[];
   readonly frozenWorkspaceManifests?: readonly string[];
   readonly privilegedWorkflowSecrets?: Readonly<Record<string, readonly string[]>>;
+  readonly allowedRootFiles?: readonly string[];
+  readonly allowedSubdirectoryRoots?: readonly string[];
+  readonly protectedRootExact?: readonly string[];
+  readonly protectedRootPrefixes?: readonly string[];
+  readonly frozenPackageJsonFields?: readonly string[];
+  readonly forbiddenLifecycleScripts?: readonly string[];
+  readonly allowedDocsExtensions?: readonly string[];
 }
 
 export interface ReviewApprovalConfig {
@@ -141,40 +159,6 @@ const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const ENV_NAME_PATTERN = /^[A-Z][A-Z0-9_]*$/;
 const SCHEMA_NAME_PATTERN = /^[a-z][a-z0-9_]*$/;
-
-function assertValid(condition: unknown, message: string): asserts condition {
-  if (!condition) {
-    throw new Error(`Invalid RepoKitConfig: ${message}`);
-  }
-}
-
-function assertPositiveSafeInt(value: unknown, label: string): void {
-  assertValid(
-    typeof value === "number" && Number.isSafeInteger(value) && value > 0,
-    `${label} must be a positive safe integer`,
-  );
-}
-
-function assertSafeRelativePath(value: unknown, label: string): void {
-  assertValid(typeof value === "string" && value.trim().length > 0, `${label} must be non-empty`);
-  assertValid(
-    !value.startsWith("/") &&
-      !value.startsWith("\\") &&
-      !/^[A-Za-z]:/.test(value) &&
-      !value.split(/[\\/]+/).includes(".."),
-    `${label} must be a relative path without parent traversal`,
-  );
-}
-
-function assertNonEmptyStrings(values: readonly string[] | undefined, label: string): void {
-  assertValid(Array.isArray(values) && values.length > 0, `${label} must be a non-empty array`);
-  for (const item of values) {
-    assertValid(
-      typeof item === "string" && item.trim().length > 0,
-      `${label} contains an empty entry`,
-    );
-  }
-}
 
 function validateIdentity(identity: RepositoryIdentityConfig): void {
   assertValid(REPO_PATTERN.test(identity.repository), "identity.repository must match owner/repo");
@@ -201,6 +185,9 @@ function validateIdentity(identity: RepositoryIdentityConfig): void {
       SLUG_PATTERN.test(identity.app.slug),
       "identity.app.slug must be lowercase kebab-case",
     );
+    if (identity.app.displayName !== undefined) {
+      assertCleanString(identity.app.displayName, "identity.app.displayName");
+    }
     assertValid(
       identity.app.botLogin.endsWith("[bot]") && identity.app.botLogin.length > "[bot]".length,
       "identity.app.botLogin must end with [bot]",
@@ -251,14 +238,6 @@ function validateLimits(limits: GuardrailLimitsConfig): void {
       limits.functionLengthBaselinePath,
       "guardrails.limits.functionLengthBaselinePath",
     );
-  }
-}
-
-function assertOptionalStringArray(values: readonly string[] | undefined, label: string): void {
-  if (values === undefined) return;
-  assertValid(Array.isArray(values), `${label} must be an array`);
-  for (const item of values) {
-    assertValid(typeof item === "string" && item.trim().length > 0, `${label} has invalid entry`);
   }
 }
 
@@ -363,95 +342,26 @@ function validateGuardrails(guardrails: GuardrailsConfig): void {
   }
 }
 
-function validateReviewApproval(review: ReviewApprovalConfig): void {
-  assertValid(review.targetBranches.length > 0, "reviewApproval.targetBranches must be non-empty");
-  for (const rule of review.targetBranches) {
-    assertValid(
-      rule.base.trim().length > 0,
-      "reviewApproval.targetBranches[].base must be non-empty",
-    );
-    if (rule.allowedHeads.kind === "exact") {
-      assertValid(
-        rule.allowedHeads.branch.trim().length > 0,
-        "exact head branch must be non-empty",
-      );
-    } else if (rule.allowedHeads.kind === "non-protected") {
-      if (rule.allowedHeads.forbiddenPrefixes !== undefined) {
-        assertNonEmptyStrings(
-          rule.allowedHeads.forbiddenPrefixes,
-          "reviewApproval.targetBranches[].allowedHeads.forbiddenPrefixes",
-        );
-      }
-    } else {
-      throw new Error(
-        `Invalid RepoKitConfig: unsupported allowedHeads.kind: ${String((rule.allowedHeads as { kind?: unknown }).kind)}`,
-      );
-    }
-  }
-  assertNonEmptyStrings(review.reviewProviders.accepted, "reviewApproval.reviewProviders.accepted");
-  for (const provider of review.reviewProviders.accepted) {
-    assertValid(
-      provider === "codex" || provider === "cubic",
-      `unsupported review provider: ${provider}`,
-    );
-  }
-  if (review.ciVerification.kind === "ruleset-workflow") {
-    assertValid(
-      review.ciVerification.trustedWorkflows.length > 0,
-      "reviewApproval.ciVerification.trustedWorkflows must be non-empty",
-    );
-    for (const wf of review.ciVerification.trustedWorkflows) {
-      assertSafeRelativePath(wf.path, "trustedWorkflows[].path");
-      if (wf.workflowId !== undefined)
-        assertPositiveSafeInt(wf.workflowId, "trustedWorkflows[].workflowId");
-    }
-  } else if (review.ciVerification.kind === "native-receipt") {
-    assertSafeRelativePath(review.ciVerification.unifiedWorkflow, "ciVerification.unifiedWorkflow");
-    assertValid(
-      review.ciVerification.jobNamePrefix.trim().length > 0,
-      "ciVerification.jobNamePrefix must be non-empty",
-    );
-    assertValid(
-      review.ciVerification.receiptMarker.trim().length > 0,
-      "ciVerification.receiptMarker must be non-empty",
-    );
-  } else {
-    throw new Error(
-      `Invalid RepoKitConfig: unsupported ciVerification.kind: ${String((review.ciVerification as { kind?: unknown }).kind)}`,
-    );
-  }
-  assertValid(
-    review.executorFreeze.mode === "directory-lock" ||
-      review.executorFreeze.mode === "entrypoint-closure",
-    "executorFreeze.mode must be directory-lock or entrypoint-closure",
-  );
-  assertNonEmptyStrings(review.executorFreeze.exactFiles, "executorFreeze.exactFiles");
-  for (const filePath of review.executorFreeze.exactFiles) {
-    assertSafeRelativePath(filePath, "executorFreeze.exactFiles[]");
-  }
-  for (const prefix of review.executorFreeze.prefixes) {
-    assertSafeRelativePath(prefix, "executorFreeze.prefixes[]");
-  }
-  for (const manifestPath of review.executorFreeze.frozenWorkspaceManifests ?? []) {
-    assertSafeRelativePath(manifestPath, "executorFreeze.frozenWorkspaceManifests[]");
-  }
-}
-
-function deepFreeze<T>(value: T): Readonly<T> {
+function deepFreeze<T>(value: T, seen = new WeakSet<object>()): Readonly<T> {
   if (value === null || typeof value !== "object") return value;
-  for (const item of Object.values(value as Record<string, unknown>)) {
-    deepFreeze(item);
+  if (seen.has(value as object)) {
+    throw new Error("Invalid RepoKitConfig: circular reference detected");
   }
+  seen.add(value as object);
+  for (const item of Object.values(value as Record<string, unknown>)) {
+    deepFreeze(item, seen);
+  }
+  seen.delete(value as object);
   return Object.freeze(value);
 }
 
 export function defineRepoKitConfig(input: RepoKitConfig): Readonly<RepoKitConfig> {
-  validateIdentity(input.identity);
-  validateGuardrails(input.guardrails);
-  if (input.reviewApproval !== undefined) {
-    validateReviewApproval(input.reviewApproval);
-  }
   const cloned = structuredClone(input);
+  validateIdentity(cloned.identity);
+  validateGuardrails(cloned.guardrails);
+  if (cloned.reviewApproval !== undefined) {
+    validateReviewApproval(cloned.reviewApproval);
+  }
   const normalized: RepoKitConfig = {
     ...cloned,
     guardrails: {
@@ -462,6 +372,19 @@ export function defineRepoKitConfig(input: RepoKitConfig): Readonly<RepoKitConfi
         maxFunctionLines: cloned.guardrails.limits.maxFunctionLines ?? 150,
       },
     },
+    ...(cloned.reviewApproval !== undefined
+      ? {
+          reviewApproval: {
+            ...cloned.reviewApproval,
+            executorFreeze: {
+              ...cloned.reviewApproval.executorFreeze,
+              prefixes: cloned.reviewApproval.executorFreeze.prefixes.map((prefix) =>
+                prefix.endsWith("/") ? prefix : `${prefix}/`,
+              ),
+            },
+          },
+        }
+      : {}),
   };
   return deepFreeze(normalized);
 }
