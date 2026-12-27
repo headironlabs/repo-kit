@@ -1,0 +1,430 @@
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { isBuiltin } from "node:module";
+import path from "node:path";
+import ts from "typescript";
+import type { ExecutorFreezeConfig } from "../config.ts";
+import { isFrozenExecutorPath } from "./executor-policy.ts";
+
+export interface ExtractedModuleSpecifiers {
+  readonly localSpecifiers: readonly string[];
+  readonly bareSpecifiers: readonly string[];
+  readonly invalidSpecifiers: readonly string[];
+  readonly hasDynamicNonLiteralSpecifier: boolean;
+}
+
+const BARE_PACKAGE_PATTERN = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
+const MODULE_EXTENSIONS = [
+  "",
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".json",
+] as const;
+export const SOURCE_FILE_PATTERN = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+export const TEST_FILE_PATTERN = /\.test\.[cm]?[jt]sx?$/;
+
+export function toPosixRelative(repositoryRoot: string, absolutePath: string): string {
+  return path.relative(repositoryRoot, absolutePath).split(path.sep).join("/");
+}
+
+export function isInsideCanonicalRoot(canonicalRoot: string, candidatePath: string): boolean {
+  const relative = path.relative(canonicalRoot, candidatePath);
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+function hasCanonicalRegularStat(
+  canonicalRoot: string,
+  candidateAbsolute: string,
+  kind: "file" | "directory",
+):
+  | { readonly ok: true; readonly relativePath: string }
+  | { readonly ok: false; readonly reason: string } {
+  if (!isInsideCanonicalRoot(canonicalRoot, candidateAbsolute)) {
+    return { ok: false, reason: `escapes repository root` };
+  }
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(candidateAbsolute);
+  } catch {
+    return { ok: false, reason: `missing` };
+  }
+  if (kind === "file" ? !stat.isFile() : !stat.isDirectory()) {
+    return { ok: false, reason: `not a regular ${kind}` };
+  }
+  let realPath: string;
+  try {
+    realPath = realpathSync(candidateAbsolute);
+  } catch {
+    return { ok: false, reason: `cannot resolve canonical path` };
+  }
+  if (realPath !== candidateAbsolute) {
+    return { ok: false, reason: `traverses a symbolic link` };
+  }
+  return { ok: true, relativePath: toPosixRelative(canonicalRoot, candidateAbsolute) };
+}
+
+export function verifyCanonicalRegularFile(
+  canonicalRoot: string,
+  baseDirectory: string,
+  target: string,
+  label: string,
+  problems: string[],
+): string | null {
+  const candidateAbsolute = path.resolve(baseDirectory, target);
+  const check = hasCanonicalRegularStat(canonicalRoot, candidateAbsolute, "file");
+  if (!check.ok) {
+    problems.push(`${label} references invalid file "${target}" (${check.reason})`);
+    return null;
+  }
+  return candidateAbsolute;
+}
+
+export function verifyCanonicalFrozenFile(
+  canonicalRoot: string,
+  baseDirectory: string,
+  target: string,
+  label: string,
+  config: ExecutorFreezeConfig,
+  problems: string[],
+): string | null {
+  const candidateAbsolute = verifyCanonicalRegularFile(
+    canonicalRoot,
+    baseDirectory,
+    target,
+    label,
+    problems,
+  );
+  if (!candidateAbsolute) return null;
+  const relativePath = toPosixRelative(canonicalRoot, candidateAbsolute);
+  if (!isFrozenExecutorPath(relativePath, config)) {
+    problems.push(`${label} references non-frozen file "${relativePath}"`);
+    return null;
+  }
+  return candidateAbsolute;
+}
+
+export function verifyCanonicalFrozenDirectory(
+  canonicalRoot: string,
+  baseDirectory: string,
+  target: string,
+  label: string,
+  problems: string[],
+): string | null {
+  const candidateAbsolute = path.resolve(baseDirectory, target);
+  const check = hasCanonicalRegularStat(canonicalRoot, candidateAbsolute, "directory");
+  if (!check.ok) {
+    problems.push(`${label} references invalid directory "${target}" (${check.reason})`);
+    return null;
+  }
+  return candidateAbsolute;
+}
+
+export function collectRegularDirectoryFiles(
+  canonicalRoot: string,
+  directoryPath: string,
+  problems: string[],
+): string[] {
+  const results: string[] = [];
+  for (const entry of readdirSync(directoryPath, { withFileTypes: true })) {
+    const fullPath = path.join(directoryPath, entry.name);
+    const stat = lstatSync(fullPath);
+    if (stat.isSymbolicLink()) {
+      problems.push(
+        `Frozen directory contains symlink: "${toPosixRelative(canonicalRoot, fullPath)}"`,
+      );
+    } else if (stat.isDirectory()) {
+      results.push(...collectRegularDirectoryFiles(canonicalRoot, fullPath, problems));
+    } else if (stat.isFile()) {
+      const check = hasCanonicalRegularStat(canonicalRoot, fullPath, "file");
+      if (check.ok) results.push(fullPath);
+      else
+        problems.push(`Frozen file "${toPosixRelative(canonicalRoot, fullPath)}" ${check.reason}`);
+    }
+  }
+  return results;
+}
+
+function extractBarePackageName(specifier: string): string | null {
+  if (
+    !specifier ||
+    specifier.startsWith("/") ||
+    specifier.startsWith("\\") ||
+    specifier.includes(":")
+  ) {
+    return null;
+  }
+  const parts = specifier.split("/");
+  const candidate = specifier.startsWith("@")
+    ? parts.length >= 2
+      ? `${parts[0]}/${parts[1]}`
+      : ""
+    : (parts[0] ?? "");
+  return BARE_PACKAGE_PATTERN.test(candidate) ? candidate : null;
+}
+
+function unwrapExpression(node: ts.Expression): ts.Expression {
+  let current = node;
+  while (
+    ts.isParenthesizedExpression(current) ||
+    ts.isAsExpression(current) ||
+    ts.isTypeAssertionExpression(current) ||
+    ts.isNonNullExpression(current) ||
+    ts.isSatisfiesExpression(current)
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function scriptKindFor(filePath: string): ts.ScriptKind {
+  if (filePath.endsWith(".tsx")) return ts.ScriptKind.TSX;
+  if (filePath.endsWith(".jsx")) return ts.ScriptKind.JSX;
+  return /\.(?:ts|mts|cts)$/.test(filePath) ? ts.ScriptKind.TS : ts.ScriptKind.JS;
+}
+
+export function extractModuleSpecifiers(
+  filePath: string,
+  sourceText: string,
+): ExtractedModuleSpecifiers {
+  const sourceFile = ts.createSourceFile(
+    filePath,
+    sourceText,
+    ts.ScriptTarget.Latest,
+    true,
+    scriptKindFor(filePath),
+  );
+  const localSpecifiers: string[] = [];
+  const bareSpecifiers: string[] = [];
+  const invalidSpecifiers: string[] = [];
+  let hasDynamicNonLiteralSpecifier = false;
+
+  const classify = (specifier: string): void => {
+    if (specifier.startsWith("./") || specifier.startsWith("../")) {
+      localSpecifiers.push(specifier);
+    } else if (!isBuiltin(specifier)) {
+      if (extractBarePackageName(specifier) === null) invalidSpecifiers.push(specifier);
+      else bareSpecifiers.push(specifier);
+    }
+  };
+
+  const handleCall = (node: ts.CallExpression): void => {
+    const callee = unwrapExpression(node.expression);
+    if (callee.kind === ts.SyntaxKind.ImportKeyword) {
+      if (
+        node.arguments.length >= 1 &&
+        node.arguments.length <= 2 &&
+        ts.isStringLiteral(node.arguments[0]!)
+      ) {
+        classify(node.arguments[0]!.text);
+      } else hasDynamicNonLiteralSpecifier = true;
+      return;
+    }
+    if (ts.isIdentifier(callee)) {
+      if (callee.text === "createRequire") {
+        hasDynamicNonLiteralSpecifier = true;
+        return;
+      }
+      if (callee.text === "require") {
+        if (node.arguments.length === 1 && ts.isStringLiteral(node.arguments[0]!)) {
+          classify(node.arguments[0]!.text);
+        } else hasDynamicNonLiteralSpecifier = true;
+      }
+      return;
+    }
+    if (ts.isPropertyAccessExpression(callee)) {
+      const objectExpression = unwrapExpression(callee.expression);
+      const property = callee.name.text;
+      if (
+        ts.isIdentifier(objectExpression) &&
+        objectExpression.text === "require" &&
+        property === "resolve"
+      ) {
+        if (
+          node.arguments.length >= 1 &&
+          node.arguments.length <= 2 &&
+          ts.isStringLiteral(node.arguments[0]!)
+        ) {
+          classify(node.arguments[0]!.text);
+        } else hasDynamicNonLiteralSpecifier = true;
+      } else if (
+        ts.isIdentifier(objectExpression) &&
+        objectExpression.text === "module" &&
+        property === "require"
+      ) {
+        if (node.arguments.length === 1 && ts.isStringLiteral(node.arguments[0]!)) {
+          classify(node.arguments[0]!.text);
+        } else hasDynamicNonLiteralSpecifier = true;
+      } else if (
+        ts.isIdentifier(objectExpression) &&
+        objectExpression.text === "process" &&
+        property === "dlopen"
+      ) {
+        hasDynamicNonLiteralSpecifier = true;
+      }
+    }
+  };
+
+  const visit = (node: ts.Node): void => {
+    if (
+      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      node.moduleSpecifier &&
+      ts.isStringLiteral(node.moduleSpecifier)
+    ) {
+      classify(node.moduleSpecifier.text);
+      if (
+        ts.isImportDeclaration(node) &&
+        node.importClause?.namedBindings &&
+        ts.isNamedImports(node.importClause.namedBindings)
+      ) {
+        for (const element of node.importClause.namedBindings.elements) {
+          if ((element.propertyName?.text ?? element.name.text) === "createRequire") {
+            hasDynamicNonLiteralSpecifier = true;
+          }
+        }
+      }
+    } else if (
+      ts.isImportEqualsDeclaration(node) &&
+      ts.isExternalModuleReference(node.moduleReference)
+    ) {
+      if (ts.isStringLiteral(node.moduleReference.expression))
+        classify(node.moduleReference.expression.text);
+      else hasDynamicNonLiteralSpecifier = true;
+    } else if (ts.isImportTypeNode(node)) {
+      if (ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal)) {
+        classify(node.argument.literal.text);
+      } else hasDynamicNonLiteralSpecifier = true;
+    } else if (ts.isCallExpression(node)) {
+      handleCall(node);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return { localSpecifiers, bareSpecifiers, invalidSpecifiers, hasDynamicNonLiteralSpecifier };
+}
+
+function resolveAllLocalCandidates(fromFile: string, specifier: string): string[] {
+  const basePath = path.resolve(path.dirname(fromFile), specifier);
+  const candidates = new Set<string>();
+  const rewrittenTs = basePath.replace(/\.(?:m|c)?jsx?$/, (match) => {
+    if (match === ".mjs") return ".mts";
+    if (match === ".cjs") return ".cts";
+    if (match === ".jsx") return ".tsx";
+    return ".ts";
+  });
+  if (rewrittenTs !== basePath) candidates.add(rewrittenTs);
+  for (const extension of MODULE_EXTENSIONS) candidates.add(`${basePath}${extension}`);
+  for (const extension of [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]) {
+    candidates.add(path.join(basePath, `index${extension}`));
+  }
+  const existing: string[] = [];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      try {
+        if (lstatSync(candidate).isFile() || lstatSync(candidate).isSymbolicLink()) {
+          existing.push(candidate);
+        }
+      } catch {
+        // Ignore entries removed concurrently during scan.
+      }
+    }
+  }
+  return existing;
+}
+
+export function checkTransitiveClosure(
+  canonicalRoot: string,
+  config: ExecutorFreezeConfig,
+  initialRoots: readonly string[],
+  problems: string[],
+): void {
+  const allowedBareImports = new Set(config.allowedBareImports);
+  const queue = [...initialRoots];
+  const visited = new Set<string>();
+
+  while (queue.length > 0) {
+    const currentFile = queue.shift()!;
+    if (visited.has(currentFile) || currentFile.endsWith(".json")) continue;
+    const check = hasCanonicalRegularStat(canonicalRoot, currentFile, "file");
+    if (!check.ok) continue;
+    visited.add(currentFile);
+    const extracted = extractModuleSpecifiers(currentFile, readFileSync(currentFile, "utf8"));
+    if (extracted.hasDynamicNonLiteralSpecifier) {
+      problems.push(
+        `Frozen module "${check.relativePath}" contains a dynamic or non-literal loader reference`,
+      );
+    }
+    for (const invalid of extracted.invalidSpecifiers) {
+      problems.push(`Frozen module "${check.relativePath}" uses invalid specifier "${invalid}"`);
+    }
+    for (const specifier of extracted.bareSpecifiers) {
+      const packageName = extractBarePackageName(specifier)!;
+      if (!allowedBareImports.has(packageName)) {
+        problems.push(
+          `Frozen module "${check.relativePath}" imports unallowlisted package "${packageName}"`,
+        );
+      }
+    }
+    for (const specifier of extracted.localSpecifiers) {
+      const resolvedCandidates = resolveAllLocalCandidates(currentFile, specifier);
+      if (resolvedCandidates.length === 0) {
+        problems.push(
+          `Frozen module "${check.relativePath}" has unresolved local import "${specifier}"`,
+        );
+        continue;
+      }
+      for (const candidate of resolvedCandidates) {
+        const verified = verifyCanonicalFrozenFile(
+          canonicalRoot,
+          canonicalRoot,
+          toPosixRelative(canonicalRoot, candidate),
+          `Frozen module "${check.relativePath}"`,
+          config,
+          problems,
+        );
+        if (verified && SOURCE_FILE_PATTERN.test(verified) && !visited.has(verified)) {
+          queue.push(verified);
+        }
+      }
+    }
+  }
+}
+
+export function collectFrozenClosureRoots(
+  canonicalRoot: string,
+  config: ExecutorFreezeConfig,
+  problems: string[],
+): string[] {
+  const closureRoots: string[] = [];
+  for (const relativePath of config.exactFiles) {
+    const verified = verifyCanonicalFrozenFile(
+      canonicalRoot,
+      canonicalRoot,
+      relativePath,
+      "Frozen exactFiles entry",
+      config,
+      problems,
+    );
+    if (verified && SOURCE_FILE_PATTERN.test(verified)) closureRoots.push(verified);
+  }
+  for (const prefix of config.prefixes) {
+    const directoryPath = verifyCanonicalFrozenDirectory(
+      canonicalRoot,
+      canonicalRoot,
+      prefix,
+      "Frozen prefix",
+      problems,
+    );
+    if (!directoryPath) continue;
+    for (const filePath of collectRegularDirectoryFiles(canonicalRoot, directoryPath, problems)) {
+      if (SOURCE_FILE_PATTERN.test(filePath) && !TEST_FILE_PATTERN.test(filePath)) {
+        closureRoots.push(filePath);
+      }
+    }
+  }
+  return closureRoots;
+}

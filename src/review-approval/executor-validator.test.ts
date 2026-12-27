@@ -1,0 +1,99 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import type { ExecutorFreezeConfig } from "../config.ts";
+import {
+  checkTransitiveClosure,
+  collectFrozenClosureRoots,
+  extractModuleSpecifiers,
+} from "./executor-validator.ts";
+
+const BASE_FREEZE: ExecutorFreezeConfig = {
+  mode: "directory-lock",
+  exactFiles: ["pnpm-lock.yaml"],
+  prefixes: [".github/", "tools/"],
+  allowedBareImports: ["yaml"],
+  frozenPackageJsonScripts: ["check:preflight"],
+};
+
+describe("AST module specifier extraction", () => {
+  it("extracts import attributes, import types, and catches bypass forms", () => {
+    const extracted = extractModuleSpecifiers(
+      "tools/check.tsx",
+      [
+        'import { createRequire } from "node:module";',
+        'const data = await import("./data.json", { with: { type: "json" } });',
+        'type T = import("./types.ts").Value;',
+        '(require)("../src/evil.ts");',
+        'require.resolve("./helper.js");',
+        'module.require("./other.ts");',
+        'import "/etc/passwd";',
+      ].join("\n"),
+    );
+    assert.deepEqual(extracted.localSpecifiers, [
+      "./data.json",
+      "./types.ts",
+      "../src/evil.ts",
+      "./helper.js",
+      "./other.ts",
+    ]);
+    assert.deepEqual(extracted.invalidSpecifiers, ["/etc/passwd"]);
+    assert.equal(extracted.hasDynamicNonLiteralSpecifier, true);
+  });
+});
+
+describe("canonical executor module closure", () => {
+  it("rejects parent-directory symlinks, unallowlisted packages, and directory entrypoints", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "repo-kit-closure-bad-"));
+    try {
+      const canonicalRoot = realpathSync(root);
+      mkdirSync(path.join(canonicalRoot, ".github"), { recursive: true });
+      mkdirSync(path.join(canonicalRoot, "tools/dir-as-file.ts"), { recursive: true });
+      mkdirSync(path.join(canonicalRoot, "src"), { recursive: true });
+      writeFileSync(path.join(canonicalRoot, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+      writeFileSync(path.join(canonicalRoot, "src/evil.ts"), "export const evil = true;\n");
+      writeFileSync(path.join(canonicalRoot, "tools/check.ts"), 'import "unlisted-package";\n');
+      symlinkSync(path.join(canonicalRoot, "src"), path.join(canonicalRoot, "tools/linked"));
+
+      const problems: string[] = [];
+      const roots = collectFrozenClosureRoots(
+        canonicalRoot,
+        {
+          ...BASE_FREEZE,
+          exactFiles: ["pnpm-lock.yaml", "tools/linked/evil.ts", "tools/dir-as-file.ts"],
+        },
+        problems,
+      );
+      checkTransitiveClosure(canonicalRoot, BASE_FREEZE, roots, problems);
+      assert.ok(problems.some((problem) => problem.includes("symbolic link")));
+      assert.ok(problems.some((problem) => problem.includes("not a regular file")));
+      assert.ok(problems.some((problem) => problem.includes("unallowlisted package")));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("checks both .ts and .js siblings on rewritten local imports", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "repo-kit-closure-sib-"));
+    try {
+      const canonicalRoot = realpathSync(root);
+      mkdirSync(path.join(canonicalRoot, ".github"), { recursive: true });
+      mkdirSync(path.join(canonicalRoot, "tools"), { recursive: true });
+      mkdirSync(path.join(canonicalRoot, "src"), { recursive: true });
+      writeFileSync(path.join(canonicalRoot, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+      writeFileSync(path.join(canonicalRoot, "tools/check.ts"), 'import "./helper.js";\n');
+      writeFileSync(path.join(canonicalRoot, "tools/helper.ts"), "export const ts = 1;\n");
+      writeFileSync(path.join(canonicalRoot, "tools/helper.js"), 'import "../src/escape.ts";\n');
+      writeFileSync(path.join(canonicalRoot, "src/escape.ts"), "export const x = 2;\n");
+
+      const problems: string[] = [];
+      const roots = collectFrozenClosureRoots(canonicalRoot, BASE_FREEZE, problems);
+      checkTransitiveClosure(canonicalRoot, BASE_FREEZE, roots, problems);
+      assert.ok(problems.some((problem) => problem.includes("src/escape.ts")));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
