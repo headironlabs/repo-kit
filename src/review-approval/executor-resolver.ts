@@ -230,33 +230,6 @@ function addDirectoryVariants(candidates: Set<string>, basePath: string): void {
     candidates.add(path.join(basePath, `index${extension}`));
 }
 
-function extractExportTargets(
-  value: unknown,
-  label: string,
-  problems: string[],
-  targets: string[],
-): boolean {
-  if (typeof value === "string") {
-    if (!value || value.includes("*") || UNSAFE_SPECIFIER_PATTERN.test(value)) {
-      problems.push(`${label} has invalid exports target "${value}"`);
-      return true;
-    }
-    targets.push(value);
-    return false;
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => extractExportTargets(item, label, problems, targets)).some(Boolean);
-  }
-  if (value !== null && typeof value === "object") {
-    return Object.values(value)
-      .map((entry) => extractExportTargets(entry, label, problems, targets))
-      .some(Boolean);
-  }
-  if (value === null || value === undefined) return false;
-  problems.push(`${label} has unsupported exports entry type`);
-  return true;
-}
-
 function addManifestCandidates(
   canonicalRoot: string,
   basePath: string,
@@ -292,23 +265,32 @@ function addManifestCandidates(
       hadProblem = true;
     } else targets.push(value);
   }
-  if (Object.hasOwn(parsed, "exports") && parsed.exports !== undefined) {
-    if (extractExportTargets(parsed.exports, label, problems, targets)) hadProblem = true;
-  }
   for (const entry of targets) {
     const targetBase = path.resolve(basePath, entry);
     const relativeTarget = toPosixRelative(canonicalRoot, targetBase);
     if (!isInsideCanonicalRoot(canonicalRoot, targetBase)) {
       problems.push(`${label} entrypoint "${entry}" escapes repository root`);
       hadProblem = true;
-    } else if (!isFrozenExecutorPath(relativeTarget, config)) {
+      continue;
+    }
+    const expanded = new Set<string>();
+    if (!entry.endsWith("/")) addFileVariants(expanded, targetBase);
+    addDirectoryVariants(expanded, targetBase);
+    let foundAny = false;
+    for (const candidate of expanded) {
+      candidates.add(candidate);
+      try {
+        if (!lstatSync(candidate).isDirectory()) foundAny = true;
+      } catch {
+        // Ignore missing candidate variants.
+      }
+    }
+    if (!foundAny && !isFrozenExecutorPath(relativeTarget, config)) {
       problems.push(
         `${label} entrypoint "${entry}" references non-frozen path "${relativeTarget}"`,
       );
       hadProblem = true;
     }
-    if (!entry.endsWith("/")) addFileVariants(candidates, targetBase);
-    addDirectoryVariants(candidates, targetBase);
   }
   return { path: packageJsonPath, validFrozen: true, hadProblem };
 }

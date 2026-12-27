@@ -217,18 +217,17 @@ describe("canonical executor module closure", () => {
 });
 
 describe("package manifest and directory resolution", () => {
-  it("validates directory-only specifiers, main, exports, and malformed manifests", () => {
+  it("validates directory-only specifiers, extensionless main, and ignores subpath exports", () => {
     withTempRepository((canonicalRoot) => {
       mkdirSync(path.join(canonicalRoot, "tools/helper"), { recursive: true });
       mkdirSync(path.join(canonicalRoot, "tools/nonexistent-main"), { recursive: true });
-      mkdirSync(path.join(canonicalRoot, "tools/exports-bad"), { recursive: true });
       mkdirSync(path.join(canonicalRoot, "tools/symlink-helper"), { recursive: true });
       mkdirSync(path.join(canonicalRoot, "tools/dir-manifest/package.json"), { recursive: true });
       mkdirSync(path.join(canonicalRoot, "tools/missing-helper"), { recursive: true });
       mkdirSync(path.join(canonicalRoot, "src"), { recursive: true });
       writeFileSync(
         path.join(canonicalRoot, "tools/helper/package.json"),
-        JSON.stringify({ main: "entry.cjs" }),
+        JSON.stringify({ main: "entry", exports: { "./*": "./*.cjs" } }),
       );
       writeFileSync(path.join(canonicalRoot, "tools/helper/entry.cjs"), "module.exports = 42;\n");
       writeFileSync(
@@ -240,13 +239,26 @@ describe("package manifest and directory resolution", () => {
       checkTransitiveClosure(canonicalRoot, BASE_FREEZE, validRoots, validProblems);
       assert.deepEqual(validProblems, []);
 
+      const closureFreeze: ExecutorFreezeConfig = {
+        mode: "entrypoint-closure",
+        exactFiles: [
+          "pnpm-lock.yaml",
+          "tools/check.cjs",
+          "tools/helper/package.json",
+          "tools/helper/entry.cjs",
+        ],
+        prefixes: [],
+        allowedBareImports: ["yaml"],
+        frozenPackageJsonScripts: ["check:preflight"],
+      };
+      const closureProblems: string[] = [];
+      const closureRoots = collectFrozenClosureRoots(canonicalRoot, closureFreeze, closureProblems);
+      checkTransitiveClosure(canonicalRoot, closureFreeze, closureRoots, closureProblems);
+      assert.deepEqual(closureProblems, []);
+
       writeFileSync(
         path.join(canonicalRoot, "tools/nonexistent-main/package.json"),
         JSON.stringify({ main: "../../src/does-not-exist.cjs" }),
-      );
-      writeFileSync(
-        path.join(canonicalRoot, "tools/exports-bad/package.json"),
-        JSON.stringify({ exports: { "./*": "./src/*.cjs" } }),
       );
       symlinkSync(
         path.join(canonicalRoot, "tools/helper/package.json"),
@@ -260,7 +272,6 @@ describe("package manifest and directory resolution", () => {
         path.join(canonicalRoot, "tools/check.cjs"),
         [
           'require("./nonexistent-main");',
-          'require("./exports-bad");',
           'require("./symlink-helper");',
           'require("./dir-manifest");',
           'require("./missing-helper");',
@@ -270,7 +281,6 @@ describe("package manifest and directory resolution", () => {
       const roots = collectFrozenClosureRoots(canonicalRoot, BASE_FREEZE, problems);
       checkTransitiveClosure(canonicalRoot, BASE_FREEZE, roots, problems);
       assert.ok(problems.some((item) => item.includes("references non-frozen path")));
-      assert.ok(problems.some((item) => item.includes("invalid exports target")));
       assert.ok(problems.some((item) => item.includes("symlink-helper/package.json")));
       assert.ok(problems.some((item) => item.includes("dir-manifest/package.json")));
       assert.ok(
