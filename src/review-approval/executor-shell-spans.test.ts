@@ -188,9 +188,17 @@ describe("scanBalancedSpan", () => {
     assert.equal(quotedPatternCommand.error, null);
     assert.deepEqual(subshellBodies(quotedPatternCommand.subshells), []);
 
+    const replaceQuote = scanWord('"${v//a/\'"\'}"', 0, stubParseEvents);
+    assert.equal(replaceQuote.error, null);
+    assert.deepEqual(subshellBodies(replaceQuote.subshells), []);
+
+    const replaceLiteral = scanWord("\"${v/a/'$(printf literal)'}\"", 0, stubParseEvents);
+    assert.equal(replaceLiteral.error, null);
+    assert.deepEqual(subshellBodies(replaceLiteral.subshells), []);
+
     const replacePatternAndBody = scanWord("\"${value//'/'/'$(printf 1)'}\"", 0, stubParseEvents);
     assert.equal(replacePatternAndBody.error, null);
-    assert.deepEqual(subshellBodies(replacePatternAndBody.subshells), ["printf 1"]);
+    assert.deepEqual(subshellBodies(replacePatternAndBody.subshells), []);
 
     const subscriptedPattern = scanWord('"${arr[$(printf 0)]#\'"\'}"', 0, stubParseEvents);
     assert.equal(subscriptedPattern.error, null);
@@ -252,6 +260,9 @@ describe("scanWord assignments, continuations, and quoting", () => {
     assert.equal(scanWord("hel\\\r\nlo", 0, stubParseEvents).value, "hello");
     assert.equal(scanWord('"hel\\\r\nlo"', 0, stubParseEvents).value, "hello");
     assert.equal(scanWord("hel\\\rlo", 0, stubParseEvents).value, "hel\rlo");
+    assert.match(scanWord("$[1 + 2]", 0, stubParseEvents).error ?? "", /Legacy arithmetic/);
+    assert.match(scanWord('"$[1 + 2]"', 0, stubParseEvents).error ?? "", /Legacy arithmetic/);
+    assert.match(scanWord("$\\\n[1 + 2]", 0, stubParseEvents).error ?? "", /Legacy arithmetic/);
     const backtickContinuation = scanWord("`echo hel\\\r\nlo`", 0, stubParseEvents);
     assert.equal(backtickContinuation.error, null);
     assert.deepEqual(subshellBodies(backtickContinuation.subshells), ["echo hello"]);

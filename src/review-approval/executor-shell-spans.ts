@@ -178,6 +178,7 @@ export function scanNestedExpansion(
   const next = source[first];
   if (next === '"')
     return doubleQuoted ? null : spanError('Locale quoting ($"...") is not supported', index);
+  if (next === "[") return spanError("Legacy arithmetic expansion $[...] is not supported", index);
   if (next === "{") return scanBalancedSpan(source, index, "brace", doubleQuoted, parse, first + 1);
   if (next !== "(") return null;
   const second = skipContinuations(source, first + 1);
@@ -188,7 +189,7 @@ export function scanNestedExpansion(
   return paren(first + 1, "Unclosed command substitution");
 }
 
-function detectBracePattern(source: string, contentStart: number, parse: ShellEventsParser) {
+function detectBracePatternStart(source: string, contentStart: number, parse: ShellEventsParser) {
   let cursor = skipContinuations(source, contentStart);
   const nextAfter = skipContinuations(source, cursor + 1);
   if (source[cursor] === "!" || (source[cursor] === "#" && source[nextAfter] !== "#"))
@@ -199,21 +200,14 @@ function detectBracePattern(source: string, contentStart: number, parse: ShellEv
     do cursor = skipContinuations(source, cursor + 1);
     while (body.test(source[cursor] ?? ""));
   } else if ("@*#?$!-".includes(head)) cursor = skipContinuations(source, cursor + 1);
-  else return null;
+  else return -1;
   if (source[cursor] === "[") {
     const bracket = scanBalancedSpan(source, cursor, "bracket", false, parse, cursor + 1);
-    if (!bracket || bracket.error) return null;
+    if (!bracket || bracket.error) return -1;
     cursor = skipContinuations(source, bracket.endIndex + 1);
   }
   const operator = source[cursor];
-  if (operator && "#%^,".includes(operator)) return ["pattern", cursor, cursor + 1] as const;
-  if (operator !== "/") return null;
-  const next = skipContinuations(source, cursor + 1);
-  return [
-    "replacePattern",
-    cursor,
-    "/#%".includes(source[next] ?? "") ? next + 1 : cursor + 1,
-  ] as const;
+  return operator && "#%^,/".includes(operator) ? cursor : -1;
 }
 
 export function scanBalancedSpan(
@@ -228,8 +222,8 @@ export function scanBalancedSpan(
   const inDouble = isBrace && outerDoubleQuoted;
   if (isBrace && " \t\n|".includes(source[skipContinuations(source, contentStart)] ?? "\n"))
     return spanError("Unsupported command-style braced parameter expansion", start);
-  const pattern = isBrace ? detectBracePattern(source, contentStart, parse) : null;
-  let phase: "none" | "pattern" | "replacePattern" = "none";
+  const patternStart = isBrace ? detectBracePatternStart(source, contentStart, parse) : -1;
+  let allowPatternQuotes = false;
   let hadDynamicExpansion = false;
   const subshells: ShellEvent[][] = [];
   const finish = (end: number) =>
@@ -244,16 +238,8 @@ export function scanBalancedSpan(
       if (character === "'") quote = null;
       continue;
     }
-    if (pattern && index === pattern[1]) phase = pattern[0];
-    else if (
-      pattern &&
-      phase === "replacePattern" &&
-      !quote &&
-      character === "/" &&
-      index >= pattern[2]
-    )
-      phase = "none";
-    const allowSingle = !inDouble || phase !== "none";
+    if (patternStart !== -1 && index === patternStart) allowPatternQuotes = true;
+    const allowSingle = !inDouble || allowPatternQuotes;
     const afterDollar = character === "$" ? skipContinuations(source, index + 1) : -1;
     if (character === "\\") {
       if (++index >= source.length)
