@@ -26,16 +26,19 @@ const NPM_WORKSPACE_FLAGS = words("--workspace -w");
 const NPM_RUN_SUBCOMMANDS = words("run run-script rum urn");
 const PNPM_RUN_SUBCOMMANDS = words("run run-script");
 const REJECTED_INTERCEPTED_FLAGS = words(
-  "--workspaces -ws --workspace-root --filter -F -r --recursive --script-shell --shell-mode -c --userconfig --globalconfig --pnpmfile",
+  "--workspaces -ws --workspace-root --filter -F --filter-prod -r --recursive " +
+    "--script-shell --shell-mode -c --userconfig --globalconfig --pnpmfile " +
+    "--npmrc-auth-file --env-file --no-ignore-scripts --allow-build " +
+    "--include-workspace-root --workspace-packages --lockfile-dir --ignore-workspace",
 );
 const NPM_SAFE_NON_DELEGATING_SUBCOMMANDS = words(
-  "ci clean-install install i pack publish audit ls list outdated why explain fund cache config prefix root whoami ping",
+  "ci clean-install install i pack publish audit ls list outdated why explain fund cache prefix root whoami ping",
 );
 const PNPM_FORBIDDEN_SUBCOMMANDS = words(
-  "add remove rm un unlink link ln update up upgrade rebuild rb patch patch-commit patch-remove env setup init import deploy server",
+  "add remove rm un unlink link ln update up upgrade rebuild rb patch patch-commit patch-remove config c set env setup init import deploy server",
 );
 const PNPM_SAFE_NON_DELEGATING_SUBCOMMANDS = words(
-  "install i pack publish fetch prune store cache list ls ll la outdated audit licenses why root bin doctor dedupe config get cat-index cat-file find-hash",
+  "install i pack publish fetch prune store cache list ls ll la outdated audit licenses why root bin doctor dedupe get cat-index cat-file find-hash",
 );
 
 const isDoubleDash = (token: ShellToken): boolean =>
@@ -98,8 +101,21 @@ function consumeFlag(
     return rejectFlag(result, `Unsupported dynamic package manager flag "${token.value}"`);
   }
   const { inlineValue } = splitFlag(token.value);
+  if (
+    isNpm &&
+    token.value.startsWith("-") &&
+    !token.value.startsWith("--") &&
+    token.value.length > 2
+  ) {
+    return rejectFlag(result, `Unsupported package manager flag "${token.value}"`);
+  }
   const flagName = resolveFlagName(token.value, isNpm);
-  if (REJECTED_INTERCEPTED_FLAGS.has(flagName) || (!isNpm && flagName === "-w")) {
+  if (
+    REJECTED_INTERCEPTED_FLAGS.has(flagName) ||
+    flagName === "--config" ||
+    flagName.startsWith("--config.") ||
+    (!isNpm && flagName === "-w")
+  ) {
     return rejectFlag(result, `Unsupported package manager flag "${flagName}"`);
   }
   if (DIRECTORY_FLAGS.has(flagName)) {
@@ -154,11 +170,14 @@ function parseRunSubcommand(
         'Package manager "run" subcommand is missing a script name',
       );
     }
+    if (!isNpm && (token.value.startsWith("/") || token.value.includes("\\"))) {
+      return fail(result, `Unsupported pnpm script selector '${token.value}'`);
+    }
     Object.assign(result, {
       delegatedScript: token.value,
       delegatedScriptHadDynamicExpansion: token.hadDynamicExpansion,
     });
-    return scanTrailingInterceptedFlags(tokens, index + 1, result, isNpm);
+    return isNpm ? scanTrailingInterceptedFlags(tokens, index + 1, result, true) : result;
   }
   return fail(
     Object.assign(result, { delegatedScript: "" }),
@@ -246,7 +265,9 @@ export function parsePackageManagerInvocation(
       });
       return scanTrailingInterceptedFlags(tokens, cursor + 1, result, true);
     }
-    if (NPM_SAFE_NON_DELEGATING_SUBCOMMANDS.has(subcommand)) return result;
+    if (NPM_SAFE_NON_DELEGATING_SUBCOMMANDS.has(subcommand)) {
+      return scanTrailingInterceptedFlags(tokens, cursor + 1, result, true);
+    }
     return fail(result, `Unsupported npm subcommand '${subcommand}'`);
   }
   if (PNPM_RUN_SUBCOMMANDS.has(subcommand)) {
@@ -259,8 +280,10 @@ export function parsePackageManagerInvocation(
   if (PNPM_FORBIDDEN_SUBCOMMANDS.has(subcommand)) {
     return fail(result, `Unsupported pnpm subcommand '${subcommand}'`);
   }
-  if (PNPM_SAFE_NON_DELEGATING_SUBCOMMANDS.has(subcommand)) return result;
-  if (subcommand.includes("/") || subcommand.includes("\\")) {
+  if (PNPM_SAFE_NON_DELEGATING_SUBCOMMANDS.has(subcommand)) {
+    return scanTrailingInterceptedFlags(tokens, cursor + 1, result, false);
+  }
+  if (subcommand.startsWith("/") || subcommand.includes("/") || subcommand.includes("\\")) {
     return fail(result, `Unsupported pnpm subcommand '${subcommand}'`);
   }
   const delegatedScript = subcommand === "t" || subcommand === "tst" ? "test" : subcommand;
@@ -269,5 +292,5 @@ export function parsePackageManagerInvocation(
     delegatedScriptHadDynamicExpansion: subcommandToken.hadDynamicExpansion,
     isShorthandInvocation: true,
   });
-  return scanTrailingInterceptedFlags(tokens, cursor + 1, result, false);
+  return result;
 }

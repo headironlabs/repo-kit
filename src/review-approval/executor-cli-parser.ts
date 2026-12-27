@@ -25,6 +25,7 @@ export interface ParsedNodeInvocation {
   readonly delegatedScriptHadDynamicExpansion: boolean;
   readonly preloadSpecifiers: readonly string[];
   readonly preloadTokenIndices: readonly number[];
+  readonly skippedFileTokenIndices: readonly number[];
   readonly localEntrypoints: readonly string[];
   readonly requiredFrozenFiles: readonly string[];
   readonly requiredFrozenPaths: readonly string[];
@@ -51,6 +52,18 @@ const SCRIPT_FILE_PATTERN =
   /^(?:\.\.?\/)?[A-Za-z0-9._/-]+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|sh|bash|zsh|py|rb)$/;
 const MODULE_EXTENSION = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
 const MAX_INLINE_SHELL_DEPTH = 16;
+const ALLOWED_UNKNOWN_EQUALS_FLAGS = new Set(["--max-old-space-size"]);
+const NON_EMPTY_VALUE_FLAGS = new Set([
+  ...nodeFlags.NODE_PRELOAD_FLAGS,
+  "--env-file",
+  "--env-file-if-exists",
+  "--test-reporter",
+  "--test-reporter-destination",
+  "--bench-reporter",
+  "--bench-reporter-destination",
+  "--test-global-setup",
+  "--openssl-config",
+]);
 
 const isRelativeLocal = (value: string): boolean =>
   value.startsWith("./") || value.startsWith("../");
@@ -60,6 +73,7 @@ const isStdinToken = (token: ShellToken): boolean =>
   token.value === "-" && !token.hadDynamicExpansion;
 const isLocalTarget = (target: string, allowBare: boolean): boolean =>
   Boolean(target) &&
+  !target.startsWith("-") &&
   !/^(?:\/|node:)/.test(target) &&
   !target.includes("://") &&
   !/[$*?[\]]/.test(target) &&
@@ -82,6 +96,7 @@ function recordValueFlag(
       code: token.value,
       hadDynamicExpansion: token.hadDynamicExpansion,
     });
+    result.skippedFileTokenIndices.push(valueIndex);
   } else if (
     nodeFlags.NODE_PRELOAD_FLAGS.has(flagName) ||
     (flagName === "--test-reporter" && !nodeFlags.NODE_BUILTIN_TEST_REPORTERS.has(token.value)) ||
@@ -104,16 +119,23 @@ function consumeNodeFlag(
   if (token.hadDynamicExpansion) {
     return stopNode(result, `Unsupported dynamic Node flag "${token.value}"`);
   }
-  const { name: flagName, inlineValue } = splitFlag(token.value);
+  const { name: rawFlagName, inlineValue } = splitFlag(token.value);
+  const flagName = rawFlagName.startsWith("--")
+    ? `--${rawFlagName.slice(2).replaceAll("_", "-")}`
+    : rawFlagName;
   if (flagName === "--run") {
-    const parsed = readFlagValue(tokens, index, "--run");
+    if (result.delegatedScript !== null) {
+      return stopNode(result, 'Repeated Node "--run" flag is not supported');
+    }
+    const parsed = readFlagValue(tokens, index, rawFlagName);
     if ("error" in parsed) return stopNode(result, parsed.error);
     Object.assign(result, {
       delegatedScript: parsed.token.value,
       delegatedScriptHadDynamicExpansion: parsed.token.hadDynamicExpansion,
     });
+    result.skippedFileTokenIndices.push(inlineValue === null ? parsed.nextIndex - 1 : index);
     return parsed.token.value
-      ? null
+      ? parsed.nextIndex
       : stopNode(result, 'Node "--run" flag is missing a script name');
   }
   if (
@@ -137,12 +159,15 @@ function consumeNodeFlag(
     nodeFlags.NODE_PRELOAD_FLAGS.has(flagName) ||
     nodeFlags.NODE_VALUE_FLAGS.has(flagName);
   if (!takesValue) {
-    if (inlineValue !== null && flagName.startsWith("--")) return index + 1;
-    result.unrecognizedFlag = flagName;
+    if (inlineValue !== null && ALLOWED_UNKNOWN_EQUALS_FLAGS.has(flagName)) return index + 1;
+    result.unrecognizedFlag = rawFlagName;
     return null;
   }
-  const parsed = readFlagValue(tokens, index, flagName);
+  const parsed = readFlagValue(tokens, index, rawFlagName);
   if ("error" in parsed) return stopNode(result, parsed.error);
+  if (NON_EMPTY_VALUE_FLAGS.has(flagName) && !parsed.token.value) {
+    return stopNode(result, `Node flag "${flagName}" requires a non-empty value`);
+  }
   recordValueFlag(
     result,
     flagName,
@@ -162,6 +187,7 @@ export function parseNodeInvocation(tokens: readonly ShellToken[]): ParsedNodeIn
     delegatedScriptHadDynamicExpansion: false,
     preloadSpecifiers: [],
     preloadTokenIndices: [],
+    skippedFileTokenIndices: [],
     localEntrypoints: [],
     requiredFrozenFiles: [],
     requiredFrozenPaths: [],
@@ -177,10 +203,6 @@ export function parseNodeInvocation(tokens: readonly ShellToken[]): ParsedNodeIn
     unrecognizedFlag: null,
     unsupportedReason: null,
   };
-  if (tokens[1] && !tokens[1].hadDynamicExpansion && tokens[1].value === "inspect") {
-    stopNode(result, 'Node debugger subcommand "inspect" is not supported');
-    return result;
-  }
   let afterSeparator = false;
   for (let index = 1; index < tokens.length;) {
     const token = tokens[index]!;
@@ -207,7 +229,11 @@ export function parseNodeInvocation(tokens: readonly ShellToken[]): ParsedNodeIn
       continue;
     } else if (result.isTestOrBenchMode) result.testTargets.push(token.value);
     else {
-      if (result.inlineEvaluationEntries.length === 0) {
+      if (result.inlineEvaluationEntries.length === 0 && result.delegatedScript === null) {
+        if (!afterSeparator && !token.hadDynamicExpansion && token.value === "inspect") {
+          stopNode(result, 'Node debugger subcommand "inspect" is not supported');
+          return result;
+        }
         Object.assign(result, { entrypoint: token.value, entrypointTokenIndex: index });
       }
       break;
@@ -284,8 +310,11 @@ export function extractScriptFileReferences(
 ): string[] {
   const references: string[] = [];
   walkSegments(command, (tokens) => {
-    const preloadIndices = new Set(parseNodeInvocation(tokens)?.preloadTokenIndices ?? []);
+    const parsedNode = parseNodeInvocation(tokens);
+    const preloadIndices = new Set(parsedNode?.preloadTokenIndices ?? []);
+    const skippedIndices = new Set(parsedNode?.skippedFileTokenIndices ?? []);
     tokens.forEach((token, index) => {
+      if (skippedIndices.has(index)) return;
       const candidate = token.value.includes("=")
         ? (splitFlag(token.value).inlineValue ?? "")
         : token.value;

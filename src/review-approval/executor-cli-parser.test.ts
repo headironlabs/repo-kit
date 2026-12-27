@@ -64,12 +64,22 @@ describe("parseNodeInvocation flags and entrypoints", () => {
       [["node", "--config-file", "node.config.json", "a.mjs"], /--config-file/],
       [["node", "--test=true", "a.test.ts"], /does not accept a value/],
       [["node", "inspect", "app.mjs"], /inspect/],
+      [["node", "--no-warnings", "inspect", "--port=0", "ok.mjs"], /inspect/],
+      [["node", "--import", "", "ok.mjs"], /non-empty value/],
+      [["node", "--import=", "ok.mjs"], /non-empty value/],
+      [["node", "--env-file=", "ok.mjs"], /non-empty value/],
+      [["node", "--env-file-if-exists", "", "ok.mjs"], /non-empty value/],
+      [["node", "--test-reporter=", "--test", "a.test.mjs"], /non-empty value/],
+      [["node", "--test-reporter-destination=", "--test", "a.test.mjs"], /non-empty value/],
       [["node", "-"], /stdin/],
       [["node", "--", "-"], /stdin/],
       [["node", "--test", "--", "-"], /stdin/],
       [["node", "--test", "a.test.ts", "-"], /stdin/],
       [["node", "--run", ""], /missing a script name/],
       [["node", "--run="], /missing a script name/],
+      [["node", "--run", "one", "--run", "two"], /Repeated Node "--run"/],
+      [["node", "--run=one", "--run=two"], /Repeated Node "--run"/],
+      [["node", "--run", "one", "--run=two"], /Repeated Node "--run"/],
     ];
     for (const [tokens, pattern] of cases) {
       const parsed = parseNodeInvocation(tokens.map(bare));
@@ -88,6 +98,10 @@ describe("parseNodeInvocation flags and entrypoints", () => {
       "--custom-switch",
     );
     assert.equal(parseNodeInvocation(["node", "-Z=1", "a.mjs"].map(bare))?.unrecognizedFlag, "-Z");
+    assert.equal(
+      parseNodeInvocation(["node", "--foo=bar", "ok.mjs"].map(bare))?.unrecognizedFlag,
+      "--foo",
+    );
 
     const memoryFlag = parseNodeInvocation(
       ["node", "--max-old-space-size=4096", "tools/check.mjs"].map(bare),
@@ -128,12 +142,30 @@ describe("parseNodeInvocation test, bench, and reporter modes", () => {
     assert.deepEqual(benchParsed?.testTargets, ["benches/a.bench.ts", "benches/b.bench.ts"]);
 
     const runParsed = parseNodeInvocation(
-      ["node", "--run", "check:docs", "--require", "./ignored.cjs"].map(bare),
+      ["node", "--run", "check:docs", "--import", "./hook.mjs"].map(bare),
     );
     assert.equal(runParsed?.delegatedScript, "check:docs");
-    assert.deepEqual(runParsed?.preloadSpecifiers, []);
+    assert.deepEqual(runParsed?.preloadSpecifiers, ["./hook.mjs"]);
     assert.equal(runParsed?.entrypoint, null);
     assert.equal(runParsed?.unsupportedReason, null);
+
+    const runWithSeparator = parseNodeInvocation(
+      ["node", "--run", "one", "--", "--run", "two"].map(bare),
+    );
+    assert.equal(runWithSeparator?.delegatedScript, "one");
+    assert.equal(runWithSeparator?.unsupportedReason, null);
+
+    const runWithPositional = parseNodeInvocation(
+      ["node", "--run", "one", "posArg", "--run", "two"].map(bare),
+    );
+    assert.equal(runWithPositional?.delegatedScript, "one");
+    assert.equal(runWithPositional?.entrypoint, null);
+    assert.equal(runWithPositional?.unsupportedReason, null);
+
+    assert.equal(
+      parseNodeInvocation(["node", "--run", "one", "--bad-node-flag"].map(bare))?.unrecognizedFlag,
+      "--bad-node-flag",
+    );
     assert.equal(parseNodeInvocation(["node", "--version"].map(bare))?.isInfoOnly, true);
   });
 
@@ -164,7 +196,9 @@ describe("parseNodeInvocation test, bench, and reporter modes", () => {
       assert.deepEqual(parsed?.preloadTokenIndices, [3]);
     }
   });
+});
 
+describe("parseNodeInvocation inline evaluation and underscore flags", () => {
   it("handles inline eval flags before positionals and stops at argv[1] including '-'", () => {
     const parsed = parseNodeInvocation([
       ...[
@@ -204,6 +238,33 @@ describe("parseNodeInvocation test, bench, and reporter modes", () => {
     const flagAfterEval = parseNodeInvocation(["node", "-e", "1", "--title=check"].map(bare));
     assert.equal(flagAfterEval?.unsupportedReason, null);
     assert.equal(flagAfterEval?.inlineEvaluationEntries.length, 1);
+
+    const underscoreLoader = parseNodeInvocation(
+      ["node", "--experimental_loader=./my_loader.mjs", "check.mjs"].map(bare),
+    );
+    assert.equal(underscoreLoader?.unsupportedReason, null);
+    assert.deepEqual(underscoreLoader?.preloadSpecifiers, ["./my_loader.mjs"]);
+    assert.equal(underscoreLoader?.entrypoint, "check.mjs");
+
+    const underscoreFlags = parseNodeInvocation(
+      [
+        "node",
+        "--env_file=.env_ci",
+        "--input_type=module",
+        "--inspect_brk=0",
+        "--test_reporter=spec",
+        "--test",
+        "a.test.mjs",
+      ].map(bare),
+    );
+    assert.equal(underscoreFlags?.unsupportedReason, null);
+    assert.deepEqual(underscoreFlags?.requiredFrozenFiles, [".env_ci"]);
+    assert.deepEqual(underscoreFlags?.preloadSpecifiers, []);
+    assert.equal(underscoreFlags?.isTestMode, true);
+    assert.equal(
+      parseNodeInvocation(["node", "--_run", "one"].map(bare))?.unrecognizedFlag,
+      "--_run",
+    );
     assert.equal(parseNodeInvocation(["bash", "script.sh"].map(bare)), null);
   });
 });
@@ -262,6 +323,15 @@ describe("command extraction helpers and re-exports", () => {
     assert.deepEqual(extractNodeScriptInvocations("node --test src/a.test.ts src/b.test.ts"), [
       "src/a.test.ts",
       "src/b.test.ts",
+    ]);
+    assert.deepEqual(extractNodeScriptInvocations("node --test t.test.mjs --import ./evil.mjs"), [
+      "t.test.mjs",
+      "evil.mjs",
+    ]);
+    assert.deepEqual(extractScriptFileReferences("node --run check.mjs"), []);
+    assert.deepEqual(extractScriptFileReferences('node -e "check.mjs"'), []);
+    assert.deepEqual(extractScriptFileReferences("node --run=check.mjs tools/real.mjs"), [
+      "tools/real.mjs",
     ]);
   });
 });
