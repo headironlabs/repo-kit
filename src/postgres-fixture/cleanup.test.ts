@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -99,6 +100,11 @@ describe("postgres fixture stale cleanup and pid validation", () => {
       for (const kept of [liveDir, postmasterDir, corruptPidDir, freshOwnerDir, badDir, nullDir]) {
         assert.equal(existsSync(kept), true);
       }
+
+      const groupWritableBase = join(base, "writable-base");
+      mkdirSync(groupWritableBase);
+      chmodSync(groupWritableBase, 0o775);
+      assert.throws(() => cleanupStaleFixtureDirs(groupWritableBase), /without group\/world write/);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }

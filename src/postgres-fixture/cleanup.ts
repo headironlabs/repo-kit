@@ -7,7 +7,6 @@ import {
   readSync,
   realpathSync,
   rmSync,
-  statSync,
   openSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,6 +16,7 @@ import {
   DEFAULT_FIXTURE_OWNER_MARKER,
   DEFAULT_STALE_AGE_MS,
   FIXTURE_OWNER_FILE,
+  assertTrustedDirectoryChain,
   validateFixtureDirPrefix,
   validateOwnerMarker,
   type OwnerRecord,
@@ -65,7 +65,10 @@ export function readOwnedRegularText(
   }
   let fd: number;
   try {
-    fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    fd = openSync(
+      filePath,
+      constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0),
+    );
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT") return { kind: "absent" };
@@ -152,9 +155,7 @@ export function cleanupStaleFixtureDirs(
     throw new Error(`maxAgeMs must be a non-negative finite number, got ${maxAgeMs}`);
   }
   const canonicalBase = realpathSync(resolve(baseDir));
-  if (!statSync(canonicalBase).isDirectory()) {
-    throw new Error(`Fixture baseDir is not a directory: "${canonicalBase}"`);
-  }
+  assertTrustedDirectoryChain(canonicalBase, uid, "Fixture baseDir", true);
   const nowMs = Date.now();
   const removed: string[] = [];
   const skipped: string[] = [];

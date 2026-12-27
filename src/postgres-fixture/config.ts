@@ -1,5 +1,16 @@
 import { spawnSync } from "node:child_process";
-import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
+import {
+  accessSync,
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 
@@ -275,45 +286,116 @@ function assertSafeDirectoryPath(value: string, label: string): void {
   }
 }
 
-function resolveExecutable(binDir: string, program: PostgresProgram): string {
+const MAX_LIB_DIR_ENTRIES = 2048;
+
+export function isTrustedPosixOwnershipAndMode(
+  stat: { readonly uid: number; readonly mode: number },
+  currentUid: number,
+  allowStickyRootAncestor = false,
+): boolean {
+  const trustedOwner = stat.uid === 0 || stat.uid === currentUid;
+  if (!trustedOwner) return false;
+  if ((stat.mode & 0o022) === 0) return true;
+  return allowStickyRootAncestor && stat.uid === 0 && (stat.mode & 0o1000) !== 0;
+}
+
+export function assertTrustedDirectoryChain(
+  canonicalDir: string,
+  currentUid: number,
+  label: string,
+  allowStickyRootLeaf = false,
+): void {
+  let cursor = canonicalDir;
+  while (true) {
+    const info = lstatSync(cursor);
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw new Error(`${label} chain contains non-directory or symlink: "${cursor}"`);
+    }
+    const allowStickyRoot = allowStickyRootLeaf || cursor !== canonicalDir;
+    if (!isTrustedPosixOwnershipAndMode(info, currentUid, allowStickyRoot)) {
+      throw new Error(
+        `${label} must be owned by root or current uid without group/world write: "${cursor}"`,
+      );
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+}
+
+function assertTrustedLibDir(resolvedLib: string, currentUid: number): void {
+  assertTrustedDirectoryChain(resolvedLib, currentUid, "PostgreSQL lib directory");
+  const entries = readdirSync(resolvedLib);
+  if (entries.length > MAX_LIB_DIR_ENTRIES) {
+    throw new Error(
+      `PostgreSQL lib directory exceeds entry limit (${MAX_LIB_DIR_ENTRIES}): "${resolvedLib}"`,
+    );
+  }
+  for (const entry of entries) {
+    const entryPath = join(resolvedLib, entry);
+    const linkInfo = lstatSync(entryPath);
+    if (linkInfo.uid !== 0 && linkInfo.uid !== currentUid) {
+      throw new Error(`PostgreSQL lib entry must be owned by root or current uid: "${entryPath}"`);
+    }
+    if (!linkInfo.isSymbolicLink()) {
+      if ((linkInfo.mode & 0o022) !== 0) {
+        throw new Error(`PostgreSQL lib entry must not be group/world-writable: "${entryPath}"`);
+      }
+      continue;
+    }
+    const targetPath = realpathSync(entryPath);
+    const targetInfo = statSync(targetPath);
+    if (!isTrustedPosixOwnershipAndMode(targetInfo, currentUid, false)) {
+      throw new Error(`PostgreSQL lib symlink target is not safely owned/moded: "${targetPath}"`);
+    }
+    assertTrustedDirectoryChain(dirname(targetPath), currentUid, "PostgreSQL lib target directory");
+  }
+}
+
+function resolveExecutable(binDir: string, program: PostgresProgram, currentUid: number): string {
   const realPath = realpathSync(join(binDir, program));
-  const info = statSync(realPath);
-  if (!info.isFile() || (info.mode & 0o002) !== 0) {
-    throw new Error(`PostgreSQL executable must be a non-world-writable regular file: ${realPath}`);
+  assertTrustedDirectoryChain(dirname(realPath), currentUid, `PostgreSQL ${program} directory`);
+  const fileDescriptor = openSync(
+    realPath,
+    constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0),
+  );
+  try {
+    const info = fstatSync(fileDescriptor);
+    if (!info.isFile() || !isTrustedPosixOwnershipAndMode(info, currentUid, false)) {
+      throw new Error(
+        `PostgreSQL executable must be a trusted regular file without group/world write: ${realPath}`,
+      );
+    }
+  } finally {
+    closeSync(fileDescriptor);
   }
   accessSync(realPath, constants.R_OK | constants.X_OK);
   return realPath;
 }
 
 function inspectBinDir(rawBinDir: string, majorVersion: number): PostgresBinaries {
+  const currentUid = process.getuid?.();
+  if (currentUid === undefined) throw new Error("PostgreSQL binary validation requires POSIX uid");
   assertSafeDirectoryPath(rawBinDir, "PostgreSQL bin directory");
   if (!isAbsolute(rawBinDir)) {
     throw new Error(`PostgreSQL bin directory must be an absolute path: "${rawBinDir}"`);
   }
   const binDir = realpathSync(rawBinDir);
   assertSafeDirectoryPath(binDir, "PostgreSQL bin directory");
-  const binStat = statSync(binDir);
-  if (!binStat.isDirectory() || (binStat.mode & 0o002) !== 0) {
-    throw new Error(`PostgreSQL bin directory must be a non-world-writable directory: "${binDir}"`);
-  }
+  assertTrustedDirectoryChain(binDir, currentUid, "PostgreSQL bin directory");
   const siblingLib = join(dirname(binDir), "lib");
   let libDir: string | null = null;
   if (existsSync(siblingLib) && statSync(siblingLib).isDirectory()) {
     const resolvedLib = realpathSync(siblingLib);
     assertSafeDirectoryPath(resolvedLib, "PostgreSQL lib directory");
-    const libStat = statSync(resolvedLib);
-    if (!libStat.isDirectory() || (libStat.mode & 0o002) !== 0) {
-      throw new Error(
-        `PostgreSQL lib directory must be a non-world-writable directory: "${resolvedLib}"`,
-      );
-    }
+    assertTrustedLibDir(resolvedLib, currentUid);
     libDir = resolvedLib;
   }
   const executables = {} as Record<PostgresProgram, string>;
   let detectedVersion: string | null = null;
   const versionEnv = buildSanitizedEnvironment({ binDir, libDir }, tmpdir(), tmpdir());
   for (const program of REQUIRED_POSTGRES_PROGRAMS) {
-    const executable = resolveExecutable(binDir, program);
+    const executable = resolveExecutable(binDir, program, currentUid);
     const result = spawnSync(executable, ["--version"], {
       env: versionEnv,
       encoding: "utf8",
