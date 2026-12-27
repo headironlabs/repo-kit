@@ -37,7 +37,10 @@ export function toPosixRelative(repositoryRoot: string, absolutePath: string): s
 
 export function isInsideCanonicalRoot(canonicalRoot: string, candidatePath: string): boolean {
   const relative = path.relative(canonicalRoot, candidatePath);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return (
+    relative === "" ||
+    (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+  );
 }
 
 export function verifyCanonicalRoot(canonicalRoot: string, problems: string[]): boolean {

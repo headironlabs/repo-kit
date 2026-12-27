@@ -8,6 +8,7 @@ import {
   checkTransitiveClosure,
   collectFrozenClosureRoots,
   extractModuleSpecifiers,
+  isInsideCanonicalRoot,
 } from "./executor-validator.ts";
 
 const BASE_FREEZE: ExecutorFreezeConfig = {
@@ -212,6 +213,15 @@ describe("canonical executor module closure", () => {
         symlinkProblems,
       );
       assert.ok(symlinkProblems.some((item) => item.includes("symbolic link")));
+      assert.equal(
+        isInsideCanonicalRoot(canonicalRoot, path.join(canonicalRoot, "..helpers", "check.ts")),
+        true,
+      );
+      assert.equal(isInsideCanonicalRoot(canonicalRoot, path.dirname(canonicalRoot)), false);
+      assert.equal(
+        isInsideCanonicalRoot(canonicalRoot, path.join(path.dirname(canonicalRoot), "outside.ts")),
+        false,
+      );
     });
   });
 });
