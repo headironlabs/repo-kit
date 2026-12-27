@@ -18,7 +18,10 @@ const BOT_LOGIN = "sample-approver[bot]";
 const SECRET_TOKEN = "ghs_test_secret_installation_token_999";
 const READ_TOKEN = "ghs_test_read_snapshot_token_111";
 
-function makeConfig(displayName?: string): Readonly<RepoKitConfig> {
+function makeConfig(
+  displayName?: string,
+  freezeMode: "directory-lock" | "entrypoint-closure" = "directory-lock",
+): Readonly<RepoKitConfig> {
   return defineRepoKitConfig({
     identity: {
       repository: "acme/ledger",
@@ -45,7 +48,7 @@ function makeConfig(displayName?: string): Readonly<RepoKitConfig> {
         trustedWorkflows: [{ path: ".github/workflows/ci.yml", workflowId: 20 }],
       },
       executorFreeze: {
-        mode: "directory-lock",
+        mode: freezeMode,
         exactFiles: ["pnpm-lock.yaml"],
         prefixes: [".github/"],
         allowedBareImports: [],
@@ -383,6 +386,20 @@ describe("runReviewApprovalWorkflow approve mode", () => {
     await assert.rejects(
       () => runWorkflow("verify", baseState(), undefined, null, ""),
       /Read-capable/,
+    );
+    await assert.rejects(
+      () =>
+        runReviewApprovalWorkflow({
+          config: makeConfig(undefined, "entrypoint-closure"),
+          mode: "approve",
+          pullRequestNumber: 7,
+          confirmedHead: HEAD_SHA,
+          readToken: READ_TOKEN,
+          clientId: "Iv1.sample",
+          privateKey: PRIVATE_KEY_PEM,
+          fetchImplementation: createMockFetch(baseState()),
+        }),
+      /entrypoint-closure/,
     );
 
     const merged = baseState();

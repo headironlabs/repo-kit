@@ -270,6 +270,11 @@ export async function runApprovePullRequest(
   if (!appConfig || !reviewConfig || !workflowFile) {
     throw new Error("Configuration requires identity.app, reviewApproval, and workflowFile");
   }
+  if (reviewConfig.executorFreeze.mode === "entrypoint-closure") {
+    throw new Error(
+      'executorFreeze.mode "entrypoint-closure" requires transitive closure validation',
+    );
+  }
   const prNumber = parsePullRequestNumber(String(options.pullRequestNumber));
   const timeoutSeconds = options.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS;
   const intervalSeconds = options.intervalSeconds ?? DEFAULT_INTERVAL_SECONDS;

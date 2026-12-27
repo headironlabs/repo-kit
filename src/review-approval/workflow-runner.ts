@@ -160,6 +160,11 @@ async function evaluateLivePullRequest(
 ): Promise<EligibilityOutcome> {
   const repo = config.identity.repository;
   const policy = config.reviewApproval!.executorFreeze;
+  if (!admitExecutor && policy.mode === "entrypoint-closure") {
+    throw new Error(
+      'executorFreeze.mode "entrypoint-closure" requires transitive closure validation',
+    );
+  }
   const [branch, threads, latestBaseChangeAt, checkRuns, workflowRuns, files] = await Promise.all([
     fetchBranchPolicy(repo, pr.baseRef, opts),
     fetchReviewThreads(repo, prNumber, opts),
@@ -309,6 +314,14 @@ export async function runReviewApprovalWorkflow(
   }
   if (options.mode === "approve" && !options.confirmedHead) {
     throw new Error("Approve mode requires an explicit confirmedHead SHA");
+  }
+  if (
+    options.admitExecutor !== true &&
+    options.config.reviewApproval.executorFreeze.mode === "entrypoint-closure"
+  ) {
+    throw new Error(
+      'executorFreeze.mode "entrypoint-closure" requires transitive closure validation',
+    );
   }
   const source = options.environment ?? process.env;
   const readToken =
