@@ -38,6 +38,10 @@
     "./postgres-fixture": {
       "types": "./dist/postgres-fixture/index.d.ts",
       "import": "./dist/postgres-fixture/index.js"
+    },
+    "./review-approval": {
+      "types": "./dist/review-approval/index.d.ts",
+      "import": "./dist/review-approval/index.js"
     }
   },
   "bin": {
