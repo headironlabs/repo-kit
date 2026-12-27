@@ -176,6 +176,12 @@ describe("executor-shell nested substitutions and quoting", () => {
     assert.equal(segment.tokens[9]?.value, "before\x7f");
     assert.equal(segment.tokens[10]?.value, "before\\c");
     assert.equal(segment.tokens[11]?.hadDynamicExpansion, true);
+
+    const largeLiteral = "a".repeat(200_000);
+    const largeEvents = tokenizeShellEvents(`echo $'${largeLiteral}\\nend'`);
+    assertBalancedSubshells(largeEvents);
+    const largeSegment = largeEvents.find((event) => event.kind === "segment");
+    assert.equal(largeSegment?.tokens[1]?.value, `${largeLiteral}\nend`);
   });
 
   it("marks named-user, stack, and assignment-colon tilde expansions as dynamic", () => {

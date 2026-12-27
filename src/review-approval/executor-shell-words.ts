@@ -99,13 +99,16 @@ export function recordSyntaxError(context: WalkContext, message: string): void {
   });
 }
 
+function appendUtf8(target: number[], text: string): void {
+  for (const byte of textEncoder.encode(text)) target.push(byte);
+}
+
 export function decodeAnsiC(sourceText: string): string {
   const bytes: number[] = [];
   let cursor = 0;
   for (const match of sourceText.matchAll(ANSI_ESCAPE_PATTERN)) {
     const matchIndex = match.index ?? 0;
-    if (matchIndex > cursor)
-      bytes.push(...textEncoder.encode(sourceText.slice(cursor, matchIndex)));
+    if (matchIndex > cursor) appendUtf8(bytes, sourceText.slice(cursor, matchIndex));
     const escapeSequence = match[1]!;
     const leadCharacter = escapeSequence[0]!;
     if (ANSI_ESCAPE_CODES.has(escapeSequence)) {
@@ -114,19 +117,17 @@ export function decodeAnsiC(sourceText: string): string {
       bytes.push(Number.parseInt(escapeSequence.slice(1), 16));
     } else if ((leadCharacter === "u" || leadCharacter === "U") && escapeSequence.length > 1) {
       const codePoint = Number.parseInt(escapeSequence.slice(1), 16);
-      bytes.push(
-        ...textEncoder.encode(codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : "\uFFFD"),
-      );
+      appendUtf8(bytes, codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : "\uFFFD");
     } else if (leadCharacter >= "0" && leadCharacter <= "7") {
       bytes.push(Number.parseInt(escapeSequence, 8) & 0xff);
     } else if (leadCharacter === "c" && escapeSequence.length === 2) {
       bytes.push(escapeSequence[1] === "?" ? 0x7f : escapeSequence.charCodeAt(1) & 0x1f);
     } else {
-      bytes.push(...textEncoder.encode(`\\${escapeSequence}`));
+      appendUtf8(bytes, `\\${escapeSequence}`);
     }
     cursor = matchIndex + match[0].length;
   }
-  if (cursor < sourceText.length) bytes.push(...textEncoder.encode(sourceText.slice(cursor)));
+  if (cursor < sourceText.length) appendUtf8(bytes, sourceText.slice(cursor));
   const nulIndex = bytes.indexOf(0);
   return textDecoder.decode(Uint8Array.from(nulIndex >= 0 ? bytes.slice(0, nulIndex) : bytes));
 }

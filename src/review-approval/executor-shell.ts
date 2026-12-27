@@ -363,7 +363,7 @@ function walkStatement(statement: SyntaxNode, context: WalkContext): void {
     );
     if (isDeclaration || tokens.length > 0 || stdinRedirect)
       context.events.push({ kind: "segment", tokens, stdinRedirect });
-    context.events.push(...deferredEvents);
+    for (const deferredEvent of deferredEvents) context.events.push(deferredEvent);
   } else {
     if (command && statement.Negated === true)
       context.events.push({ kind: "segment", tokens: [bareToken("!")], stdinRedirect: false });
