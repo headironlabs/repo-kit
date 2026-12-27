@@ -49,7 +49,7 @@ function requireObject(value: unknown, label: string): Record<string, unknown> {
   return object;
 }
 
-function normalizeOrigin(rawUrl?: string): URL {
+function normalizeOrigin(rawUrl?: string): { readonly url: URL; readonly basePath: string } {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl ?? DEFAULT_GITHUB_API_BASE_URL);
@@ -60,7 +60,26 @@ function normalizeOrigin(rawUrl?: string): URL {
   if (parsed.search || parsed.hash || parsed.username || parsed.password) {
     throw new Error("GitHub API base URL must not include credentials, query, or fragment");
   }
-  return parsed;
+  return { url: parsed, basePath: parsed.pathname.replace(/\/+$/, "") };
+}
+
+function resolveRequestUrl(path: string, rawBaseUrl?: string): URL {
+  if (!path.startsWith("/") || path.startsWith("//")) {
+    throw new Error("GitHub API request path must be a single-slash relative path");
+  }
+  const { url: base, basePath } = normalizeOrigin(rawBaseUrl);
+  const hasBasePrefix =
+    !basePath ||
+    path === basePath ||
+    path.startsWith(`${basePath}/`) ||
+    path.startsWith(`${basePath}?`);
+  const requestUrl = new URL(hasBasePrefix ? path : `${basePath}${path}`, base.origin);
+  const withinBasePath =
+    !basePath || requestUrl.pathname === basePath || requestUrl.pathname.startsWith(`${basePath}/`);
+  if (requestUrl.origin !== base.origin || !withinBasePath) {
+    throw new Error("Request escaped configured API base URL");
+  }
+  return requestUrl;
 }
 
 function redactToken(text: string, token: string): string {
@@ -73,7 +92,7 @@ export function parseNextLinkPath(
   expectedOrigin = DEFAULT_GITHUB_API_BASE_URL,
 ): string | null {
   if (!linkHeader?.trim()) return null;
-  const expected = normalizeOrigin(expectedOrigin);
+  const { url: expected, basePath } = normalizeOrigin(expectedOrigin);
   let nextPath: string | null = null;
   for (const part of linkHeader.split(",")) {
     const match = part.match(/^\s*<([^>]+)>\s*;\s*([^]*)$/);
@@ -85,9 +104,12 @@ export function parseNextLinkPath(
     } catch {
       throw new Error("Invalid GitHub Link pagination URL");
     }
+    const withinBasePath =
+      !basePath || parsed.pathname === basePath || parsed.pathname.startsWith(`${basePath}/`);
     if (
       parsed.protocol !== "https:" ||
       parsed.origin !== expected.origin ||
+      !withinBasePath ||
       parsed.username ||
       parsed.password
     ) {
@@ -103,12 +125,7 @@ export async function githubRequest(
   path: string,
   options: GitHubRequestOptions,
 ): Promise<Response> {
-  if (!path.startsWith("/") || path.startsWith("//")) {
-    throw new Error("GitHub API request path must be a single-slash relative path");
-  }
-  const base = normalizeOrigin(options.apiBaseUrl);
-  const requestUrl = new URL(path, base.origin);
-  if (requestUrl.origin !== base.origin) throw new Error("Request escaped configured origin");
+  const requestUrl = resolveRequestUrl(path, options.apiBaseUrl);
   const method = options.method ?? "GET";
   const timeout = options.timeoutMilliseconds ?? 30_000;
   if (!Number.isSafeInteger(timeout) || timeout <= 0) throw new Error("Invalid request timeout");
@@ -199,7 +216,7 @@ export async function paginateRestArray<TItem>(
   options: GitHubRequestOptions & PaginateOptions & { readonly arrayKey?: string },
 ): Promise<{ readonly items: TItem[]; readonly truncated: boolean }> {
   const maxPages = options.maxPages ?? 50;
-  const origin = normalizeOrigin(options.apiBaseUrl).origin;
+  const expectedBase = options.apiBaseUrl ?? DEFAULT_GITHUB_API_BASE_URL;
   const items: TItem[] = [];
   let path: string | null = initialPath;
   let total: number | null = null;
@@ -214,7 +231,7 @@ export async function paginateRestArray<TItem>(
       total = asObject(payload)!.total_count as number;
     }
     items.push(...(list as TItem[]));
-    path = parseNextLinkPath(response.headers.get("link"), origin);
+    path = parseNextLinkPath(response.headers.get("link"), expectedBase);
   }
   if (path === null && total !== null && items.length < total) {
     throw new Error(`Truncated "${options.arrayKey}" (${items.length}/${total})`);

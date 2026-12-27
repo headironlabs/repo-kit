@@ -1,5 +1,4 @@
-import type { ExecutorFreezeConfig } from "../config.ts";
-import { isFrozenExecutorPath, type PackageJsonDiffInput } from "./executor-policy.ts";
+import type { PackageJsonDiffInput } from "./executor-policy.ts";
 import * as gh from "./github-client.ts";
 import {
   isUneditedComment,
@@ -338,39 +337,102 @@ export async function fetchProviderEvidence(
   };
 }
 
+interface TreeEntry {
+  readonly mode: string | null;
+  readonly type: string | null;
+  readonly sha: string | null;
+}
+type TreeCache = Map<string, Promise<Map<string, TreeEntry> | null>>;
+
+function loadTree(
+  repository: string,
+  treeRef: string,
+  options: Options,
+  cache: TreeCache,
+): Promise<Map<string, TreeEntry> | null> {
+  const existing = cache.get(treeRef);
+  if (existing) return existing;
+  const pending = (async (): Promise<Map<string, TreeEntry> | null> => {
+    let payload: JsonObject | null;
+    try {
+      payload = gh.asObject(
+        await gh.githubJson(
+          `/repos/${repository}/git/trees/${encodeURIComponent(treeRef)}`,
+          options,
+        ),
+      );
+    } catch (error) {
+      if (error instanceof gh.GitHubHttpError && error.status === 404) return null;
+      throw error;
+    }
+    if (!payload || !Array.isArray(payload.tree))
+      throw new Error(`Malformed Git tree response for ${treeRef}`);
+    if (payload.truncated === true) throw new Error(`Git tree response truncated for ${treeRef}`);
+    const entries = new Map<string, TreeEntry>();
+    for (const raw of payload.tree) {
+      const record = gh.asObject(raw);
+      if (record && typeof record.path === "string") {
+        entries.set(record.path, {
+          mode: str(record.mode),
+          type: str(record.type),
+          sha: str(record.sha),
+        });
+      }
+    }
+    return entries;
+  })();
+  cache.set(treeRef, pending);
+  return pending;
+}
+
+async function lookupTreeEntry(
+  repository: string,
+  filePath: string,
+  ref: string,
+  options: Options,
+  cache: TreeCache,
+): Promise<TreeEntry | null> {
+  const segments = filePath.split("/");
+  if (
+    !filePath ||
+    filePath.startsWith("/") ||
+    filePath.includes("\\") ||
+    segments.some((s) => !s || s === "." || s === "..")
+  ) {
+    return null;
+  }
+  let currentTreeRef = ref;
+  for (let index = 0; index < segments.length; index += 1) {
+    const entries = await loadTree(repository, currentTreeRef, options, cache);
+    const entry = entries?.get(segments[index]!) ?? null;
+    if (!entry) return null;
+    if (index === segments.length - 1) return entry;
+    if (entry.mode !== "040000" || entry.type !== "tree" || !entry.sha) return null;
+    currentTreeRef = entry.sha;
+  }
+  return null;
+}
+
 export async function fetchRepositoryBlob(
   repository: string,
   filePath: string,
   ref: string,
   options: Options,
+  cache: TreeCache = new Map(),
 ): Promise<RepositoryBlobResult> {
-  let payload: JsonObject;
-  try {
-    const encoded = filePath.split("/").map(encodeURIComponent).join("/");
-    payload =
-      gh.asObject(
-        await gh.githubJson(
-          `/repos/${repository}/contents/${encoded}?ref=${encodeURIComponent(ref)}`,
-          options,
-        ),
-      ) ?? {};
-  } catch (error) {
-    if (error instanceof gh.GitHubHttpError && error.status === 404)
-      return { exists: false, isRegularBlob: false, mode: null, content: null };
-    throw error;
+  const entry = await lookupTreeEntry(repository, filePath, ref, options, cache);
+  if (!entry) return { exists: false, isRegularBlob: false, mode: null, content: null };
+  if (entry.mode !== "100644" || entry.type !== "blob" || !entry.sha) {
+    return { exists: true, isRegularBlob: false, mode: entry.mode, content: null };
   }
-  const mode = str(payload.mode);
-  const type = str(payload.type);
-  if (type === "symlink" || mode === "120000")
-    return { exists: true, isRegularBlob: false, mode: "120000", content: null };
-  if (type === "submodule" || mode === "160000")
-    return { exists: true, isRegularBlob: false, mode: "160000", content: null };
-  if (type !== "file") return { exists: true, isRegularBlob: false, mode, content: null };
+  const blob = gh.asObject(
+    await gh.githubJson(`/repos/${repository}/git/blobs/${encodeURIComponent(entry.sha)}`, options),
+  );
   const content =
-    payload.encoding === "base64" && typeof payload.content === "string"
-      ? Buffer.from(payload.content.replace(/\s+/g, ""), "base64").toString("utf8")
+    blob?.encoding === "base64" && typeof blob.content === "string"
+      ? Buffer.from(blob.content.replace(/\s+/g, ""), "base64").toString("utf8")
       : null;
-  return { exists: true, isRegularBlob: true, mode: mode ?? "100644", content };
+  return { exists: true, isRegularBlob: true, mode: entry.mode, content };
 }
 
 export async function fetchChangedFilesAndPackageJsonDiff(
@@ -378,7 +440,6 @@ export async function fetchChangedFilesAndPackageJsonDiff(
   pullRequestNumber: number,
   baseRef: string,
   headSha: string,
-  policy: ExecutorFreezeConfig,
   options: Options,
 ): Promise<ChangedFilesSnapshot> {
   const files = await gh.paginateRestArray<JsonObject>(
@@ -387,6 +448,7 @@ export async function fetchChangedFilesAndPackageJsonDiff(
   );
   const changed = new Set<string>();
   const nonRegular = new Set<string>();
+  const treeCache: TreeCache = new Map();
   let touchesPackage = false;
   for (const file of files.items) {
     if (typeof file.filename !== "string" || !file.filename)
@@ -397,19 +459,15 @@ export async function fetchChangedFilesAndPackageJsonDiff(
       if (file.previous_filename.toLowerCase() === "package.json") touchesPackage = true;
     }
     if (file.filename.toLowerCase() === "package.json") touchesPackage = true;
-    if (
-      file.status !== "removed" &&
-      (isFrozenExecutorPath(file.filename, policy) ||
-        file.filename.toLowerCase() === "package.json")
-    ) {
-      const blob = await fetchRepositoryBlob(repository, file.filename, headSha, options);
-      if (!blob.exists || !blob.isRegularBlob) nonRegular.add(file.filename);
+    if (file.status !== "removed") {
+      const entry = await lookupTreeEntry(repository, file.filename, headSha, options, treeCache);
+      if (!entry || entry.mode !== "100644" || entry.type !== "blob") nonRegular.add(file.filename);
     }
   }
   const packageJson: PackageJsonDiffInput = touchesPackage
     ? await Promise.all([
-        fetchRepositoryBlob(repository, "package.json", baseRef, options),
-        fetchRepositoryBlob(repository, "package.json", headSha, options),
+        fetchRepositoryBlob(repository, "package.json", baseRef, options, treeCache),
+        fetchRepositoryBlob(repository, "package.json", headSha, options, treeCache),
       ]).then(([base, head]) => ({
         changed: true,
         baseContent: base.content,

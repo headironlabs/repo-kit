@@ -8,6 +8,7 @@ import {
   githubGraphql,
   githubRequest,
   paginatePullRequestConnection,
+  paginateRestArray,
   parseNextLinkPath,
 } from "./github-client.ts";
 import {
@@ -100,8 +101,43 @@ describe("github-client transport, pagination, and link security", () => {
         '<https://api.github.com/a>; rel="next", <https://api.github.com/b>; rel="next"',
       ),
     );
+    assert.throws(() =>
+      parseNextLinkPath(
+        '<https://github.example.test/other/items?page=2>; rel="next"',
+        "https://github.example.test/api/v3",
+      ),
+    );
   });
 
+  it("preserves apiBaseUrl path prefix without double-prefixing pagination links", async () => {
+    const requestedUrls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const requestUrl = String(input);
+      requestedUrls.push(requestUrl);
+      if (!requestUrl.includes("page=2")) {
+        return jsonResponse([{ id: 1 }], 200, {
+          link: '<https://github.example.test/api/v3/repos/acme/ledger/issues?page=2>; rel="next"',
+        });
+      }
+      return jsonResponse([{ id: 2 }]);
+    };
+    const result = await paginateRestArray<{ id: number }>("/repos/acme/ledger/issues", {
+      token: "tok",
+      apiBaseUrl: "https://github.example.test/api/v3",
+      fetchImpl,
+    });
+    assert.deepEqual(requestedUrls, [
+      "https://github.example.test/api/v3/repos/acme/ledger/issues",
+      "https://github.example.test/api/v3/repos/acme/ledger/issues?page=2",
+    ]);
+    assert.deepEqual(
+      result.items.map((item) => item.id),
+      [1, 2],
+    );
+  });
+});
+
+describe("github-client pagination and branch policy", () => {
   it("rejects missing, non-advancing, and >50-page GraphQL cursors", async () => {
     await assert.rejects(
       () =>
@@ -302,7 +338,7 @@ describe("github-snapshot provider evidence", () => {
 });
 
 describe("github-snapshot files, blobs, timeline, and runs", () => {
-  it("detects truncated PR files, symlink/submodule modes, and package.json diffs", async () => {
+  it("detects truncated PR files, non-regular modes anywhere, and package.json diffs", async () => {
     const basePackageJson = Buffer.from(
       JSON.stringify({ name: "acme", scripts: { "check:preflight": "node check.ts" } }),
     ).toString("base64");
@@ -318,42 +354,61 @@ describe("github-snapshot files, blobs, timeline, and runs", () => {
         return jsonResponse(
           Array.from({ length: 3000 }, (_, index) => ({
             filename:
-              index === 0 ? "package.json" : index === 1 ? "tools/sub" : `src/file-${index}.ts`,
+              index === 0
+                ? "package.json"
+                : index === 1
+                  ? "tools/sub"
+                  : index === 2
+                    ? "src/link.ts"
+                    : `src/file-${index}.ts`,
             status: "modified",
           })),
         );
       }
-      if (requestUrl.includes("/contents/tools/sub")) {
-        return jsonResponse({ type: "submodule", mode: "160000" });
-      }
-      if (requestUrl.includes("/contents/package.json?ref=dev")) {
+      if (requestUrl.includes("/git/trees/dev")) {
         return jsonResponse({
-          type: "file",
-          mode: "100644",
-          encoding: "base64",
-          content: basePackageJson,
+          truncated: false,
+          tree: [{ path: "package.json", mode: "100644", type: "blob", sha: "base-pkg-sha" }],
         });
       }
-      if (requestUrl.includes(`/contents/package.json?ref=${HEAD_SHA}`)) {
+      if (requestUrl.includes(`/git/trees/${HEAD_SHA}`)) {
         return jsonResponse({
-          type: "file",
-          mode: "100644",
-          encoding: "base64",
-          content: headPackageJson,
+          truncated: false,
+          tree: [
+            { path: "package.json", mode: "100644", type: "blob", sha: "head-pkg-sha" },
+            { path: "tools", mode: "040000", type: "tree", sha: "tools-tree-sha" },
+            { path: "src", mode: "040000", type: "tree", sha: "src-tree-sha" },
+          ],
         });
       }
-      return jsonResponse({ type: "symlink", mode: "120000" });
+      if (requestUrl.includes("/git/trees/tools-tree-sha")) {
+        return jsonResponse({
+          truncated: false,
+          tree: [{ path: "sub", mode: "160000", type: "commit", sha: "sub-commit-sha" }],
+        });
+      }
+      if (requestUrl.includes("/git/trees/src-tree-sha")) {
+        return jsonResponse({
+          truncated: false,
+          tree: Array.from({ length: 3000 }, (_, index) => ({
+            path: index === 2 ? "link.ts" : `file-${index}.ts`,
+            mode: index === 2 ? "120000" : "100644",
+            type: "blob",
+            sha: `sha-${index}`,
+          })),
+        });
+      }
+      if (requestUrl.includes("/git/blobs/base-pkg-sha")) {
+        return jsonResponse({ encoding: "base64", content: basePackageJson });
+      }
+      return jsonResponse({ encoding: "base64", content: headPackageJson });
     };
-    const snapshot = await fetchChangedFilesAndPackageJsonDiff(
-      "acme/ledger",
-      7,
-      "dev",
-      HEAD_SHA,
-      FREEZE_POLICY,
-      { token: "tok", fetchImpl },
-    );
+    const snapshot = await fetchChangedFilesAndPackageJsonDiff("acme/ledger", 7, "dev", HEAD_SHA, {
+      token: "tok",
+      fetchImpl,
+    });
     assert.equal(snapshot.changedPathsTruncated, true);
-    assert.deepEqual(snapshot.nonRegularChangedPaths, ["tools/sub"]);
+    assert.deepEqual(snapshot.nonRegularChangedPaths, ["tools/sub", "src/link.ts"]);
     assert.equal(snapshot.packageJson.changed, true);
     const reasons = evaluateExecutorChanges({
       policy: FREEZE_POLICY,
@@ -365,7 +420,11 @@ describe("github-snapshot files, blobs, timeline, and runs", () => {
 
     const symlinkBlob = await fetchRepositoryBlob("acme/ledger", "package.json", HEAD_SHA, {
       token: "tok",
-      fetchImpl: async () => jsonResponse({ type: "file", mode: "120000" }),
+      fetchImpl: async () =>
+        jsonResponse({
+          truncated: false,
+          tree: [{ path: "package.json", mode: "120000", type: "blob", sha: "sym-sha" }],
+        }),
     });
     assert.equal(symlinkBlob.isRegularBlob, false);
     assert.equal(symlinkBlob.mode, "120000");
