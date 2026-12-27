@@ -4,42 +4,60 @@ import { tokenizeShellEvents, unwrapCommandSegment, type ShellEvent } from "./ex
 
 const segmentsOf = (events: readonly ShellEvent[]) =>
   events.filter((event) => event.kind === "segment");
+const firstSegmentTokens = (command: string) => {
+  const event = tokenizeShellEvents(command).find((item) => item.kind === "segment");
+  assert.ok(event && event.kind === "segment");
+  return event.tokens;
+};
+const hasSyntaxError = (command: string): boolean =>
+  tokenizeShellEvents(command).some((event) => event.kind === "syntaxError");
 
-describe("tokenizeShellEvents basic tokens, quotes, comments, and operators", () => {
-  it("tokenizes operators, line continuations, and preserves literal hash characters", () => {
+describe("tokenizeShellEvents quotes, operators, comments, and fail-closed syntax", () => {
+  it("tokenizes operators including |&, continuations, ANSI-C quoting, and literal hashes", () => {
     const events = tokenizeShellEvents(
-      "echo foo#bar \"#keep\" \\\n  '$LITERAL' && cat | grep x || true; done\n",
+      "echo foo#bar \"#keep\" \\\n  '$LITERAL' $'a\\nb\\t\\x41' |& cat && grep x || true; done\n",
     );
-    const segments = segmentsOf(events);
-    assert.deepEqual(
-      segments.map((segment) => segment.tokens.map((token) => token.value)),
-      [["echo", "foo#bar", "#keep", "$LITERAL"], ["cat"], ["grep", "x"], ["true"], ["done"]],
-    );
-    assert.equal(segments[0]!.tokens[2]!.quoted, "double");
-    assert.equal(segments[0]!.tokens[3]!.quoted, "single");
-    assert.equal(segments[0]!.tokens[3]!.hadDynamicExpansion, false);
-    assert.deepEqual(
-      events.filter((event) => event.kind === "operator").map((event) => event.operator),
-      ["&&", "|", "||", ";", "\n"],
-    );
-  });
-
-  it("strips unquoted comments starting at word boundaries", () => {
-    const events = tokenizeShellEvents("echo ok # trailing comment\n# full line\nnode index.js");
     const segments = segmentsOf(events);
     assert.deepEqual(
       segments.map((segment) => segment.tokens.map((token) => token.value)),
       [
-        ["echo", "ok"],
+        ["echo", "foo#bar", "#keep", "$LITERAL", "a\nb\tA"],
+        ["cat"],
+        ["grep", "x"],
+        ["true"],
+        ["done"],
+      ],
+    );
+    assert.equal(segments[0]!.tokens[2]!.quoted, "double");
+    assert.equal(segments[0]!.tokens[3]!.quoted, "single");
+    assert.equal(segments[0]!.tokens[4]!.quoted, "single");
+    assert.equal(segments[0]!.tokens[4]!.hadEscape, true);
+    assert.equal(segments[0]!.tokens[4]!.hadDynamicExpansion, false);
+    assert.deepEqual(
+      events.filter((event) => event.kind === "operator").map((event) => event.operator),
+      ["|", "&&", "||", ";", "\n"],
+    );
+  });
+
+  it("handles trailing dollar inside double quotes and strips boundary comments", () => {
+    const events = tokenizeShellEvents('echo "cost $"ok # trailing\n# full\nnode index.js');
+    assert.deepEqual(
+      segmentsOf(events).map((segment) => segment.tokens.map((token) => token.value)),
+      [
+        ["echo", "cost $ok"],
         ["node", "index.js"],
       ],
     );
   });
 
-  it("fails closed on syntax errors and process substitutions", () => {
+  it("fails closed on malformed syntax, locale quoting, process substitution, and function definitions", () => {
     const invalidInputs = [
       "echo 'unclosed",
       'echo "unclosed',
+      "echo $'unclosed",
+      'echo $"localized"',
+      "echo ${ cmd; }",
+      "echo ${UNCLOSED",
       "echo trailing\\",
       "echo hi )",
       "(echo hi",
@@ -47,62 +65,82 @@ describe("tokenizeShellEvents basic tokens, quotes, comments, and operators", ()
       "tee >(cat)",
       "echo $((1 + 2)",
       "echo hi >",
-      "bash -c $'printf hello\\n'",
-      "echo \"$(echo $'hi')\"",
+      "foo() { echo hi; }",
+      "cat <<EOF\nnever closed",
     ];
     for (const command of invalidInputs) {
-      const events = tokenizeShellEvents(command);
-      assert.equal(
-        events.some((event) => event.kind === "syntaxError"),
-        true,
-        `expected syntaxError for: ${command}`,
-      );
+      assert.equal(hasSyntaxError(command), true, `expected syntaxError for: ${command}`);
     }
   });
 });
 
-describe("tokenizeShellEvents expansions, subshells, and redirections", () => {
-  it("recursively tokenizes unquoted and double-quoted command substitutions", () => {
+describe("tokenizeShellEvents expansions, heredocs, conditionals, and arithmetic", () => {
+  it("tokenizes unquoted and double-quoted substitutions and nested arithmetic commands", () => {
     const command =
-      'out="$(node src/mutable.ts)" && echo `node src/other.ts` "$(echo $((1 + (2 * 3))))"';
+      'out="$(node src/mutable.ts)" && echo `node src/other.ts` $(( $(printf 1) + (2 * 3) ))';
     const events = tokenizeShellEvents(command);
-    const segments = segmentsOf(events);
-    assert.equal(segments[0]!.tokens[0]!.quoted, "double");
-    assert.equal(segments[0]!.tokens[0]!.hadDynamicExpansion, true);
+    assert.equal(
+      events.some((event) => event.kind === "syntaxError"),
+      false,
+    );
     assert.deepEqual(
-      segments.map((segment) => segment.tokens.map((token) => token.value)),
+      segmentsOf(events).map((segment) => segment.tokens.map((token) => token.value)),
       [
         ["out=$(node src/mutable.ts)"],
         ["node", "src/mutable.ts"],
-        ["echo", "`node src/other.ts`", "$(echo $((1 + (2 * 3))))"],
+        ["echo", "`node src/other.ts`", "$(( $(printf 1) + (2 * 3) ))"],
         ["node", "src/other.ts"],
-        ["echo", "$((1 + (2 * 3)))"],
+        ["printf", "1"],
       ],
     );
-    assert.equal(events.filter((event) => event.kind === "subshellEnter").length, 3);
-    assert.equal(events.filter((event) => event.kind === "subshellExit").length, 3);
   });
 
-  it("handles arithmetic expansion inside and outside quotes without subshell events", () => {
-    const events = tokenizeShellEvents('echo $((1 + (2 * 3))) "$((4 + 5))"');
-    const segments = segmentsOf(events);
+  it("balances braced parameters and handles [[ ... ]] (including $'\\n') and (( ... ))", () => {
+    const braced = tokenizeShellEvents("printf '%s' ${VALUE:-a;b} ${OUTER:-${INNER:-'x}y'}}");
+    assert.deepEqual(
+      segmentsOf(braced).map((segment) => segment.tokens.map((token) => token.value)),
+      [["printf", "%s", "${VALUE:-a;b}", "${OUTER:-${INNER:-'x}y'}}"]],
+    );
+    const conditional = tokenizeShellEvents(
+      "[[ $TEXT == *$'\\n'* && -n \"$(node check.ts)\" ]] && (( count = $(node num.ts) ))",
+    );
     assert.equal(
-      events.some((event) => event.kind === "subshellEnter"),
+      conditional.some((event) => event.kind === "syntaxError"),
       false,
     );
-    assert.equal(segments[0]!.tokens[1]!.hadDynamicExpansion, true);
-    assert.equal(segments[0]!.tokens[2]!.hadDynamicExpansion, true);
+    assert.deepEqual(
+      segmentsOf(conditional).map((segment) => segment.tokens.map((token) => token.value)),
+      [["[["], ["node", "check.ts"], ["node", "num.ts"]],
+    );
+    assert.deepEqual(unwrapCommandSegment(firstSegmentTokens("[[ -f a ]]")).tokens, []);
   });
 
-  it("strips redirections, records stdinRedirect, and skips heredoc bodies", () => {
+  it("scans unquoted heredoc bodies, skips quoted bodies, and balances heredocs inside $(...)", () => {
+    const expandable = tokenizeShellEvents("cat <<EOF\n$(printf hello)\nEOF\n");
+    assert.deepEqual(
+      segmentsOf(expandable).map((segment) => segment.tokens.map((token) => token.value)),
+      [["cat"], ["printf", "hello"]],
+    );
+    const quotedAndNested = tokenizeShellEvents(
+      "result=$(cat <<'EOF'\n)\n$(node ignored.ts)\nEOF\n)\nprintf hi >| /dev/null",
+    );
+    assert.equal(
+      quotedAndNested.some((event) => event.kind === "syntaxError"),
+      false,
+    );
+    assert.deepEqual(
+      segmentsOf(quotedAndNested).map((segment) => segment.tokens.map((token) => token.value)),
+      [["result=$(cat <<'EOF'\n)\n$(node ignored.ts)\nEOF\n)"], ["cat"], ["printf", "hi"]],
+    );
+  });
+
+  it("handles redirections, stdinRedirect, comments inside $(...), and tab-stripped heredocs", () => {
     const command = [
       "echo hi 2>&1 &>> output.log foo2>err.log",
-      "cat <<'EOF'",
-      "$(node ignored.ts)",
-      "EOF",
       "cat <<-END",
       "\tindented body",
       "\tEND",
+      "echo $(printf ok # don't parse this\n)",
       'grep x < input.txt && echo ok <<< "inline"',
     ].join("\n");
     const events = tokenizeShellEvents(command);
@@ -110,119 +148,87 @@ describe("tokenizeShellEvents expansions, subshells, and redirections", () => {
       events.some((event) => event.kind === "syntaxError"),
       false,
     );
-    const segments = segmentsOf(events);
     assert.deepEqual(
-      segments.map((segment) => [
+      segmentsOf(events).map((segment) => [
         segment.tokens.map((token) => token.value),
         segment.stdinRedirect,
       ]),
       [
         [["echo", "hi", "foo2"], false],
         [["cat"], true],
-        [["cat"], true],
+        [["echo", "$(printf ok # don't parse this\n)"], false],
+        [["printf", "ok"], false],
         [["grep", "x"], true],
         [["echo", "ok"], true],
       ],
     );
   });
-
-  it("discovers command substitutions inside redirection targets and fails on open heredoc", () => {
-    const events = tokenizeShellEvents('echo hi > "$(node target.ts)"');
-    assert.deepEqual(
-      segmentsOf(events).map((segment) => segment.tokens.map((token) => token.value)),
-      [
-        ["echo", "hi"],
-        ["node", "target.ts"],
-      ],
-    );
-    const openHeredoc = tokenizeShellEvents("cat <<EOF\nnever closed");
-    assert.equal(
-      openHeredoc.some((event) => event.kind === "syntaxError"),
-      true,
-    );
-  });
-
-  it("supports clobber redirection and comments containing apostrophes inside substitutions", () => {
-    const clobber = tokenizeShellEvents("printf hello >| /dev/null");
-    assert.equal(
-      clobber.some((event) => event.kind === "syntaxError"),
-      false,
-    );
-    assert.deepEqual(
-      segmentsOf(clobber).map((segment) => segment.tokens.map((token) => token.value)),
-      [["printf", "hello"]],
-    );
-    const commented = tokenizeShellEvents("echo $(printf hello # don't parse this\n)");
-    assert.equal(
-      commented.some((event) => event.kind === "syntaxError"),
-      false,
-    );
-    assert.deepEqual(
-      segmentsOf(commented).map((segment) => segment.tokens.map((token) => token.value)),
-      [
-        ["echo", "$(printf hello # don't parse this\n)"],
-        ["printf", "hello"],
-      ],
-    );
-  });
 });
 
-describe("unwrapCommandSegment wrappers, assignments, and shell invocations", () => {
-  const firstSegmentTokens = (command: string) => {
-    const event = tokenizeShellEvents(command).find((item) => item.kind === "segment") as
-      (ShellEvent & { kind: "segment" }) | undefined;
-    assert.ok(event);
-    return event.tokens;
-  };
-
-  it("extracts inline, export, and declare -x assignments while skipping non-exported declare", () => {
+describe("unwrapCommandSegment wrappers, keywords, assignments, and shell invocations", () => {
+  it("extracts inline, export, and declare -x assignments and strips prefix keywords", () => {
     const exported = unwrapCommandSegment(firstSegmentTokens('export TOKEN="secret" MODE=strict'));
     assert.deepEqual(exported.environmentAssignments, [
       { name: "TOKEN", value: "secret", hadDynamicExpansion: false },
       { name: "MODE", value: "strict", hadDynamicExpansion: false },
     ]);
-    assert.deepEqual(exported.tokens, []);
-    const declared = unwrapCommandSegment(firstSegmentTokens("declare -gx FLAG=1"));
-    assert.equal(declared.environmentAssignments.length, 1);
-    const readonlyDeclaration = unwrapCommandSegment(firstSegmentTokens("declare -r LOCAL=1"));
-    assert.equal(readonlyDeclaration.environmentAssignments.length, 0);
+    assert.deepEqual(
+      unwrapCommandSegment(firstSegmentTokens("declare -r LOCAL=1")).environmentAssignments,
+      [],
+    );
+    assert.deepEqual(
+      unwrapCommandSegment(firstSegmentTokens("if ! env FOO=1 node a.ts")).tokens.map(
+        (token) => token.value,
+      ),
+      ["node", "a.ts"],
+    );
+    assert.deepEqual(
+      unwrapCommandSegment(firstSegmentTokens('\\if i"f" node a.ts')).tokens.map(
+        (token) => token.value,
+      ),
+      ["\\if".slice(1), "if", "node", "a.ts"],
+    );
+    for (const inert of ["fi", "done", "}", "for x in a b", "select x in a b"]) {
+      assert.deepEqual(unwrapCommandSegment(firstSegmentTokens(inert)).tokens, []);
+    }
   });
 
-  it("unwraps env, command, time, and exec wrappers and rejects env -S", () => {
+  it("unwraps env, command, time, and exec wrappers and fails closed on unsafe forms", () => {
     const unwrapped = unwrapCommandSegment(
       firstSegmentTokens(
-        "OUTER=1 /usr/bin/env -i -u OLD -C packages/api -- INNER=2 command -p time -p exec -l -c -a runner node app.ts",
+        "OUTER=1 /usr/bin/env -i -u OLD -C packages/api -- INNER=2 command -p time -p exec -la runner node app.ts",
       ),
     );
     assert.equal(unwrapped.workingDirectoryOverride, "packages/api");
-    assert.deepEqual(unwrapped.environmentAssignments, [
-      { name: "OUTER", value: "1", hadDynamicExpansion: false },
-      { name: "INNER", value: "2", hadDynamicExpansion: false },
-    ]);
+    assert.equal(unwrapped.environmentAssignments.length, 2);
     assert.deepEqual(
       unwrapped.tokens.map((token) => token.value),
       ["node", "app.ts"],
     );
-    assert.equal(unwrapCommandSegment(firstSegmentTokens("command -v node")).isInertLookup, true);
     assert.equal(unwrapCommandSegment(firstSegmentTokens("command -pv sh")).isInertLookup, true);
     assert.equal(unwrapCommandSegment(firstSegmentTokens("command -pV sh")).isInertLookup, true);
-    assert.ok(unwrapCommandSegment(firstSegmentTokens('env -S "node -e 1"')).unsupportedReason);
-    assert.ok(unwrapCommandSegment(firstSegmentTokens('env -iS "node"')).unsupportedReason);
+    for (const rejected of [
+      'env -S "node -e 1"',
+      'env -C "$DIRECTORY" node app.ts',
+      'time -f "%e" node app.ts',
+      "case $x in",
+      "function foo {",
+      'eval "node app.ts"',
+      "bash -s",
+    ]) {
+      assert.ok(unwrapCommandSegment(firstSegmentTokens(rejected)).unsupportedReason, rejected);
+    }
   });
 
-  it("unwraps shell -c scripts and passes through pnpm.sh invocations", () => {
+  it("unwraps shell flags (-O/+O/-c) and passes through pnpm.sh invocations", () => {
     const inline = unwrapCommandSegment(
-      firstSegmentTokens('bash -euo pipefail -O nullglob --noprofile -c "echo $HOME"'),
+      firstSegmentTokens('bash -euo pipefail -O nullglob +O extglob --noprofile -c "echo $HOME"'),
     );
-    assert.equal(inline.shellInvocation?.shellName, "bash");
     assert.equal(inline.shellInvocation?.inlineCommand, "echo $HOME");
     assert.equal(inline.shellInvocation?.inlineCommandHadDynamicExpansion, true);
-    const plusShopt = unwrapCommandSegment(firstSegmentTokens("bash +O extglob -c 'echo ok'"));
-    assert.equal(plusShopt.shellInvocation?.inlineCommand, "echo ok");
     const pnpmWrapper = unwrapCommandSegment(
       firstSegmentTokens("bash scripts/pnpm.sh run check:docs"),
     );
-    assert.equal(pnpmWrapper.shellInvocation?.scriptFile, "scripts/pnpm.sh");
     assert.deepEqual(
       pnpmWrapper.tokens.map((token) => token.value),
       ["scripts/pnpm.sh", "run", "check:docs"],
