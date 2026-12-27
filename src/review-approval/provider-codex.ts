@@ -170,14 +170,23 @@ export function evaluateCodexSecurityLane(
   } else if (!receiptBound) {
     reasons.push("Codex security review receipt on HEAD is edited or not bound to HEAD");
   }
-  if (input.latestBaseChangeAt !== null && input.securityReceipt && receiptBound) {
-    const securityMilliseconds = Date.parse(input.securityReceipt.createdAt);
+  if (input.latestBaseChangeAt !== null) {
     const baseChangeMilliseconds = Date.parse(input.latestBaseChangeAt);
+    const securityTimestamp =
+      input.securityReceipt && receiptBound
+        ? input.securityReceipt.createdAt
+        : hasCurrentSecurityState
+          ? (security.completedAt ?? null)
+          : null;
+    const securityMilliseconds =
+      securityTimestamp !== null ? Date.parse(securityTimestamp) : Number.NaN;
     if (
       Number.isFinite(baseChangeMilliseconds) &&
       (!Number.isFinite(securityMilliseconds) || securityMilliseconds <= baseChangeMilliseconds)
     ) {
-      reasons.push("Codex security review receipt predates latest base-branch change");
+      reasons.push(
+        "Codex security review predates or lacks a timestamp after latest base-branch change",
+      );
     }
   }
   return reasons;

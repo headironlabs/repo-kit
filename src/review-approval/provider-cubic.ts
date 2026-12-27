@@ -42,8 +42,29 @@ const CUBIC_QUOTA_PATTERN =
 const CUBIC_MERGE_ONLY_SUMMARY =
   "This commit only merges another branch into the PR branch, so cubic completed this check without running an AI review. cubic will review your next non-merge commit.";
 
+function stripHtmlComments(body: string): string {
+  let result = "";
+  let cursor = 0;
+  while (cursor < body.length) {
+    const start = body.indexOf("<!--", cursor);
+    if (start === -1) {
+      result += body.slice(cursor);
+      break;
+    }
+    const end = body.indexOf("-->", start + 4);
+    if (end === -1) {
+      // Keep unclosed markers so trailing findings cannot be suppressed.
+      result += body.slice(cursor);
+      break;
+    }
+    result += body.slice(cursor, start);
+    cursor = end + 3;
+  }
+  return result;
+}
+
 export function hasReportedFindings(body: string): boolean {
-  const prose = body.replace(/<!--[\s\S]*?-->/g, "");
+  const prose = stripHtmlComments(body);
   return REPORTED_FINDINGS_PATTERN.test(prose);
 }
 

@@ -146,7 +146,9 @@ describe("Codex provider evidence", () => {
     );
     assert.deepEqual(contradictory, { kind: "code", cleanPrefix: null });
   });
+});
 
+describe("Codex security lane freshness", () => {
   it("requires a current-head security receipt for null-flag completed security state and ignores stale security receipts", () => {
     const nullFlagBody = codexSummaryBody({
       securityReview: {
@@ -192,6 +194,35 @@ describe("Codex provider evidence", () => {
       unresolvedThreadCount: 0,
     });
     assert.deepEqual(staleOtherCommitReceipt.reasons, []);
+
+    const staleStateOnlySecurity = evaluateCodexReviewEvidence({
+      headSha: HEAD_SHA,
+      commentBody: [
+        `<!-- codex-review-state:v1 ${JSON.stringify({
+          code_review: {
+            commit_sha: HEAD_SHA,
+            status: "completed",
+            has_any_findings: false,
+            has_unresolved_findings: false,
+          },
+          security_review: {
+            commit_sha: HEAD_SHA,
+            status: "completed",
+            has_any_findings: false,
+            has_unresolved_findings: false,
+          },
+        })} -->`,
+        '| 📝 **Code Review** | ✅ **Completed** <relative-time datetime="2026-12-27T01:10:00Z">2026-12-27T01:10:00Z</relative-time> |',
+        '| 🔒 **Security Review** | ✅ **Completed** <relative-time datetime="2026-12-27T00:50:00Z">2026-12-27T00:50:00Z</relative-time> |',
+      ].join("\n"),
+      latestReceiptAt: "2026-12-27T01:10:00Z",
+      latestBaseChangeAt: "2026-12-27T01:00:00Z",
+      unresolvedThreadCount: 0,
+    });
+    assert.match(
+      staleStateOnlySecurity.reasons.join("; "),
+      /security review predates or lacks a timestamp/,
+    );
   });
 });
 
