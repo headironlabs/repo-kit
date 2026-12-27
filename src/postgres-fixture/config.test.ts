@@ -94,6 +94,35 @@ describe("postgres fixture configuration and validation", () => {
       env[process.platform === "darwin" ? "DYLD_LIBRARY_PATH" : "LD_LIBRARY_PATH"],
       "/opt/pg/lib",
     );
+    const withPassword = buildSanitizedEnvironment(
+      { binDir: "/opt/pg/bin", libDir: null },
+      "/tmp/root",
+      "/tmp/root/tmp",
+      { PGPASSWORD: "secret" },
+    );
+    assert.equal(withPassword.PGPASSWORD, "secret");
+    for (const disallowed of ["PATH", "PGPASSFILE", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"]) {
+      assert.throws(
+        () =>
+          buildSanitizedEnvironment(
+            { binDir: "/opt/pg/bin", libDir: null },
+            "/tmp/root",
+            "/tmp/root/tmp",
+            { [disallowed]: "/bad" },
+          ),
+        /Disallowed PostgreSQL fixture environment variable override/,
+      );
+    }
+    assert.throws(
+      () =>
+        buildSanitizedEnvironment(
+          { binDir: "/opt/pg/bin", libDir: null },
+          "/tmp/root",
+          "/tmp/root/tmp",
+          { PGPASSWORD: "bad\nvalue" },
+        ),
+      /control characters/,
+    );
 
     const args = buildInitdbArgs("/tmp/data", "/tmp/pw", "postgres");
     assert.ok(args.includes("--auth-local=scram-sha-256"));

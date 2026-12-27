@@ -11,7 +11,7 @@ import {
   openSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { join, resolve } from "node:path";
 import {
   DEFAULT_FIXTURE_DIR_PREFIX,
   DEFAULT_FIXTURE_OWNER_MARKER,
@@ -25,6 +25,7 @@ import {
 } from "./config.ts";
 
 const MAX_OWNER_FILE_BYTES = 4096;
+const MAX_POSIX_PID = 0x7fffffff;
 const DIR_SUFFIX_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 export type RegularTextReadResult =
@@ -38,7 +39,7 @@ export type PostmasterPidState =
   | { readonly kind: "untrusted" };
 
 export function isProcessAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid > MAX_POSIX_PID) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -95,7 +96,9 @@ export function readPostmasterPidState(dataDir: string): PostmasterPidState {
   const firstLine = result.text.split(/\r?\n/, 1)[0]?.trim() ?? "";
   if (!/^\d+$/.test(firstLine)) return { kind: "untrusted" };
   const pid = Number(firstLine);
-  return Number.isSafeInteger(pid) && pid > 1 ? { kind: "pid", pid } : { kind: "untrusted" };
+  return Number.isSafeInteger(pid) && pid > 1 && pid <= MAX_POSIX_PID
+    ? { kind: "pid", pid }
+    : { kind: "untrusted" };
 }
 
 function isTrustedStaleOwner(
@@ -118,6 +121,7 @@ function isTrustedStaleOwner(
     typeof owner.pid === "number" &&
     Number.isSafeInteger(owner.pid) &&
     owner.pid > 1 &&
+    owner.pid <= MAX_POSIX_PID &&
     typeof owner.createdAtMs === "number" &&
     Number.isFinite(owner.createdAtMs) &&
     nowMs - owner.createdAtMs >= maxAgeMs &&
@@ -205,7 +209,14 @@ export function cleanupStaleFixtureDirs(
       skipped.push(candidate);
       continue;
     }
-    if (realpathSync(candidate) !== canonicalBase + sep + name) {
+    let realCandidate: string;
+    try {
+      realCandidate = realpathSync(candidate);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    if (realCandidate !== join(canonicalBase, name)) {
       skipped.push(candidate);
       continue;
     }

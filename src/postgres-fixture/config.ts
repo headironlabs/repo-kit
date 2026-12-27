@@ -20,6 +20,12 @@ export const MAX_SOCKET_PATH_BYTES = 99;
 const IDENTIFIER_PATTERN = /^[a-z_][a-z0-9_]*$/;
 const DIR_PREFIX_PATTERN = /^[a-z][a-z0-9-]{1,23}-$/;
 const OWNER_MARKER_PATTERN = /^[a-z0-9][a-z0-9._-]{1,63}$/;
+const ALLOWED_EXTRA_ENV_KEYS = new Set([
+  "PGPASSWORD",
+  "PGCLIENTENCODING",
+  "PGCONNECT_TIMEOUT",
+  "PGSSLMODE",
+]);
 
 export type FixtureMode = "socket" | "loopback";
 export type PostgresProgram = (typeof REQUIRED_POSTGRES_PROGRAMS)[number];
@@ -185,7 +191,17 @@ export function buildSanitizedEnvironment(
     const libraryKey = process.platform === "darwin" ? "DYLD_LIBRARY_PATH" : "LD_LIBRARY_PATH";
     env[libraryKey] = binaries.libDir;
   }
-  for (const [key, value] of Object.entries(extra)) env[key] = value;
+  for (const [key, value] of Object.entries(extra)) {
+    if (!ALLOWED_EXTRA_ENV_KEYS.has(key)) {
+      throw new Error(`Disallowed PostgreSQL fixture environment variable override: "${key}"`);
+    }
+    if (/[\r\n\0]/.test(value)) {
+      throw new Error(
+        `PostgreSQL fixture environment variable "${key}" must not contain control characters`,
+      );
+    }
+    env[key] = value;
+  }
   return env;
 }
 

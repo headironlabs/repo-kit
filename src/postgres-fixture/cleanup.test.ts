@@ -45,6 +45,8 @@ describe("postgres fixture stale cleanup and pid validation", () => {
     const base = realpathSync(mkdtempSync(join(tmpdir(), "acme-pg-stale-")));
     const dirPrefix = "acme-pg-";
     const ownerMarker = "acme-pg-fixture";
+    // Max signed 32-bit pid_t: above Linux PID_MAX_LIMIT (4,194,304) and macOS PID_MAX (99,999).
+    const deadPid = 2_147_483_647;
     const oldTime = new Date(Date.now() - 60 * 60 * 1000);
     const makeDir = (suffix: string) => join(base, `${dirPrefix}${suffix}`);
     const deadDir = makeDir("dead01");
@@ -76,17 +78,17 @@ describe("postgres fixture stale cleanup and pid validation", () => {
         mkdirSync(join(dir, "data"), { recursive: true });
         mkdirSync(join(dir, "sock"), { recursive: true });
       }
-      writeFileSync(join(deadDir, FIXTURE_OWNER_FILE), makeOwner(deadDir, 999999));
+      writeFileSync(join(deadDir, FIXTURE_OWNER_FILE), makeOwner(deadDir, deadPid));
       writeFileSync(join(liveDir, FIXTURE_OWNER_FILE), makeOwner(liveDir, process.pid));
-      writeFileSync(join(postmasterDir, FIXTURE_OWNER_FILE), makeOwner(postmasterDir, 999999));
+      writeFileSync(join(postmasterDir, FIXTURE_OWNER_FILE), makeOwner(postmasterDir, deadPid));
       writeFileSync(join(postmasterDir, "data", "postmaster.pid"), `${process.pid}\n`);
-      writeFileSync(join(corruptPidDir, FIXTURE_OWNER_FILE), makeOwner(corruptPidDir, 999999));
+      writeFileSync(join(corruptPidDir, FIXTURE_OWNER_FILE), makeOwner(corruptPidDir, deadPid));
       writeFileSync(join(corruptPidDir, "data", "postmaster.pid"), "corrupt-pid\n");
       writeFileSync(
         join(freshOwnerDir, FIXTURE_OWNER_FILE),
-        makeOwner(freshOwnerDir, 999999, ownerMarker, Date.now()),
+        makeOwner(freshOwnerDir, deadPid, ownerMarker, Date.now()),
       );
-      writeFileSync(join(badDir, FIXTURE_OWNER_FILE), makeOwner(badDir, 999999, "other"));
+      writeFileSync(join(badDir, FIXTURE_OWNER_FILE), makeOwner(badDir, deadPid, "other"));
       writeFileSync(join(nullDir, FIXTURE_OWNER_FILE), "null");
       for (const dir of dirs) utimesSync(dir, oldTime, oldTime);
       symlinkSync(deadDir, linkDir);
