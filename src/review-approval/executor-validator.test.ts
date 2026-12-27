@@ -131,4 +131,77 @@ describe("canonical executor module closure", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("resolves and validates package.json main entrypoints for local directory imports", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "repo-kit-closure-package-main-"));
+    try {
+      const canonicalRoot = realpathSync(root);
+      mkdirSync(path.join(canonicalRoot, ".github"), { recursive: true });
+      mkdirSync(path.join(canonicalRoot, "tools/helper"), { recursive: true });
+      mkdirSync(path.join(canonicalRoot, "tools/bad-helper"), { recursive: true });
+      mkdirSync(path.join(canonicalRoot, "tools/symlink-helper"), { recursive: true });
+      mkdirSync(path.join(canonicalRoot, "tools/missing-helper"), { recursive: true });
+      mkdirSync(path.join(canonicalRoot, "src"), { recursive: true });
+      writeFileSync(path.join(canonicalRoot, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+      writeFileSync(path.join(canonicalRoot, "src/escape.cjs"), "module.exports = 1;\n");
+      writeFileSync(
+        path.join(canonicalRoot, "tools/helper/package.json"),
+        JSON.stringify({ main: "entry.cjs" }),
+      );
+      writeFileSync(path.join(canonicalRoot, "tools/helper/entry.cjs"), "module.exports = 42;\n");
+      writeFileSync(
+        path.join(canonicalRoot, "tools/check.cjs"),
+        'module.exports = require("./helper");\n',
+      );
+      const validProblems: string[] = [];
+      const validRoots = collectFrozenClosureRoots(canonicalRoot, BASE_FREEZE, validProblems);
+      checkTransitiveClosure(canonicalRoot, BASE_FREEZE, validRoots, validProblems);
+      assert.deepEqual(validProblems, []);
+
+      writeFileSync(
+        path.join(canonicalRoot, "tools/helper/entry.cjs"),
+        'module.exports = require("../../src/escape.cjs");\n',
+      );
+      writeFileSync(
+        path.join(canonicalRoot, "tools/bad-helper/package.json"),
+        JSON.stringify({ main: "../../src/escape.cjs" }),
+      );
+      symlinkSync(
+        path.join(canonicalRoot, "tools/helper/package.json"),
+        path.join(canonicalRoot, "tools/symlink-helper/package.json"),
+      );
+      writeFileSync(
+        path.join(canonicalRoot, "tools/missing-helper/package.json"),
+        JSON.stringify({ main: "missing.cjs" }),
+      );
+      writeFileSync(
+        path.join(canonicalRoot, "tools/check.cjs"),
+        [
+          'require("./helper");',
+          'require("./bad-helper");',
+          'require("./symlink-helper");',
+          'require("./missing-helper");',
+        ].join("\n"),
+      );
+      const problems: string[] = [];
+      const roots = collectFrozenClosureRoots(canonicalRoot, BASE_FREEZE, problems);
+      checkTransitiveClosure(canonicalRoot, BASE_FREEZE, roots, problems);
+      assert.ok(
+        problems.some((problem) =>
+          problem.includes('Frozen module "tools/helper/entry.cjs" references non-frozen file'),
+        ),
+      );
+      assert.ok(
+        problems.some((problem) =>
+          problem.includes('Frozen module "tools/check.cjs" references non-frozen file'),
+        ),
+      );
+      assert.ok(problems.some((problem) => problem.includes("symlink-helper/package.json")));
+      assert.ok(
+        problems.some((problem) => problem.includes('unresolved local import "./missing-helper"')),
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

@@ -13,18 +13,13 @@ export interface ExtractedModuleSpecifiers {
 }
 
 const BARE_PACKAGE_PATTERN = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
-const MODULE_EXTENSIONS = [
-  "",
-  ".ts",
-  ".tsx",
-  ".mts",
-  ".cts",
-  ".js",
-  ".jsx",
-  ".mjs",
-  ".cjs",
-  ".json",
-] as const;
+const INDEX_EXTENSIONS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"] as const;
+const MODULE_EXTENSIONS = ["", ...INDEX_EXTENSIONS, ".json"] as const;
+const TS_EXTENSION_MAP: Readonly<Record<string, string>> = {
+  ".mjs": ".mts",
+  ".cjs": ".cts",
+  ".jsx": ".tsx",
+};
 export const SOURCE_FILE_PATTERN = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 export const TEST_FILE_PATTERN = /\.test\.[cm]?[jt]sx?$/;
 
@@ -260,12 +255,11 @@ export function extractModuleSpecifiers(
           classify(node.arguments[0]!.text);
         } else hasDynamicNonLiteralSpecifier = true;
       } else if (
-        ts.isIdentifier(objectExpression) &&
-        objectExpression.text === "process" &&
-        property === "dlopen"
+        (ts.isIdentifier(objectExpression) &&
+          objectExpression.text === "process" &&
+          property === "dlopen") ||
+        property === "createRequire"
       ) {
-        hasDynamicNonLiteralSpecifier = true;
-      } else if (property === "createRequire") {
         hasDynamicNonLiteralSpecifier = true;
       }
     }
@@ -309,32 +303,89 @@ export function extractModuleSpecifiers(
   return { localSpecifiers, bareSpecifiers, invalidSpecifiers, hasDynamicNonLiteralSpecifier };
 }
 
-function resolveAllLocalCandidates(fromFile: string, specifier: string): string[] {
-  const basePath = path.resolve(path.dirname(fromFile), specifier);
-  const candidates = new Set<string>();
-  const rewrittenTs = basePath.replace(/\.(?:m|c)?jsx?$/, (match) => {
-    if (match === ".mjs") return ".mts";
-    if (match === ".cjs") return ".cts";
-    if (match === ".jsx") return ".tsx";
-    return ".ts";
-  });
+function addModuleCandidateVariants(candidates: Set<string>, basePath: string): void {
+  const rewrittenTs = basePath.replace(
+    /\.(?:m|c)?jsx?$/,
+    (match) => TS_EXTENSION_MAP[match] ?? ".ts",
+  );
   if (rewrittenTs !== basePath) candidates.add(rewrittenTs);
   for (const extension of MODULE_EXTENSIONS) candidates.add(`${basePath}${extension}`);
-  for (const extension of [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]) {
+  for (const extension of INDEX_EXTENSIONS) {
     candidates.add(path.join(basePath, `index${extension}`));
   }
+}
+
+function addPackageMainCandidates(
+  canonicalRoot: string,
+  basePath: string,
+  fromRelativePath: string,
+  config: ExecutorFreezeConfig,
+  candidates: Set<string>,
+  problems: string[],
+): { readonly path: string; readonly validFrozen: boolean } | null {
+  const packageJsonPath = path.join(basePath, "package.json");
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(packageJsonPath);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile() && !stat.isSymbolicLink()) return null;
+  candidates.add(packageJsonPath);
+  const packageCheck = hasCanonicalRegularStat(canonicalRoot, packageJsonPath, "file");
+  if (!packageCheck.ok || !isFrozenExecutorPath(packageCheck.relativePath, config)) {
+    return { path: packageJsonPath, validFrozen: false };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(packageJsonPath, "utf8"));
+  } catch {
+    problems.push(
+      `Frozen module "${fromRelativePath}" has unreadable "${packageCheck.relativePath}"`,
+    );
+    return { path: packageJsonPath, validFrozen: false };
+  }
+  const main =
+    typeof parsed === "object" && parsed !== null && "main" in parsed ? parsed.main : null;
+  if (typeof main === "string" && main.length > 0) {
+    addModuleCandidateVariants(candidates, path.resolve(basePath, main));
+  }
+  return { path: packageJsonPath, validFrozen: true };
+}
+
+function resolveAllLocalCandidates(
+  canonicalRoot: string,
+  fromFile: string,
+  fromRelativePath: string,
+  specifier: string,
+  config: ExecutorFreezeConfig,
+  problems: string[],
+): { readonly existing: string[]; readonly unresolvedPackageMain: boolean } {
+  const basePath = path.resolve(path.dirname(fromFile), specifier);
+  const candidates = new Set<string>();
+  addModuleCandidateVariants(candidates, basePath);
+  const packageEntry = addPackageMainCandidates(
+    canonicalRoot,
+    basePath,
+    fromRelativePath,
+    config,
+    candidates,
+    problems,
+  );
   const existing: string[] = [];
   for (const candidate of candidates) {
     try {
       const stat = lstatSync(candidate);
-      if (stat.isFile() || stat.isSymbolicLink()) {
-        existing.push(candidate);
-      }
+      if (stat.isFile() || stat.isSymbolicLink()) existing.push(candidate);
     } catch {
       // Ignore missing entries or entries removed concurrently during scan.
     }
   }
-  return existing;
+  const unresolvedPackageMain =
+    packageEntry !== null &&
+    packageEntry.validFrozen &&
+    existing.every((candidate) => candidate === packageEntry.path);
+  return { existing, unresolvedPackageMain };
 }
 
 export function checkTransitiveClosure(
@@ -371,7 +422,14 @@ export function checkTransitiveClosure(
       }
     }
     for (const specifier of extracted.localSpecifiers) {
-      const resolvedCandidates = resolveAllLocalCandidates(currentFile, specifier);
+      const { existing: resolvedCandidates, unresolvedPackageMain } = resolveAllLocalCandidates(
+        canonicalRoot,
+        currentFile,
+        check.relativePath,
+        specifier,
+        config,
+        problems,
+      );
       if (resolvedCandidates.length === 0) {
         problems.push(
           `Frozen module "${check.relativePath}" has unresolved local import "${specifier}"`,
@@ -390,6 +448,11 @@ export function checkTransitiveClosure(
         if (verified && SOURCE_FILE_PATTERN.test(verified) && !visited.has(verified)) {
           queue.push(verified);
         }
+      }
+      if (unresolvedPackageMain) {
+        problems.push(
+          `Frozen module "${check.relativePath}" has unresolved local import "${specifier}"`,
+        );
       }
     }
   }
