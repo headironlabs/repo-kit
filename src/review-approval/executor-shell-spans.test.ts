@@ -179,6 +179,22 @@ describe("scanBalancedSpan", () => {
     );
     assert.equal(doubleBraceSingle?.error, null);
     assert.deepEqual(subshellBodies(doubleBraceSingle?.subshells ?? []), ["printf 1"]);
+
+    const quotedPattern = scanWord('"${value#\'"\'}"', 0, stubParseEvents);
+    assert.equal(quotedPattern.error, null);
+    assert.deepEqual(subshellBodies(quotedPattern.subshells), []);
+
+    const quotedPatternCommand = scanWord("\"${value#'$(printf 1)'}\"", 0, stubParseEvents);
+    assert.equal(quotedPatternCommand.error, null);
+    assert.deepEqual(subshellBodies(quotedPatternCommand.subshells), []);
+
+    const replacePatternAndBody = scanWord("\"${value//'/'/'$(printf 1)'}\"", 0, stubParseEvents);
+    assert.equal(replacePatternAndBody.error, null);
+    assert.deepEqual(subshellBodies(replacePatternAndBody.subshells), ["printf 1"]);
+
+    const subscriptedPattern = scanWord('"${arr[$(printf 0)]#\'"\'}"', 0, stubParseEvents);
+    assert.equal(subscriptedPattern.error, null);
+    assert.deepEqual(subshellBodies(subscriptedPattern.subshells), ["printf 0"]);
   });
 
   it("returns null for non-arithmetic double-parenthesis subshell fallback", () => {
@@ -247,6 +263,21 @@ describe("scanArrayInitializer and scanConditionalBlock", () => {
     const valid = scanArrayInitializer("(a # comment\n $'\\n' b)", 0, stubParseEvents);
     assert.equal(valid.error, null);
     assert.equal(valid.hadDynamicExpansion, false);
+
+    const indexed = scanArrayInitializer(
+      "([1 < 2]=hello [$(printf 0)]=world [a[0]]+=tail [3]=)",
+      0,
+      stubParseEvents,
+    );
+    assert.equal(indexed.error, null);
+    assert.equal(indexed.hadDynamicExpansion, true);
+    assert.deepEqual(subshellBodies(indexed.subshells), ["printf 0"]);
+
+    const indexedEmpty = scanArrayInitializer("([]=hello)", 0, stubParseEvents);
+    assert.match(indexedEmpty.error ?? "", /Empty array subscript/);
+
+    const indexedUnclosed = scanArrayInitializer("([1 < 2=hello)", 0, stubParseEvents);
+    assert.match(indexedUnclosed.error ?? "", /Unclosed array subscript/);
 
     const trailingLf = scanArrayInitializer("(a)\\\nextra", 0, stubParseEvents);
     assert.match(trailingLf.error ?? "", /Unexpected trailing character/);

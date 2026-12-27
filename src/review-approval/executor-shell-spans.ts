@@ -28,6 +28,7 @@ export type SpanResult = {
   endIndex: number;
   subshells: ShellEvent[][];
   error: string | null;
+  hadDynamicExpansion?: boolean;
 };
 export type WordScanResult = ShellToken & {
   hasBareAssignmentPrefix: boolean;
@@ -41,27 +42,34 @@ const ANSI_KEYS = "abeEfnrtv\\'\"?";
 const ANSI_VALUES = "\x07\x08\x1b\x1b\f\n\r\t\v\\'\"?";
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
-const spanError = (error: string, endIndex = 0): SpanResult => ({
+const isContinuationAt = (source: string, index: number) =>
+  source[index] === "\r" && source[index + 1] === "\n";
+const spanError = (error: string, endIndex: number): SpanResult => ({
   raw: "",
   endIndex,
   subshells: [],
   error,
 });
+const spanOk = (
+  raw: string,
+  endIndex: number,
+  subshells: ShellEvent[][],
+  hadDynamicExpansion = false,
+): SpanResult => ({ raw, endIndex, subshells, error: null, hadDynamicExpansion });
 
 export function skipContinuations(source: string, start: number): number {
-  while (source[start] === "\\") {
-    if (source[start + 1] === "\n") start += 2;
-    else if (source[start + 1] === "\r" && source[start + 2] === "\n") start += 3;
-    else break;
-  }
+  while (
+    source[start] === "\\" &&
+    (source[start + 1] === "\n" || isContinuationAt(source, start + 1))
+  )
+    start += source[start + 1] === "\n" ? 2 : 3;
   return start;
 }
 export function skipTrivia(source: string, start: number, newlines: boolean): number {
   while (start < source.length) {
     start = skipContinuations(source, start);
-    const character = source[start]!;
-    if ((newlines ? " \t\n" : " \t").includes(character)) start += 1;
-    else if (newlines && character === "#")
+    if ((newlines ? " \t\n" : " \t").includes(source[start]!)) start += 1;
+    else if (newlines && source[start] === "#")
       while (start < source.length && source[start] !== "\n") start += 1;
     else break;
   }
@@ -69,72 +77,58 @@ export function skipTrivia(source: string, start: number, newlines: boolean): nu
 }
 
 function scanAnsiC(source: string, contentStart: number) {
-  let closeQuote = -1;
-  for (let index = contentStart; index < source.length; index += 1) {
-    if (source[index] === "\\") index += 1;
-    else if (source[index] === "'") {
-      closeQuote = index;
-      break;
-    }
-  }
-  if (closeQuote === -1)
-    return { value: "", endIndex: source.length, error: "Unclosed ANSI-C quoted string" };
   const bytes: number[] = [];
   let terminatedByNul = false;
+  const fail = (error: string, endIndex = source.length) => ({
+    value: "",
+    endIndex,
+    error: error as string | null,
+  });
   const pushByte = (byte: number) => {
     if (terminatedByNul) return;
-    const normalized = byte & 0xff;
-    if (normalized === 0) terminatedByNul = true;
-    else bytes.push(normalized);
+    if ((byte & 0xff) === 0) terminatedByNul = true;
+    else bytes.push(byte & 0xff);
   };
   const pushText = (text: string) => {
-    if (terminatedByNul) return;
-    for (const byte of utf8Encoder.encode(text)) pushByte(byte);
+    if (!terminatedByNul) utf8Encoder.encode(text).forEach(pushByte);
   };
-  for (let index = contentStart; index < closeQuote; index += 1) {
-    if (source[index] !== "\\") {
+  for (let index = contentStart; index < source.length; index += 1) {
+    const current = source[index]!;
+    if (current === "'")
+      return { value: utf8Decoder.decode(Uint8Array.from(bytes)), endIndex: index, error: null };
+    if (current !== "\\") {
       let runEnd = index + 1;
-      while (runEnd < closeQuote && source[runEnd] !== "\\") runEnd += 1;
+      while (runEnd < source.length && source[runEnd] !== "\\" && source[runEnd] !== "'")
+        runEnd += 1;
       pushText(source.slice(index, runEnd));
       index = runEnd - 1;
       continue;
     }
     const next = source[++index];
-    if (next === undefined || index >= closeQuote) break;
+    if (next === undefined) break;
     const hit = ANSI_KEYS.indexOf(next);
     if (hit !== -1) pushText(ANSI_VALUES[hit]!);
-    else if (next === "x") {
-      const matched = /^[0-9A-Fa-f]{1,2}/.exec(source.slice(index + 1, closeQuote))?.[0];
-      if (!matched) return { value: "", endIndex: closeQuote, error: "Invalid ANSI-C escape" };
-      pushByte(Number.parseInt(matched, 16));
-      index += matched.length;
-    } else if (next === "u" || next === "U") {
-      const maxDigits = next === "u" ? 4 : 8;
-      const matched = new RegExp(`^[0-9A-Fa-f]{1,${maxDigits}}`).exec(
-        source.slice(index + 1, closeQuote),
-      )?.[0];
+    else if ("xuU".includes(next)) {
+      const limit = next === "x" ? 2 : next === "u" ? 4 : 8;
+      const matched = new RegExp(`^[0-9A-Fa-f]{1,${limit}}`).exec(source.slice(index + 1))?.[0];
       const codePoint = matched ? Number.parseInt(matched, 16) : -1;
-      if (!matched || codePoint > 0x10ffff)
-        return { value: "", endIndex: closeQuote, error: "Invalid ANSI-C escape" };
-      pushText(String.fromCodePoint(codePoint));
+      if (!matched || (next !== "x" && codePoint > 0x10ffff))
+        return fail("Invalid ANSI-C escape", index);
+      if (next === "x") pushByte(codePoint);
+      else pushText(String.fromCodePoint(codePoint));
       index += matched.length;
     } else if (next >= "0" && next <= "7") {
-      const matched = /^[0-7]{1,3}/.exec(source.slice(index, closeQuote))![0];
+      const matched = /^[0-7]{1,3}/.exec(source.slice(index))![0];
       pushByte(Number.parseInt(matched, 8));
       index += matched.length - 1;
     } else if (next === "c") {
-      const controlChar = source[index + 1];
-      if (controlChar === undefined || index + 1 >= closeQuote || controlChar === "\\")
-        return { value: "", endIndex: closeQuote, error: "Invalid ANSI-C escape" };
+      const controlChar = source[++index];
+      if (!controlChar || controlChar === "\\" || controlChar === "'")
+        return fail("Invalid ANSI-C escape", index);
       pushByte(controlChar === "?" ? 0x7f : controlChar.charCodeAt(0) & 0x1f);
-      index += 1;
     } else pushText(`\\${next}`);
   }
-  return {
-    value: utf8Decoder.decode(Uint8Array.from(bytes)),
-    endIndex: closeQuote,
-    error: null as string | null,
-  };
+  return fail("Unclosed ANSI-C quoted string");
 }
 
 function scanBacktick(
@@ -156,12 +150,7 @@ function scanBacktick(
       const parsed = parse(inner, 0, false);
       return parsed.error
         ? spanError(parsed.error, start)
-        : {
-            raw: source.slice(start, index + 1),
-            endIndex: index,
-            subshells: [parsed.events],
-            error: null,
-          };
+        : spanOk(source.slice(start, index + 1), index, [parsed.events]);
     } else inner += character;
   }
   return spanError("Unclosed backtick substitution", start);
@@ -174,25 +163,18 @@ export function scanNestedExpansion(
   allowProcess: boolean,
   parse: ShellEventsParser,
 ): SpanResult | null {
-  const character = source[index];
+  const character = source[index] ?? "";
   if (character === "`") return scanBacktick(source, index, doubleQuoted, parse);
   const paren = (body: number, label: string): SpanResult => {
     const parsed = parse(source, body, true);
     return parsed.error || !parsed.closedByParen
       ? spanError(parsed.error ?? label, index)
-      : {
-          raw: source.slice(index, parsed.endIndex + 1),
-          endIndex: parsed.endIndex,
-          subshells: [parsed.events],
-          error: null,
-        };
+      : spanOk(source.slice(index, parsed.endIndex + 1), parsed.endIndex, [parsed.events]);
   };
-  if (allowProcess && (character === "<" || character === ">")) {
-    const after = skipContinuations(source, index + 1);
-    return source[after] === "(" ? paren(after + 1, "Unclosed process substitution") : null;
-  }
-  if (character !== "$") return null;
   const first = skipContinuations(source, index + 1);
+  if (allowProcess && "<>".includes(character))
+    return source[first] === "(" ? paren(first + 1, "Unclosed process substitution") : null;
+  if (character !== "$") return null;
   const next = source[first];
   if (next === '"')
     return doubleQuoted ? null : spanError('Locale quoting ($"...") is not supported', index);
@@ -206,39 +188,79 @@ export function scanNestedExpansion(
   return paren(first + 1, "Unclosed command substitution");
 }
 
+function detectBracePattern(source: string, contentStart: number, parse: ShellEventsParser) {
+  let cursor = skipContinuations(source, contentStart);
+  const nextAfter = skipContinuations(source, cursor + 1);
+  if (source[cursor] === "!" || (source[cursor] === "#" && source[nextAfter] !== "#"))
+    cursor = nextAfter;
+  const head = source[cursor] ?? "";
+  if (/[A-Za-z_0-9]/.test(head)) {
+    const body = /[0-9]/.test(head) ? /[0-9]/ : /[A-Za-z0-9_]/;
+    do cursor = skipContinuations(source, cursor + 1);
+    while (body.test(source[cursor] ?? ""));
+  } else if ("@*#?$!-".includes(head)) cursor = skipContinuations(source, cursor + 1);
+  else return null;
+  if (source[cursor] === "[") {
+    const bracket = scanBalancedSpan(source, cursor, "bracket", false, parse, cursor + 1);
+    if (!bracket || bracket.error) return null;
+    cursor = skipContinuations(source, bracket.endIndex + 1);
+  }
+  const operator = source[cursor];
+  if (operator && "#%^,".includes(operator)) return ["pattern", cursor, cursor + 1] as const;
+  if (operator !== "/") return null;
+  const next = skipContinuations(source, cursor + 1);
+  return [
+    "replacePattern",
+    cursor,
+    "/#%".includes(source[next] ?? "") ? next + 1 : cursor + 1,
+  ] as const;
+}
+
 export function scanBalancedSpan(
   source: string,
   start: number,
-  mode: "brace" | "arithmetic",
+  mode: "brace" | "arithmetic" | "bracket",
   outerDoubleQuoted: boolean,
   parse: ShellEventsParser,
   contentStart: number,
 ): SpanResult | null {
   const isBrace = mode === "brace";
   const inDouble = isBrace && outerDoubleQuoted;
-  if (isBrace) {
-    const first = source[skipContinuations(source, contentStart)];
-    if (first === undefined || " \t\n|".includes(first))
-      return spanError("Unsupported command-style braced parameter expansion", start);
-  }
+  if (isBrace && " \t\n|".includes(source[skipContinuations(source, contentStart)] ?? "\n"))
+    return spanError("Unsupported command-style braced parameter expansion", start);
+  const pattern = isBrace ? detectBracePattern(source, contentStart, parse) : null;
+  let phase: "none" | "pattern" | "replacePattern" = "none";
+  let hadDynamicExpansion = false;
   const subshells: ShellEvent[][] = [];
-  let depth = isBrace ? 1 : 2;
+  const finish = (end: number) =>
+    spanOk(source.slice(start, end + 1), end, subshells, hadDynamicExpansion);
+  let depth = mode === "arithmetic" ? 2 : 1;
   let quote: "'" | '"' | null = null;
+  const close = isBrace ? "}" : mode === "bracket" ? "]" : ")";
+  const open = mode === "bracket" ? "[" : "(";
   for (let index = contentStart; index < source.length; index += 1) {
     const character = source[index]!;
     if (quote === "'") {
       if (character === "'") quote = null;
-    } else if (character === "\\") {
+      continue;
+    }
+    if (pattern && index === pattern[1]) phase = pattern[0];
+    else if (
+      pattern &&
+      phase === "replacePattern" &&
+      !quote &&
+      character === "/" &&
+      index >= pattern[2]
+    )
+      phase = "none";
+    const allowSingle = !inDouble || phase !== "none";
+    const afterDollar = character === "$" ? skipContinuations(source, index + 1) : -1;
+    if (character === "\\") {
       if (++index >= source.length)
         return spanError(`Trailing backslash in ${mode} expansion`, index);
-      if (source[index] === "\r" && source[index + 1] === "\n") index += 1;
-    } else if (
-      quote === null &&
-      !inDouble &&
-      character === "$" &&
-      source[skipContinuations(source, index + 1)] === "'"
-    ) {
-      const ansi = scanAnsiC(source, skipContinuations(source, index + 1) + 1);
+      if (isContinuationAt(source, index)) index += 1;
+    } else if (quote === null && allowSingle && afterDollar !== -1 && source[afterDollar] === "'") {
+      const ansi = scanAnsiC(source, afterDollar + 1);
       if (ansi.error) return spanError(ansi.error, index);
       index = ansi.endIndex;
     } else {
@@ -251,27 +273,29 @@ export function scanBalancedSpan(
       );
       if (nested) {
         if (nested.error) return nested;
+        hadDynamicExpansion = true;
         subshells.push(...nested.subshells);
         index = nested.endIndex;
       } else if (character === quote) quote = null;
-      else if (quote === null && (character === '"' || (character === "'" && isBrace && !inDouble)))
+      else if (
+        quote === null &&
+        (character === '"' || (character === "'" && mode !== "arithmetic" && allowSingle))
+      )
         quote = character;
-      else if (!isBrace && quote === null && character === "(") depth += 1;
-      else if (quote === null && character === (isBrace ? "}" : ")")) {
+      else if (!isBrace && quote === null && character === open) depth += 1;
+      else if (quote === null && character === close) {
         depth -= 1;
-        if (isBrace && depth === 0)
-          return { raw: source.slice(start, index + 1), endIndex: index, subshells, error: null };
-        if (!isBrace && depth === 1) {
+        if (mode !== "arithmetic" && depth === 0) return finish(index);
+        if (mode === "arithmetic" && depth === 1) {
           const next = skipContinuations(source, index + 1);
-          return source[next] === ")"
-            ? { raw: source.slice(start, next + 1), endIndex: next, subshells, error: null }
-            : null;
+          return source[next] === ")" ? finish(next) : null;
         }
-      }
+      } else if (afterDollar !== -1 && DYNAMIC_DOLLAR.test(source[afterDollar] ?? ""))
+        hadDynamicExpansion = true;
     }
   }
   return spanError(
-    isBrace ? "Unclosed braced parameter expansion" : "Unclosed or unbalanced arithmetic expansion",
+    `Unclosed ${mode === "brace" ? "braced parameter expansion" : mode === "bracket" ? "array subscript" : "or unbalanced arithmetic expansion"}`,
     start,
   );
 }
@@ -279,27 +303,23 @@ export function scanBalancedSpan(
 interface AssignTracker {
   stage: "start" | "name" | "sub" | "post" | "plus" | "done" | "bad";
   depth: number;
-  hasSub: boolean;
   subChars: number;
 }
 function stepAssign(tracker: AssignTracker, character: string): void {
-  const { stage } = tracker;
-  if (stage === "done" || stage === "bad") return;
-  if (stage === "start") tracker.stage = /[A-Za-z_]/.test(character) ? "name" : "bad";
-  else if (stage === "name") {
+  if (tracker.stage === "done" || tracker.stage === "bad") return;
+  if (tracker.stage === "start") tracker.stage = /[A-Za-z_]/.test(character) ? "name" : "bad";
+  else if (tracker.stage === "name") {
     if (/[A-Za-z0-9_]/.test(character)) return;
-    if (character === "[" && !tracker.hasSub)
-      Object.assign(tracker, { hasSub: true, depth: 1, subChars: 0, stage: "sub" });
+    if (character === "[") Object.assign(tracker, { depth: 1, subChars: 0, stage: "sub" });
     else tracker.stage = character === "+" ? "plus" : character === "=" ? "done" : "bad";
-  } else if (stage === "sub") {
+  } else if (tracker.stage === "sub") {
     if (character === "[") tracker.depth += 1;
     else if (character === "]" && --tracker.depth === 0) {
       tracker.stage = tracker.subChars > 0 ? "post" : "bad";
       return;
     }
     tracker.subChars += 1;
-  } else if (stage === "post")
-    tracker.stage = character === "+" ? "plus" : character === "=" ? "done" : "bad";
+  } else if (tracker.stage === "post" && character === "+") tracker.stage = "plus";
   else tracker.stage = character === "=" ? "done" : "bad";
 }
 
@@ -309,16 +329,13 @@ export function scanWord(
   parse: ShellEventsParser,
   allowSubscript = false,
 ): WordScanResult {
-  let value = "";
+  let [value, hadDynamicExpansion, hadEscape] = ["", false, false];
   let quoted: "none" | "single" | "double" = "none";
-  let hadDynamicExpansion = false;
-  let hadEscape = false;
   let quote: "'" | '"' | null = null;
-  const assign: AssignTracker = { stage: "start", depth: 0, hasSub: false, subChars: 0 };
+  const assign: AssignTracker = { stage: "start", depth: 0, subChars: 0 };
   const subshells: ShellEvent[][] = [];
-  const promote = (next: "single" | "double") => {
-    if (next === "double" || quoted === "none") quoted = next;
-  };
+  const promote = (next: "single" | "double") =>
+    next === "double" || quoted === "none" ? (quoted = next) : null;
   const bump = (length: number) => {
     if (assign.stage === "sub") assign.subChars += length;
     else if (assign.stage !== "done") assign.stage = "bad";
@@ -405,18 +422,15 @@ export function scanConditionalBlock(source: string, start: number, parse: Shell
     index = skipTrivia(source, index, true);
     if (index >= source.length) break;
     const character = source[index]!;
-    if ("&|()<>".includes(character) && !(character === "<" || character === ">")) index += 1;
+    if ("&|()".includes(character)) index += 1;
     else if (character === ";") return bad("Unexpected ';' in [[ conditional expression");
-    else if (
-      (character === "<" || character === ">") &&
-      source[skipContinuations(source, index + 1)] === "("
-    ) {
-      const processSubstitution = scanNestedExpansion(source, index, false, true, parse)!;
-      if (processSubstitution.error) return bad(processSubstitution.error);
+    else if ("<>".includes(character) && source[skipContinuations(source, index + 1)] === "(") {
+      const process = scanNestedExpansion(source, index, false, true, parse)!;
+      if (process.error) return bad(process.error);
       hasContent = true;
-      subshells.push(...processSubstitution.subshells);
-      index = processSubstitution.endIndex + 1;
-    } else if (character === "<" || character === ">") index += 1;
+      subshells.push(...process.subshells);
+      index = process.endIndex + 1;
+    } else if ("<>".includes(character)) index += 1;
     else {
       const word = scanWord(source, index, parse);
       if (word.error || word.nextIndex <= index)
@@ -427,7 +441,7 @@ export function scanConditionalBlock(source: string, start: number, parse: Shell
         return {
           endIndex: index,
           subshells,
-          error: hasContent ? (null as string | null) : "Empty [[ conditional expression",
+          error: hasContent ? null : "Empty [[ conditional expression",
         };
       hasContent = true;
     }
@@ -439,33 +453,43 @@ export function scanArrayInitializer(source: string, start: number, parse: Shell
   const subshells: ShellEvent[][] = [];
   let hadDynamicExpansion = false;
   const fail = (error: string) => ({ ...spanError(error, source.length), hadDynamicExpansion });
+  const merge = (dynamic: boolean | undefined, nested: ShellEvent[][]) => {
+    hadDynamicExpansion ||= Boolean(dynamic);
+    subshells.push(...nested);
+  };
   for (let index = start + 1; index < source.length;) {
     index = skipTrivia(source, index, true);
     if (index >= source.length) break;
     const character = source[index]!;
+    let [wordStart, allowEmpty] = [index, false];
     if (character === ")") {
       const after = source[skipContinuations(source, index + 1)];
       if (after !== undefined && !" \t\n;&|<>()".includes(after))
         return fail("Unexpected trailing character after array initializer");
-      return {
-        raw: source.slice(start, index + 1),
-        endIndex: index,
-        subshells,
-        hadDynamicExpansion,
-        error: null as string | null,
-      };
+      return spanOk(source.slice(start, index + 1), index, subshells, hadDynamicExpansion);
     }
+    if (character === "[") {
+      const bracket = scanBalancedSpan(source, index, "bracket", false, parse, index + 1);
+      if (!bracket || bracket.error) return fail(bracket?.error ?? "Unclosed array subscript");
+      const after = skipContinuations(source, bracket.endIndex + 1);
+      const opEnd = source[after] === "+" ? skipContinuations(source, after + 1) : after;
+      if (source[opEnd] === "=") {
+        if (bracket.endIndex === index + 1) return fail("Empty array subscript");
+        merge(bracket.hadDynamicExpansion, bracket.subshells);
+        [wordStart, allowEmpty] = [opEnd + 1, true];
+      }
+    }
+    const unexpected = `Unexpected '${character}' inside array initializer`;
     if (
-      ";&|(".includes(character) ||
-      ((character === "<" || character === ">") &&
-        source[skipContinuations(source, index + 1)] !== "(")
+      !allowEmpty &&
+      (";&|(".includes(character) ||
+        ("<>".includes(character) && source[skipContinuations(source, index + 1)] !== "("))
     )
-      return fail(`Unexpected '${character}' inside array initializer`);
-    const element = scanWord(source, index, parse);
-    if (element.error || element.nextIndex <= index)
-      return fail(element.error ?? `Unexpected '${character}' inside array initializer`);
-    hadDynamicExpansion ||= element.hadDynamicExpansion;
-    subshells.push(...element.subshells);
+      return fail(unexpected);
+    const element = scanWord(source, wordStart, parse);
+    if (element.error || (!allowEmpty && element.nextIndex <= wordStart))
+      return fail(element.error ?? unexpected);
+    merge(element.hadDynamicExpansion, element.subshells);
     index = element.nextIndex;
   }
   return fail("Unclosed array initializer");
