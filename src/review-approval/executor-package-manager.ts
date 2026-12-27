@@ -15,183 +15,172 @@ export interface ParsedPackageManagerInvocation {
 type MutableInvocation = {
   -readonly [Key in keyof ParsedPackageManagerInvocation]: ParsedPackageManagerInvocation[Key];
 };
-type ManagerProfile = {
-  readonly workspaceValue: boolean;
-  readonly workspaceRootBoolean: boolean;
-  readonly testAliases: boolean;
-  readonly inertFlags: ReadonlySet<string>;
-};
 
 const words = (text: string): ReadonlySet<string> => new Set(text.split(/\s+/));
-const MANAGERS = words("npm pnpm pnpm.sh yarn bun");
-const RUNNERS = words("npx pnpx bunx");
-const NPM_SHORTHAND = words("test t tst start stop restart");
+const SUPPORTED_MANAGERS = words("npm pnpm pnpm.sh");
+const UNSUPPORTED_MANAGERS = words("yarn bun corepack");
+const PACKAGE_RUNNERS = words("npx pnpx bunx");
+const INERT_BOOLEAN_FLAGS = words("--silent -s --quiet -q --if-present --color --no-color");
 const DIRECTORY_FLAGS = words("--dir -C --prefix --cwd");
-const WORKSPACE_FLAGS = words("--workspace -w");
-const REJECTED_FLAGS = words("--workspaces -r --recursive --filter -F");
-const BUN_BLOCKED = words("test repl upgrade");
-const SCRIPT_EXT = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
-const DEFAULT_INERT = words("--silent -s --quiet -q --if-present --color --no-color");
-const NPM_INERT = words(
-  "--silent -s --quiet -q --if-present --color --no-color --ignore-scripts --foreground-scripts --no-audit --no-fund --no-progress --prefer-offline --offline",
+const NPM_WORKSPACE_FLAGS = words("--workspace -w");
+const NPM_RUN_SUBCOMMANDS = words("run run-script rum urn");
+const PNPM_RUN_SUBCOMMANDS = words("run run-script");
+const REJECTED_INTERCEPTED_FLAGS = words(
+  "--workspaces -ws --workspace-root --filter -F -r --recursive --script-shell --shell-mode -c --userconfig --globalconfig --pnpmfile",
 );
-const BUILTINS = words(
-  "install i add remove rm uninstall un uni update up upgrade outdated list ls ll la why info view show v pack publish stage login logout whoami config c set get cache store link unlink rebuild rb prune dedupe audit fund init create patch patch-commit patch-remove import fetch deploy setup version change lane help completion bin root prefix exec dlx run run-script set-script ss tasks pipeline ci clean-install it install-test ic install-clean ci-clean docs home repo bugs issues search s se find explore token team owner org access deprecate undeprecate dist-tag dist-tags ping profile star unstar stars unpublish workspaces pm self-update approve-builds ignored-builds licenses licences sbom catalogs peers doctor server env runtime rt shim clean purge cat-index cat-file find-hash recursive multi m edit",
+const NPM_SAFE_NON_DELEGATING_SUBCOMMANDS = words(
+  "ci clean-install install i pack publish audit ls list outdated why explain fund cache config prefix root whoami ping",
 );
-const PNPM: ManagerProfile = {
-  workspaceValue: false,
-  workspaceRootBoolean: true,
-  testAliases: true,
-  inertFlags: DEFAULT_INERT,
-};
-const BASIC: ManagerProfile = {
-  workspaceValue: false,
-  workspaceRootBoolean: false,
-  testAliases: false,
-  inertFlags: DEFAULT_INERT,
-};
-const PROFILES: Readonly<Record<string, ManagerProfile>> = {
-  npm: {
-    workspaceValue: true,
-    workspaceRootBoolean: false,
-    testAliases: true,
-    inertFlags: NPM_INERT,
-  },
-  pnpm: PNPM,
-  "pnpm.sh": PNPM,
-  yarn: BASIC,
-  bun: BASIC,
-};
+const PNPM_FORBIDDEN_SUBCOMMANDS = words(
+  "add remove rm un unlink link ln update up upgrade rebuild rb patch patch-commit patch-remove env setup init import deploy server",
+);
+const PNPM_SAFE_NON_DELEGATING_SUBCOMMANDS = words(
+  "install i pack publish fetch prune store cache list ls ll la outdated audit licenses why root bin doctor dedupe config get cat-index cat-file find-hash",
+);
 
 const isDoubleDash = (token: ShellToken): boolean =>
   token.value === "--" && !token.hadDynamicExpansion;
 const isFlag = (token: ShellToken): boolean => token.value.startsWith("-") && token.value !== "-";
 const fail = (result: MutableInvocation, reason: string): ParsedPackageManagerInvocation =>
   Object.assign(result, { unsupportedReason: reason });
-const rejectFlag = (result: MutableInvocation, reason: string): number => (
-  fail(result, reason),
-  -1
-);
+const rejectFlag = (result: MutableInvocation, reason: string): number => {
+  fail(result, reason);
+  return -1;
+};
 
-function readSelector(
+export function isPackageManagerBinary(commandToken: string): boolean {
+  const name = baseNameOf(commandToken);
+  return (
+    SUPPORTED_MANAGERS.has(name) || UNSUPPORTED_MANAGERS.has(name) || PACKAGE_RUNNERS.has(name)
+  );
+}
+
+function readUniqueSelector(
   tokens: readonly ShellToken[],
   index: number,
-  flag: string,
+  flagName: string,
   field: "directoryOverride" | "workspaceSelector",
   result: MutableInvocation,
 ): number {
-  if (result[field] !== null)
+  if (result[field] !== null) {
     return rejectFlag(
       result,
       field === "directoryOverride"
         ? "Repeated package-manager directory selector is not supported"
         : "Multiple package-manager workspace selectors are not supported",
     );
-  const parsed = readFlagValue(tokens, index, flag);
+  }
+  const parsed = readFlagValue(tokens, index, flagName);
   if ("error" in parsed) return rejectFlag(result, parsed.error);
   result[field] = parsed.token.value;
   return parsed.nextIndex;
+}
+
+function resolveFlagName(tokenValue: string, isNpm: boolean): string {
+  const { name, inlineValue } = splitFlag(tokenValue);
+  if (REJECTED_INTERCEPTED_FLAGS.has(name)) return name;
+  if (inlineValue !== null || tokenValue.startsWith("--") || tokenValue.length <= 2) return name;
+  const prefix = tokenValue.slice(0, 2);
+  if (prefix === "-C" || prefix === "-F" || (isNpm && prefix === "-w")) return prefix;
+  return name;
 }
 
 function consumeFlag(
   tokens: readonly ShellToken[],
   index: number,
   result: MutableInvocation,
-  profile: ManagerProfile,
+  isNpm: boolean,
+  strictAllowlist: boolean,
 ): number {
   const token = tokens[index]!;
   if (!isFlag(token)) return -1;
-  if (token.hadDynamicExpansion)
+  if (token.hadDynamicExpansion) {
     return rejectFlag(result, `Unsupported dynamic package manager flag "${token.value}"`);
-  const { name, inlineValue } = splitFlag(token.value);
-  const prefix = token.value.slice(0, 2);
-  const flag =
-    inlineValue === null &&
-    !token.value.startsWith("--") &&
-    token.value.length > 2 &&
-    (prefix === "-C" || prefix === "-F" || (prefix === "-w" && profile.workspaceValue))
-      ? prefix
-      : name;
-  if (profile.workspaceRootBoolean && (flag === "--workspace-root" || flag === "-w")) {
-    if (inlineValue !== null) return rejectFlag(result, `Flag "${flag}" does not accept a value`);
-    if (result.directoryOverride !== null)
-      return rejectFlag(result, "Repeated package-manager directory selector is not supported");
-    result.directoryOverride = ".";
-    return index + 1;
   }
-  if (REJECTED_FLAGS.has(flag)) return rejectFlag(result, `Unsupported workspace flag "${flag}"`);
-  if (DIRECTORY_FLAGS.has(flag))
-    return readSelector(tokens, index, flag, "directoryOverride", result);
-  if (profile.workspaceValue && WORKSPACE_FLAGS.has(flag))
-    return readSelector(tokens, index, flag, "workspaceSelector", result);
-  if (profile.inertFlags.has(flag))
+  const { inlineValue } = splitFlag(token.value);
+  const flagName = resolveFlagName(token.value, isNpm);
+  if (REJECTED_INTERCEPTED_FLAGS.has(flagName) || (!isNpm && flagName === "-w")) {
+    return rejectFlag(result, `Unsupported package manager flag "${flagName}"`);
+  }
+  if (DIRECTORY_FLAGS.has(flagName)) {
+    return readUniqueSelector(tokens, index, flagName, "directoryOverride", result);
+  }
+  if (isNpm && NPM_WORKSPACE_FLAGS.has(flagName)) {
+    return readUniqueSelector(tokens, index, flagName, "workspaceSelector", result);
+  }
+  if (INERT_BOOLEAN_FLAGS.has(flagName)) {
     return inlineValue !== null
-      ? rejectFlag(result, `Flag "${flag}" does not accept a value`)
+      ? rejectFlag(result, `Flag "${flagName}" does not accept a value`)
       : index + 1;
-  return rejectFlag(result, `Unsupported package manager flag "${flag}"`);
+  }
+  if (strictAllowlist) {
+    return rejectFlag(result, `Unsupported package manager flag "${flagName}"`);
+  }
+  return index + 1;
 }
 
-function scanTrailingNpm(
+function scanTrailingInterceptedFlags(
   tokens: readonly ShellToken[],
   startIndex: number,
   result: MutableInvocation,
-  profile: ManagerProfile,
+  isNpm: boolean,
 ): ParsedPackageManagerInvocation {
-  if (result.packageManager !== "npm") return result;
   for (let index = startIndex; index < tokens.length && !isDoubleDash(tokens[index]!);) {
-    index = isFlag(tokens[index]!) ? consumeFlag(tokens, index, result, profile) : index + 1;
+    index = isFlag(tokens[index]!) ? consumeFlag(tokens, index, result, isNpm, false) : index + 1;
     if (result.unsupportedReason) return result;
   }
   return result;
 }
 
-function parseExec(
-  tokens: readonly ShellToken[],
-  cursor: number,
-  result: MutableInvocation,
-): ParsedPackageManagerInvocation {
-  if (result.packageManager === "npm")
-    return fail(result, "Package runner execution is not supported");
-  if (result.packageManager === "bun")
-    return fail(result, "bun exec executes a shell script string and is not supported");
-  if (result.packageManager === "yarn") return fail(result, "yarn exec is not supported");
-  const nextToken = tokens[cursor + 1];
-  if (!nextToken) return fail(result, "Missing command after exec subcommand");
-  if (!isDoubleDash(nextToken) && isFlag(nextToken))
-    return fail(result, `Unsupported pnpm exec flag "${nextToken.value}"`);
-  const execTokens = tokens.slice(isDoubleDash(nextToken) ? cursor + 2 : cursor + 1);
-  return execTokens.length === 0
-    ? fail(result, "Missing command after exec subcommand")
-    : Object.assign(result, { unwrappedExecTokens: execTokens });
-}
-
-function parseRun(
+function parseRunSubcommand(
   tokens: readonly ShellToken[],
   startIndex: number,
   result: MutableInvocation,
-  profile: ManagerProfile,
+  isNpm: boolean,
 ): ParsedPackageManagerInvocation {
-  let afterSeparator = false;
   for (let index = startIndex; index < tokens.length;) {
     const token = tokens[index]!;
-    if (!afterSeparator && isDoubleDash(token)) {
-      afterSeparator = true;
-      index += 1;
-    } else if (!afterSeparator && isFlag(token)) {
-      index = consumeFlag(tokens, index, result, profile);
-      if (result.unsupportedReason) return result;
-    } else {
-      Object.assign(result, {
-        delegatedScript: token.value,
-        delegatedScriptHadDynamicExpansion: token.hadDynamicExpansion,
-      });
-      return scanTrailingNpm(tokens, index + 1, result, profile);
+    if (isDoubleDash(token)) {
+      return fail(result, "Option separator '--' before script name is not supported");
     }
+    if (isFlag(token)) {
+      index = consumeFlag(tokens, index, result, isNpm, true);
+      if (result.unsupportedReason) return result;
+      continue;
+    }
+    if (!token.value) {
+      return fail(
+        Object.assign(result, { delegatedScript: "" }),
+        'Package manager "run" subcommand is missing a script name',
+      );
+    }
+    Object.assign(result, {
+      delegatedScript: token.value,
+      delegatedScriptHadDynamicExpansion: token.hadDynamicExpansion,
+    });
+    return scanTrailingInterceptedFlags(tokens, index + 1, result, isNpm);
   }
   return fail(
     Object.assign(result, { delegatedScript: "" }),
     'Package manager "run" subcommand is missing a script name',
   );
+}
+
+function parsePnpmExec(
+  tokens: readonly ShellToken[],
+  subcommandIndex: number,
+  result: MutableInvocation,
+): ParsedPackageManagerInvocation {
+  const nextToken = tokens[subcommandIndex + 1];
+  if (!nextToken) return fail(result, "Missing command after exec subcommand");
+  if (!isDoubleDash(nextToken) && isFlag(nextToken)) {
+    return fail(result, `Unsupported pnpm exec flag "${nextToken.value}"`);
+  }
+  const execTokens = tokens.slice(
+    isDoubleDash(nextToken) ? subcommandIndex + 2 : subcommandIndex + 1,
+  );
+  if (execTokens.length === 0) return fail(result, "Missing command after exec subcommand");
+  return Object.assign(result, { unwrappedExecTokens: execTokens });
 }
 
 export function parsePackageManagerInvocation(
@@ -210,57 +199,75 @@ export function parsePackageManagerInvocation(
     unwrappedExecTokens: null,
     unsupportedReason: null,
   };
-  if (RUNNERS.has(packageManager)) return fail(result, "Package runner execution is not supported");
-  if (!MANAGERS.has(packageManager)) return null;
-  const profile = PROFILES[packageManager]!;
+  if (PACKAGE_RUNNERS.has(packageManager)) {
+    return fail(result, "Package runner execution is not supported");
+  }
+  if (UNSUPPORTED_MANAGERS.has(packageManager)) {
+    return fail(result, `Package manager '${packageManager}' is not supported; use pnpm or npm`);
+  }
+  if (!SUPPORTED_MANAGERS.has(packageManager)) return null;
+  const isNpm = packageManager === "npm";
   let cursor = 1;
   while (cursor < tokens.length) {
     const token = tokens[cursor]!;
-    if (isDoubleDash(token)) return result;
-    const nextIndex = consumeFlag(tokens, cursor, result, profile);
+    if (isDoubleDash(token)) {
+      return fail(
+        result,
+        "Option separator '--' before package-manager subcommand is not supported",
+      );
+    }
+    const nextIndex = consumeFlag(tokens, cursor, result, isNpm, true);
     if (result.unsupportedReason) return result;
-    if (nextIndex !== -1) {
-      cursor = nextIndex;
-      continue;
-    }
-    if (packageManager === "yarn" && token.value === "workspace" && !token.hadDynamicExpansion) {
-      if (result.workspaceSelector !== null)
-        return fail(result, "Multiple package-manager workspace selectors are not supported");
-      const selectorToken = tokens[cursor + 1];
-      if (!selectorToken || selectorToken.hadDynamicExpansion || isFlag(selectorToken))
-        return fail(result, "Missing or invalid yarn workspace selector");
-      result.workspaceSelector = selectorToken.value;
-      cursor += 2;
-      continue;
-    }
-    break;
+    if (nextIndex === -1) break;
+    cursor = nextIndex;
   }
   if (cursor >= tokens.length) return result;
   const subcommandToken = tokens[cursor]!;
   const subcommand = subcommandToken.value;
-  if (subcommand === "dlx" || (packageManager === "bun" && subcommand === "x"))
-    return fail(result, "Package runner execution is not supported");
-  if (subcommand === "exec") return parseExec(tokens, cursor, result);
-  if (subcommand === "run" || subcommand === "run-script")
-    return parseRun(tokens, cursor + 1, result, profile);
-  if (packageManager === "yarn" && subcommand === "node" && !subcommandToken.hadDynamicExpansion)
-    return Object.assign(result, { unwrappedExecTokens: tokens.slice(cursor) });
-  if (packageManager === "bun" && !subcommandToken.hadDynamicExpansion) {
-    if (BUN_BLOCKED.has(subcommand))
-      return fail(result, `Bun subcommand "${subcommand}" is not supported`);
-    if (subcommand.includes("/") || SCRIPT_EXT.test(subcommand))
-      return fail(result, "Direct Bun script execution is not supported");
+  if (isNpm) {
+    if (NPM_RUN_SUBCOMMANDS.has(subcommand)) {
+      return parseRunSubcommand(tokens, cursor + 1, result, true);
+    }
+    if (subcommand === "exec" || subcommand === "x") {
+      return fail(result, "Package runner execution is not supported");
+    }
+    if (
+      subcommand === "test" ||
+      subcommand === "t" ||
+      subcommand === "tst" ||
+      subcommand === "start" ||
+      subcommand === "stop"
+    ) {
+      const delegatedScript = subcommand === "t" || subcommand === "tst" ? "test" : subcommand;
+      Object.assign(result, {
+        delegatedScript,
+        delegatedScriptHadDynamicExpansion: subcommandToken.hadDynamicExpansion,
+        isShorthandInvocation: true,
+      });
+      return scanTrailingInterceptedFlags(tokens, cursor + 1, result, true);
+    }
+    if (NPM_SAFE_NON_DELEGATING_SUBCOMMANDS.has(subcommand)) return result;
+    return fail(result, `Unsupported npm subcommand '${subcommand}'`);
   }
-  const ignored =
-    packageManager === "npm"
-      ? !NPM_SHORTHAND.has(subcommand)
-      : !subcommandToken.hadDynamicExpansion && BUILTINS.has(subcommand);
-  if (ignored) return result;
+  if (PNPM_RUN_SUBCOMMANDS.has(subcommand)) {
+    return parseRunSubcommand(tokens, cursor + 1, result, false);
+  }
+  if (subcommand === "exec") return parsePnpmExec(tokens, cursor, result);
+  if (subcommand === "dlx" || subcommand === "create") {
+    return fail(result, "Package runner execution is not supported");
+  }
+  if (PNPM_FORBIDDEN_SUBCOMMANDS.has(subcommand)) {
+    return fail(result, `Unsupported pnpm subcommand '${subcommand}'`);
+  }
+  if (PNPM_SAFE_NON_DELEGATING_SUBCOMMANDS.has(subcommand)) return result;
+  if (subcommand.includes("/") || subcommand.includes("\\")) {
+    return fail(result, `Unsupported pnpm subcommand '${subcommand}'`);
+  }
+  const delegatedScript = subcommand === "t" || subcommand === "tst" ? "test" : subcommand;
   Object.assign(result, {
-    delegatedScript:
-      profile.testAliases && (subcommand === "t" || subcommand === "tst") ? "test" : subcommand,
+    delegatedScript,
     delegatedScriptHadDynamicExpansion: subcommandToken.hadDynamicExpansion,
     isShorthandInvocation: true,
   });
-  return scanTrailingNpm(tokens, cursor + 1, result, profile);
+  return scanTrailingInterceptedFlags(tokens, cursor + 1, result, false);
 }

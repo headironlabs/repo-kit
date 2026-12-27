@@ -4,6 +4,7 @@ import {
   extractNodeScriptInvocations,
   extractScriptDelegations,
   extractScriptFileReferences,
+  isPackageManagerBinary,
   parseNodeInvocation,
   parsePackageManagerInvocation,
 } from "./executor-cli-parser.ts";
@@ -50,7 +51,7 @@ describe("parseNodeInvocation flags and entrypoints", () => {
     }
   });
 
-  it("rejects unsupported flags, stdin, debugger subcommand, and empty --run", () => {
+  it("rejects unsupported flags, stdin before/after separator, debugger subcommand, and empty --run", () => {
     const cases: ReadonlyArray<readonly [readonly string[], RegExp]> = [
       [
         ["node", "--experimental-default-config-file", "a.mjs"],
@@ -64,10 +65,19 @@ describe("parseNodeInvocation flags and entrypoints", () => {
       [["node", "--test=true", "a.test.ts"], /does not accept a value/],
       [["node", "inspect", "app.mjs"], /inspect/],
       [["node", "-"], /stdin/],
+      [["node", "--", "-"], /stdin/],
+      [["node", "--test", "--", "-"], /stdin/],
+      [["node", "--test", "a.test.ts", "-"], /stdin/],
       [["node", "--run", ""], /missing a script name/],
+      [["node", "--run="], /missing a script name/],
     ];
     for (const [tokens, pattern] of cases) {
-      assert.match(parseNodeInvocation(tokens.map(bare))?.unsupportedReason ?? "", pattern);
+      const parsed = parseNodeInvocation(tokens.map(bare));
+      assert.match(parsed?.unsupportedReason ?? "", pattern, tokens.join(" "));
+      if (pattern.source === "stdin") {
+        assert.equal(parsed?.readsStdin, true, tokens.join(" "));
+        assert.equal(parsed?.entrypoint, null, tokens.join(" "));
+      }
     }
   });
 
@@ -117,11 +127,13 @@ describe("parseNodeInvocation test, bench, and reporter modes", () => {
     assert.equal(benchParsed?.isTestMode, false);
     assert.deepEqual(benchParsed?.testTargets, ["benches/a.bench.ts", "benches/b.bench.ts"]);
 
-    const runParsed = parseNodeInvocation(["node", "--run", "check:docs"].map(bare));
+    const runParsed = parseNodeInvocation(
+      ["node", "--run", "check:docs", "--require", "./ignored.cjs"].map(bare),
+    );
     assert.equal(runParsed?.delegatedScript, "check:docs");
-    assert.equal(runParsed?.delegatedScriptHadDynamicExpansion, false);
+    assert.deepEqual(runParsed?.preloadSpecifiers, []);
+    assert.equal(runParsed?.entrypoint, null);
     assert.equal(runParsed?.unsupportedReason, null);
-
     assert.equal(parseNodeInvocation(["node", "--version"].map(bare))?.isInfoOnly, true);
   });
 
@@ -153,7 +165,7 @@ describe("parseNodeInvocation test, bench, and reporter modes", () => {
     }
   });
 
-  it("captures inline evaluations, frozen files, and stops flags after inline-eval positionals", () => {
+  it("handles inline eval flags before positionals and stops at argv[1] including '-'", () => {
     const parsed = parseNodeInvocation([
       ...[
         "node",
@@ -178,17 +190,20 @@ describe("parseNodeInvocation test, bench, and reporter modes", () => {
     ]);
     assert.deepEqual(parsed?.testTargets, ["tools/a.test.ts"]);
 
+    const evalThenDash = parseNodeInvocation(["node", "-e", "1", "-"].map(bare));
+    assert.equal(evalThenDash?.readsStdin, false);
+    assert.equal(evalThenDash?.entrypoint, null);
+
     const positionalPreload = parseNodeInvocation(
-      ["node", "-e", "console.log(process.argv)", "marker", "--require", "./hook.cjs"].map(bare),
+      ["node", "-e", "1", "posArg", "--require", "./hook.cjs"].map(bare),
     );
     assert.equal(positionalPreload?.unsupportedReason, null);
     assert.deepEqual(positionalPreload?.preloadSpecifiers, []);
     assert.equal(positionalPreload?.entrypoint, null);
 
-    const positionalRun = parseNodeInvocation(
-      ["node", "-e", "console.log(1)", "marker", "--run", "build"].map(bare),
-    );
-    assert.equal(positionalRun?.delegatedScript, null);
+    const flagAfterEval = parseNodeInvocation(["node", "-e", "1", "--title=check"].map(bare));
+    assert.equal(flagAfterEval?.unsupportedReason, null);
+    assert.equal(flagAfterEval?.inlineEvaluationEntries.length, 1);
     assert.equal(parseNodeInvocation(["bash", "script.sh"].map(bare)), null);
   });
 });
@@ -205,6 +220,7 @@ describe("command extraction helpers and re-exports", () => {
     ]);
     assert.deepEqual(extractScriptDelegations("command -v node"), []);
     assert.deepEqual(extractScriptDelegations("pnpm exec -- node --run build"), ["build"]);
+    assert.equal(isPackageManagerBinary("bun"), true);
     assert.equal(parsePackageManagerInvocation(["pnpm", "t"].map(bare))?.delegatedScript, "test");
   });
 

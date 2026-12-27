@@ -10,6 +10,7 @@ import {
 import { tokenizeShellEvents, type ShellToken } from "./executor-shell.ts";
 
 export {
+  isPackageManagerBinary,
   parsePackageManagerInvocation,
   type ParsedPackageManagerInvocation,
 } from "./executor-package-manager.ts";
@@ -18,6 +19,7 @@ export interface InlineEvaluationEntry {
   readonly code: string;
   readonly hadDynamicExpansion: boolean;
 }
+
 export interface ParsedNodeInvocation {
   readonly delegatedScript: string | null;
   readonly delegatedScriptHadDynamicExpansion: boolean;
@@ -34,6 +36,7 @@ export interface ParsedNodeInvocation {
   readonly isBenchMode: boolean;
   readonly isTestOrBenchMode: boolean;
   readonly isInfoOnly: boolean;
+  readonly readsStdin: boolean;
   readonly unrecognizedFlag: string | null;
   readonly unsupportedReason: string | null;
 }
@@ -53,6 +56,8 @@ const isRelativeLocal = (value: string): boolean =>
   value.startsWith("./") || value.startsWith("../");
 const isDoubleDash = (token: ShellToken): boolean =>
   token.value === "--" && !token.hadDynamicExpansion;
+const isStdinToken = (token: ShellToken): boolean =>
+  token.value === "-" && !token.hadDynamicExpansion;
 const isLocalTarget = (target: string, allowBare: boolean): boolean =>
   Boolean(target) &&
   !/^(?:\/|node:)/.test(target) &&
@@ -72,12 +77,12 @@ function recordValueFlag(
   token: ShellToken,
   valueIndex: number,
 ): void {
-  if (nodeFlags.NODE_INLINE_EVAL_FLAGS.has(flagName))
+  if (nodeFlags.NODE_INLINE_EVAL_FLAGS.has(flagName)) {
     result.inlineEvaluationEntries.push({
       code: token.value,
       hadDynamicExpansion: token.hadDynamicExpansion,
     });
-  else if (
+  } else if (
     nodeFlags.NODE_PRELOAD_FLAGS.has(flagName) ||
     (flagName === "--test-reporter" && !nodeFlags.NODE_BUILTIN_TEST_REPORTERS.has(token.value)) ||
     (flagName === "--bench-reporter" && !nodeFlags.NODE_BUILTIN_BENCH_REPORTERS.has(token.value))
@@ -85,9 +90,9 @@ function recordValueFlag(
     result.preloadSpecifiers.push(token.value);
     result.preloadTokenIndices.push(valueIndex);
   } else if (flagName === "--test-global-setup") result.localEntrypoints.push(token.value);
-  else if (flagName === "--env-file" || flagName === "--openssl-config")
+  else if (flagName === "--env-file" || flagName === "--openssl-config") {
     result.requiredFrozenFiles.push(token.value);
-  else if (flagName === "--env-file-if-exists") result.requiredFrozenPaths.push(token.value);
+  } else if (flagName === "--env-file-if-exists") result.requiredFrozenPaths.push(token.value);
 }
 
 function consumeNodeFlag(
@@ -96,8 +101,9 @@ function consumeNodeFlag(
   result: MutableNode,
 ): number | null {
   const token = tokens[index]!;
-  if (token.hadDynamicExpansion)
+  if (token.hadDynamicExpansion) {
     return stopNode(result, `Unsupported dynamic Node flag "${token.value}"`);
+  }
   const { name: flagName, inlineValue } = splitFlag(token.value);
   if (flagName === "--run") {
     const parsed = readFlagValue(tokens, index, "--run");
@@ -113,12 +119,14 @@ function consumeNodeFlag(
   if (
     nodeFlags.NODE_UNSUPPORTED_BOOLEAN_FLAGS.has(flagName) ||
     nodeFlags.NODE_UNSUPPORTED_VALUE_FLAGS.has(flagName)
-  )
+  ) {
     return stopNode(result, `Unsupported Node flag "${flagName}"`);
+  }
   if (nodeFlags.NODE_OPTIONAL_EQUALS_FLAGS.has(flagName)) return index + 1;
   if (nodeFlags.NODE_BOOLEAN_FLAGS.has(flagName)) {
-    if (inlineValue !== null)
+    if (inlineValue !== null) {
       return stopNode(result, `Node boolean flag "${flagName}" does not accept a value`);
+    }
     if (flagName === "--test") result.isTestMode = result.isTestOrBenchMode = true;
     else if (flagName === "--bench") result.isBenchMode = result.isTestOrBenchMode = true;
     if (nodeFlags.NODE_INFO_ONLY_FLAGS.has(flagName)) result.isInfoOnly = true;
@@ -146,8 +154,9 @@ function consumeNodeFlag(
 
 export function parseNodeInvocation(tokens: readonly ShellToken[]): ParsedNodeInvocation | null {
   const firstToken = tokens[0];
-  if (!firstToken || firstToken.hadDynamicExpansion || baseNameOf(firstToken.value) !== "node")
+  if (!firstToken || firstToken.hadDynamicExpansion || baseNameOf(firstToken.value) !== "node") {
     return null;
+  }
   const result: MutableNode = {
     delegatedScript: null,
     delegatedScriptHadDynamicExpansion: false,
@@ -164,6 +173,7 @@ export function parseNodeInvocation(tokens: readonly ShellToken[]): ParsedNodeIn
     isBenchMode: false,
     isTestOrBenchMode: false,
     isInfoOnly: false,
+    readsStdin: false,
     unrecognizedFlag: null,
     unsupportedReason: null,
   };
@@ -174,21 +184,32 @@ export function parseNodeInvocation(tokens: readonly ShellToken[]): ParsedNodeIn
   let afterSeparator = false;
   for (let index = 1; index < tokens.length;) {
     const token = tokens[index]!;
-    if (result.isTestOrBenchMode && result.testTargets.length > 0)
-      result.testTargets.push(token.value);
-    else if (!afterSeparator && isDoubleDash(token)) afterSeparator = true;
-    else if (!afterSeparator && token.value === "-" && !token.hadDynamicExpansion) {
+    if (!afterSeparator && isDoubleDash(token)) {
+      afterSeparator = true;
+      index += 1;
+      continue;
+    }
+    if (
+      isStdinToken(token) &&
+      result.inlineEvaluationEntries.length === 0 &&
+      (result.isTestOrBenchMode || afterSeparator || !result.entrypoint)
+    ) {
+      result.readsStdin = true;
       stopNode(result, 'Reading script from stdin ("-") is not supported');
       return result;
-    } else if (!afterSeparator && token.value.startsWith("-")) {
+    }
+    if (result.isTestOrBenchMode && result.testTargets.length > 0) {
+      result.testTargets.push(token.value);
+    } else if (!afterSeparator && token.value.startsWith("-") && token.value !== "-") {
       const nextIndex = consumeNodeFlag(tokens, index, result);
       if (nextIndex === null) return result;
       index = nextIndex;
       continue;
     } else if (result.isTestOrBenchMode) result.testTargets.push(token.value);
     else {
-      if (result.inlineEvaluationEntries.length === 0)
+      if (result.inlineEvaluationEntries.length === 0) {
         Object.assign(result, { entrypoint: token.value, entrypointTokenIndex: index });
+      }
       break;
     }
     index += 1;
@@ -213,16 +234,19 @@ function walkSegments(
   const visit = (tokens: readonly ShellToken[], rawTokens: readonly ShellToken[]): void => {
     const unwrapped = unwrapCommandSegment(tokens);
     if (unwrapped.inertLookup) return;
-    if (unwrapped.shellInvocation?.kind === "inline")
-      return walkSegments(unwrapped.shellInvocation.command, visitor, depth + 1);
+    if (unwrapped.shellInvocation?.kind === "inline") {
+      walkSegments(unwrapped.shellInvocation.command, visitor, depth + 1);
+      return;
+    }
     const manager =
       unwrapped.tokens.length > 0 ? parsePackageManagerInvocation(unwrapped.tokens) : null;
     if (manager?.unwrappedExecTokens)
       visit(manager.unwrappedExecTokens, manager.unwrappedExecTokens);
     else visitor(unwrapped.tokens.length > 0 ? unwrapped.tokens : rawTokens, rawTokens);
   };
-  for (const event of tokenizeShellEvents(command))
+  for (const event of tokenizeShellEvents(command)) {
     if (event.kind === "segment") visit(event.tokens, event.tokens);
+  }
 }
 
 export function extractScriptDelegations(command: string): string[] {
@@ -273,8 +297,9 @@ export function extractScriptFileReferences(
         candidate.startsWith("/") ||
         candidate.includes("$") ||
         !SCRIPT_FILE_PATTERN.test(candidate)
-      )
+      ) {
         return;
+      }
       references.push(path.posix.normalize(candidate));
     });
   });

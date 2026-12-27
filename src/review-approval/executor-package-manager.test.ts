@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  isPackageManagerBinary,
   parsePackageManagerInvocation,
   type ParsedPackageManagerInvocation,
 } from "./executor-package-manager.ts";
@@ -16,8 +17,26 @@ function firstSegmentTokens(source: string): readonly ShellToken[] {
   return segment.tokens;
 }
 
-describe("parsePackageManagerInvocation delegation and built-ins", () => {
-  it("parses directory/workspace selectors, run/shorthand scripts, pnpm -w, and npm trailing flags", () => {
+describe("parsePackageManagerInvocation closed-world npm and pnpm", () => {
+  it("recognizes supported and intercepted package manager binaries", () => {
+    for (const binary of [
+      "npm",
+      "pnpm",
+      "./scripts/pnpm.sh",
+      "yarn",
+      "bun",
+      "corepack",
+      "npx",
+      "pnpx",
+      "bunx",
+    ]) {
+      assert.equal(isPackageManagerBinary(binary), true, binary);
+    }
+    assert.equal(isPackageManagerBinary("node"), false);
+    assert.equal(isPackageManagerBinary("echo"), false);
+  });
+
+  it("parses run, shorthand, directory/workspace selectors, safe built-ins, and pnpm clean", () => {
     const cases: ReadonlyArray<
       readonly [readonly string[], Partial<ParsedPackageManagerInvocation>]
     > = [
@@ -41,49 +60,50 @@ describe("parsePackageManagerInvocation delegation and built-ins", () => {
         },
       ],
       [
-        ["pnpm", "-Cpackages/api", "typecheck"],
-        { directoryOverride: "packages/api", delegatedScript: "typecheck" },
+        ["npm", "rum", "--silent", "build"],
+        { delegatedScript: "build", isShorthandInvocation: false, unsupportedReason: null },
       ],
       [
-        ["pnpm", "-w", "test"],
-        {
-          directoryOverride: ".",
-          workspaceSelector: null,
-          delegatedScript: "test",
-          isShorthandInvocation: true,
-        },
+        ["npm", "urn", "check"],
+        { delegatedScript: "check", isShorthandInvocation: false, unsupportedReason: null },
       ],
-      [
-        ["pnpm", "--workspace-root", "run", "build"],
-        { directoryOverride: ".", delegatedScript: "build", isShorthandInvocation: false },
-      ],
+      [["npm", "t"], { delegatedScript: "test", isShorthandInvocation: true }],
+      [["npm", "tst"], { delegatedScript: "test", isShorthandInvocation: true }],
+      [["npm", "start"], { delegatedScript: "start", isShorthandInvocation: true }],
+      [["npm", "stop"], { delegatedScript: "stop", isShorthandInvocation: true }],
       [
         ["npm", "run", "test", "--workspace", "web"],
-        { delegatedScript: "test", workspaceSelector: "web", unsupportedReason: null },
-      ],
-      [
-        ["npm", "test", "-w", "web"],
         { delegatedScript: "test", workspaceSelector: "web", unsupportedReason: null },
       ],
       [
         ["npm", "run", "test", "--", "--workspaces"],
         { delegatedScript: "test", unsupportedReason: null },
       ],
-      [["npm", "run", "-"], { delegatedScript: "-", unsupportedReason: null }],
-      [["npm", "start"], { delegatedScript: "start", isShorthandInvocation: true }],
+      [["npm", "ci"], { delegatedScript: null, unsupportedReason: null }],
       [["npm", "install"], { delegatedScript: null, unsupportedReason: null }],
       [
-        ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts", "--ignore-pnpmfile"],
+        ["pnpm", "-Cpackages/api", "typecheck"],
+        { directoryOverride: "packages/api", delegatedScript: "typecheck" },
+      ],
+      [["pnpm", "t"], { delegatedScript: "test", isShorthandInvocation: true }],
+      [["pnpm", "tst"], { delegatedScript: "test", isShorthandInvocation: true }],
+      [["pnpm", "start"], { delegatedScript: "start", isShorthandInvocation: true }],
+      [["pnpm", "clean"], { delegatedScript: "clean", isShorthandInvocation: true }],
+      [["pnpm", "purge"], { delegatedScript: "purge", isShorthandInvocation: true }],
+      [
+        [
+          "pnpm",
+          "install",
+          "--filter",
+          "halo...",
+          "--frozen-lockfile",
+          "--ignore-scripts",
+          "--ignore-pnpmfile",
+        ],
         { delegatedScript: null, unsupportedReason: null },
       ],
-      [
-        ["yarn", "workspace", "web", "run", "build"],
-        { workspaceSelector: "web", delegatedScript: "build", unsupportedReason: null },
-      ],
-      [
-        ["yarn", "--cwd", "apps/docs", "run-script", "--", "lint"],
-        { directoryOverride: "apps/docs", delegatedScript: "lint", unsupportedReason: null },
-      ],
+      [["pnpm", "doctor"], { delegatedScript: null, unsupportedReason: null }],
+      [["pnpm", "find-hash", "abc"], { delegatedScript: null, unsupportedReason: null }],
     ];
     for (const [rawTokens, expected] of cases) {
       const parsed = parsePackageManagerInvocation(rawTokens.map(bare));
@@ -98,86 +118,7 @@ describe("parsePackageManagerInvocation delegation and built-ins", () => {
     }
   });
 
-  it("handles per-manager test aliases and built-in command tables", () => {
-    const cases: ReadonlyArray<readonly [readonly string[], string | null]> = [
-      [["npm", "t"], "test"],
-      [["npm", "tst"], "test"],
-      [["pnpm", "t"], "test"],
-      [["pnpm", "tst"], "test"],
-      [["yarn", "test"], "test"],
-      [["yarn", "t"], "t"],
-      [["yarn", "tst"], "tst"],
-      [["bun", "t"], "t"],
-      [["bun", "tst"], "tst"],
-      [["bun", "run", "test"], "test"],
-      [["pnpm", "pm", "tasks"], null],
-      [["pnpm", "doctor"], null],
-      [["pnpm", "find-hash", "abc"], null],
-      [["pnpm", "cat-index", "pkg"], null],
-      [["pnpm", "server", "start"], null],
-      [["pnpm", "env", "use", "26"], null],
-    ];
-    for (const [rawTokens, expectedScript] of cases) {
-      const parsed = parsePackageManagerInvocation(rawTokens.map(bare));
-      assert.ok(parsed, rawTokens.join(" "));
-      assert.equal(parsed.unsupportedReason, null, rawTokens.join(" "));
-      assert.equal(parsed.delegatedScript, expectedScript, rawTokens.join(" "));
-    }
-  });
-});
-
-describe("parsePackageManagerInvocation fail-closed rules", () => {
-  it("rejects repeated selectors, unknown flags, runners, unsafe exec, and bun built-ins", () => {
-    const cases: ReadonlyArray<readonly [readonly string[], RegExp]> = [
-      [["npm", "run", "test", "-w", "web", "-w", "api"], /Multiple.*workspace/i],
-      [["npm", "-w", "web", "--workspace=api", "test"], /Multiple.*workspace/i],
-      [["yarn", "workspace", "web", "workspace", "api", "run", "test"], /Multiple.*workspace/i],
-      [["pnpm", "-C", "a", "--dir", "b", "run", "test"], /Repeated.*directory/i],
-      [["npm", "--prefix", "a", "--cwd", "b", "test"], /Repeated.*directory/i],
-      [["pnpm", "-C", "a", "-w", "test"], /Repeated.*directory/i],
-      [["npm", "run", "test", "--workspaces"], /workspace/i],
-      [["npm", "test", "--workspaces=true"], /workspace/i],
-      [["pnpm", "--workspaces", "test"], /workspace/i],
-      [["pnpm", "-r", "build"], /workspace/i],
-      [["pnpm", "--recursive", "build"], /workspace/i],
-      [["pnpm", "--filter", "web", "build"], /workspace/i],
-      [["pnpm", "-Fweb", "build"], /workspace/i],
-      [["pnpm", "--frozen-lockfile", "install"], /Unsupported package manager flag/i],
-      [["pnpm", "-w=true", "test"], /does not accept a value/i],
-      [["pnpm", "--workspace-root=true", "test"], /does not accept a value/i],
-      [["yarn", "run", "--require", "./hook.cjs", "build"], /Unsupported package manager flag/i],
-      [["yarn", "run", "-r", "build"], /workspace/i],
-      [["yarn", "run", "--inspect", "build"], /Unsupported package manager flag/i],
-      [["bun", "--preload", "./hook.ts", "run", "build"], /Unsupported package manager flag/i],
-      [["npm", "--script-shell", "/bin/sh", "test"], /Unsupported package manager flag/i],
-      [["pnpm", "--shell-mode", "run", "build"], /Unsupported package manager flag/i],
-      [["pnpm", "-c", "run", "build"], /Unsupported package manager flag/i],
-      [["npx", "prettier", "--check", "."], /Package runner/i],
-      [["pnpx", "eslint", "."], /Package runner/i],
-      [["bunx", "tsc"], /Package runner/i],
-      [["pnpm", "dlx", "create-vite"], /Package runner/i],
-      [["yarn", "dlx", "prettier"], /Package runner/i],
-      [["bun", "x", "prettier"], /Package runner/i],
-      [["npm", "exec", "prettier"], /Package runner/i],
-      [["bun", "exec", "node tools/check.mjs"], /bun exec.*shell script/i],
-      [["yarn", "exec", "prettier"], /yarn exec/i],
-      [["pnpm", "exec", "-c", "node x.mjs"], /Unsupported pnpm exec flag/i],
-      [["pnpm", "exec", "--filter", "web", "tsc"], /Unsupported pnpm exec flag/i],
-      [["pnpm", "exec"], /Missing command/i],
-      [["pnpm", "run"], /missing a script name/i],
-      [["bun", "test"], /Bun subcommand "test"/i],
-      [["bun", "repl"], /Bun subcommand "repl"/i],
-      [["bun", "upgrade"], /Bun subcommand "upgrade"/i],
-      [["bun", "./foo.ts"], /Direct Bun script/i],
-    ];
-    for (const [rawTokens, pattern] of cases) {
-      const parsed = parsePackageManagerInvocation(rawTokens.map(bare));
-      assert.ok(parsed, rawTokens.join(" "));
-      assert.match(parsed.unsupportedReason ?? "", pattern, rawTokens.join(" "));
-    }
-  });
-
-  it("unwraps pnpm exec and yarn node and ignores non-package-manager commands", () => {
+  it("unwraps pnpm exec with and without separator and ignores unrelated binaries", () => {
     const unwrapCases: ReadonlyArray<readonly [readonly string[], readonly string[]]> = [
       [
         ["pnpm", "exec", "--", "node", "tools/check.mjs"],
@@ -189,10 +130,6 @@ describe("parsePackageManagerInvocation fail-closed rules", () => {
       ],
       [["pnpm", "exec", "--", "-r"], ["-r"]],
       [["pnpm", "exec", "-"], ["-"]],
-      [
-        ["yarn", "node", "tools/check.mjs"],
-        ["node", "tools/check.mjs"],
-      ],
     ];
     for (const [rawTokens, expected] of unwrapCases) {
       const parsed = parsePackageManagerInvocation(rawTokens.map(bare));
@@ -203,5 +140,60 @@ describe("parsePackageManagerInvocation fail-closed rules", () => {
       );
     }
     assert.equal(parsePackageManagerInvocation(firstSegmentTokens("echo hello")), null);
+  });
+});
+
+describe("parsePackageManagerInvocation fail-closed rules", () => {
+  it("rejects unsupported managers, runners, separators, forbidden subcommands, and dangerous flags", () => {
+    const cases: ReadonlyArray<readonly [readonly string[], RegExp]> = [
+      [["bun", "clean"], /not supported; use pnpm or npm/i],
+      [["bun", "run", "./tools/check.ts"], /not supported; use pnpm or npm/i],
+      [["bun", "exec", "node tools/check.mjs"], /not supported; use pnpm or npm/i],
+      [["bun", "test"], /not supported; use pnpm or npm/i],
+      [["yarn", "run", "--require", "./hook.cjs", "build"], /not supported; use pnpm or npm/i],
+      [["yarn", "test"], /not supported; use pnpm or npm/i],
+      [["corepack", "pnpm", "test"], /not supported; use pnpm or npm/i],
+      [["npx", "prettier", "--check", "."], /Package runner/i],
+      [["pnpx", "eslint", "."], /Package runner/i],
+      [["bunx", "tsc"], /Package runner/i],
+      [["npm", "exec", "prettier"], /Package runner/i],
+      [["npm", "x", "prettier"], /Package runner/i],
+      [["pnpm", "dlx", "create-vite"], /Package runner/i],
+      [["pnpm", "create", "vite"], /Package runner/i],
+      [["npm", "--", "run", "check"], /Option separator '--' before package-manager subcommand/i],
+      [["pnpm", "--", "build"], /Option separator '--' before package-manager subcommand/i],
+      [["npm", "run", "--", "check"], /Option separator '--' before script name/i],
+      [["npm", "run", "test", "-w", "web", "-w", "api"], /Multiple.*workspace/i],
+      [["npm", "-w", "web", "--workspace=api", "test"], /Multiple.*workspace/i],
+      [["pnpm", "-C", "a", "--dir", "b", "run", "test"], /Repeated.*directory/i],
+      [["npm", "--prefix", "a", "--cwd", "b", "test"], /Repeated.*directory/i],
+      [["npm", "run", "build", "--script-shell=/bin/sh"], /Unsupported package manager flag/i],
+      [["npm", "run", "test", "--workspaces"], /Unsupported package manager flag/i],
+      [["npm", "run", "test", "-ws"], /Unsupported package manager flag/i],
+      [["pnpm", "-w", "run", "build"], /Unsupported package manager flag/i],
+      [["pnpm", "--workspace-root", "test"], /Unsupported package manager flag/i],
+      [["pnpm", "--filter", "web", "build"], /Unsupported package manager flag/i],
+      [["pnpm", "-Fweb", "build"], /Unsupported package manager flag/i],
+      [["pnpm", "-r", "build"], /Unsupported package manager flag/i],
+      [["pnpm", "--recursive", "build"], /Unsupported package manager flag/i],
+      [["pnpm", "run", "build", "--shell-mode"], /Unsupported package manager flag/i],
+      [["pnpm", "run", "build", "--pnpmfile=hook.cjs"], /Unsupported package manager flag/i],
+      [["pnpm", "run", "build", "--userconfig=.npmrc"], /Unsupported package manager flag/i],
+      [["pnpm", "run", "build", "--globalconfig=.npmrc"], /Unsupported package manager flag/i],
+      [["pnpm", "exec", "-c", "node x.mjs"], /Unsupported pnpm exec flag/i],
+      [["pnpm", "exec"], /Missing command/i],
+      [["pnpm", "run"], /missing a script name/i],
+      [["npm", "restart"], /Unsupported npm subcommand/i],
+      [["npm", "it"], /Unsupported npm subcommand/i],
+      [["npm", "version"], /Unsupported npm subcommand/i],
+      [["pnpm", "add", "lodash"], /Unsupported pnpm subcommand/i],
+      [["pnpm", "deploy"], /Unsupported pnpm subcommand/i],
+      [["pnpm", "tools/run.mjs"], /Unsupported pnpm subcommand/i],
+    ];
+    for (const [rawTokens, pattern] of cases) {
+      const parsed = parsePackageManagerInvocation(rawTokens.map(bare));
+      assert.ok(parsed, rawTokens.join(" "));
+      assert.match(parsed.unsupportedReason ?? "", pattern, rawTokens.join(" "));
+    }
   });
 });
