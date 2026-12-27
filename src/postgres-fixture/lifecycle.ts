@@ -54,7 +54,8 @@ const PORT_CONFLICT_PATTERN =
   /Address already in use|EADDRINUSE|could not bind IPv4 address|Is another postmaster already running/i;
 
 const activeFixtures = new Set<() => void>();
-let handlersInstalled = false;
+let exitHandlerInstalled = false;
+let signalHandlersInstalled = false;
 
 const handleExit = (): void => {
   for (const cleanup of [...activeFixtures]) {
@@ -69,9 +70,14 @@ const handleExit = (): void => {
 function makeSignalHandler(signal: NodeJS.Signals, exitCode: number): () => void {
   return () => {
     handleExit();
-    uninstallProcessHandlers();
-    if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
-    else process.exitCode = exitCode;
+    uninstallSignalHandlers();
+    if (process.listenerCount(signal) === 0) {
+      uninstallExitHandler();
+      process.kill(process.pid, signal);
+      return;
+    }
+    if (activeFixtures.size === 0) uninstallExitHandler();
+    process.exitCode = exitCode;
   };
 }
 
@@ -79,17 +85,26 @@ const handleSigint = makeSignalHandler("SIGINT", 130);
 const handleSigterm = makeSignalHandler("SIGTERM", 143);
 
 function installProcessHandlers(): void {
-  if (handlersInstalled) return;
-  handlersInstalled = true;
-  process.on("exit", handleExit);
-  process.on("SIGINT", handleSigint);
-  process.on("SIGTERM", handleSigterm);
+  if (!exitHandlerInstalled) {
+    exitHandlerInstalled = true;
+    process.on("exit", handleExit);
+  }
+  if (!signalHandlersInstalled) {
+    signalHandlersInstalled = true;
+    process.on("SIGINT", handleSigint);
+    process.on("SIGTERM", handleSigterm);
+  }
 }
 
-function uninstallProcessHandlers(): void {
-  if (!handlersInstalled) return;
-  handlersInstalled = false;
+function uninstallExitHandler(): void {
+  if (!exitHandlerInstalled) return;
+  exitHandlerInstalled = false;
   process.off("exit", handleExit);
+}
+
+function uninstallSignalHandlers(): void {
+  if (!signalHandlersInstalled) return;
+  signalHandlersInstalled = false;
   process.off("SIGINT", handleSigint);
   process.off("SIGTERM", handleSigterm);
 }
@@ -99,14 +114,17 @@ function registerFixtureCleanup(cleanup: () => void): () => void {
   installProcessHandlers();
   return () => {
     activeFixtures.delete(cleanup);
-    if (activeFixtures.size === 0) uninstallProcessHandlers();
+    if (activeFixtures.size === 0) {
+      uninstallExitHandler();
+      uninstallSignalHandlers();
+    }
   };
 }
 
 function readTrailingLog(logPath: string, secret: string): string {
-  let fd: number;
+  let fileDescriptor: number;
   try {
-    fd = openSync(
+    fileDescriptor = openSync(
       logPath,
       constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0),
     );
@@ -115,14 +133,14 @@ function readTrailingLog(logPath: string, secret: string): string {
     throw error;
   }
   try {
-    const stat = fstatSync(fd);
+    const stat = fstatSync(fileDescriptor);
     if (!stat.isFile()) return "";
     const length = Math.min(stat.size, STARTUP_LOG_LIMIT_BYTES);
     const buffer = Buffer.allocUnsafe(length);
-    const bytesRead = readSync(fd, buffer, 0, length, Math.max(0, stat.size - length));
+    const bytesRead = readSync(fileDescriptor, buffer, 0, length, Math.max(0, stat.size - length));
     return redactSecret(buffer.subarray(0, bytesRead).toString("utf8"), secret).trim();
   } finally {
-    closeSync(fd);
+    closeSync(fileDescriptor);
   }
 }
 
@@ -144,30 +162,46 @@ function allocateLoopbackPort(): Promise<number> {
   });
 }
 
+function runPostgresCommand(
+  executable: string,
+  args: readonly string[],
+  environment: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): { readonly status: number | null; readonly stdout: string; readonly stderr: string } {
+  const result = spawnSync(executable, args, {
+    env: environment,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: timeoutMs,
+  });
+  if (result.error) throw result.error;
+  return result;
+}
+
 function stopClusterSync(
   binaries: PostgresBinaries,
   dataDir: string,
-  env: NodeJS.ProcessEnv,
+  environment: NodeJS.ProcessEnv,
   stopTimeoutSeconds: number,
 ): void {
-  const before = readPostmasterPidState(dataDir);
-  if (before.kind === "untrusted") throw new Error(`Untrusted postmaster.pid in ${dataDir}`);
+  const assertNotUntrusted = (state: ReturnType<typeof readPostmasterPidState>) => {
+    if (state.kind === "untrusted") throw new Error(`Untrusted postmaster.pid in ${dataDir}`);
+    return state;
+  };
+  const before = assertNotUntrusted(readPostmasterPidState(dataDir));
   if (before.kind === "absent" || !isProcessAlive(before.pid)) return;
   const runStop = (mode: "fast" | "immediate", seconds: number) =>
-    spawnSync(
+    runPostgresCommand(
       binaries.executables.pg_ctl,
       ["-D", dataDir, "-m", mode, "-w", "-t", String(seconds), "stop"],
-      { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: (seconds + 5) * 1000 },
+      environment,
+      (seconds + 5) * 1000,
     );
   if (runStop("fast", stopTimeoutSeconds).status === 0) return;
-  const afterFast = readPostmasterPidState(dataDir);
-  if (afterFast.kind === "untrusted") throw new Error(`Untrusted postmaster.pid in ${dataDir}`);
+  const afterFast = assertNotUntrusted(readPostmasterPidState(dataDir));
   if (afterFast.kind === "absent" || !isProcessAlive(afterFast.pid)) return;
   runStop("immediate", 5);
-  const afterImmediate = readPostmasterPidState(dataDir);
-  if (afterImmediate.kind === "untrusted") {
-    throw new Error(`Untrusted postmaster.pid in ${dataDir}`);
-  }
+  const afterImmediate = assertNotUntrusted(readPostmasterPidState(dataDir));
   if (afterImmediate.kind === "pid" && isProcessAlive(afterImmediate.pid)) {
     throw new Error(`PostgreSQL postmaster pid=${afterImmediate.pid} failed to stop in ${dataDir}`);
   }
@@ -189,85 +223,73 @@ interface AttemptContext {
   readonly tempDir: string;
   readonly logPath: string;
   readonly password: string;
-  readonly baseEnv: NodeJS.ProcessEnv;
+  readonly baseEnvironment: NodeJS.ProcessEnv;
 }
 
-function initializeCluster(ctx: AttemptContext): void {
-  const passwordFile = join(ctx.rootDir, ".init-password");
-  writeFileSync(passwordFile, `${ctx.password}\n`, { flag: "wx", mode: 0o600 });
+function initializeCluster(context: AttemptContext): void {
+  const passwordFile = join(context.rootDir, ".init-password");
+  writeFileSync(passwordFile, `${context.password}\n`, { flag: "wx", mode: 0o600 });
   try {
-    const result = spawnSync(
-      ctx.binaries.executables.initdb,
-      buildInitdbArgs(ctx.dataDir, passwordFile, ctx.superuserName),
-      { env: ctx.baseEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 },
+    const result = runPostgresCommand(
+      context.binaries.executables.initdb,
+      buildInitdbArgs(context.dataDir, passwordFile, context.superuserName),
+      context.baseEnvironment,
+      60_000,
     );
-    if (result.error) throw result.error;
     if (result.status !== 0) {
-      const detail = redactSecret(`${result.stdout}\n${result.stderr}`, ctx.password).trim();
+      const detail = redactSecret(`${result.stdout}\n${result.stderr}`, context.password).trim();
       throw new Error(`initdb failed (exit ${result.status}): ${detail}`);
     }
   } finally {
     rmSync(passwordFile, { force: true });
   }
-  chmodSync(ctx.dataDir, 0o700);
+  chmodSync(context.dataDir, 0o700);
   appendFileSync(
-    join(ctx.dataDir, "postgresql.conf"),
-    `\n${buildPostgresConf({ mode: ctx.mode, port: ctx.port, socketDir: ctx.socketDir, maxConnections: ctx.maxConnections })}`,
+    join(context.dataDir, "postgresql.conf"),
+    `\n${buildPostgresConf({ mode: context.mode, port: context.port, socketDir: context.socketDir, maxConnections: context.maxConnections })}`,
     "utf8",
   );
-  const hbaPath = join(ctx.dataDir, "pg_hba.conf");
-  writeFileSync(hbaPath, buildPgHbaConf(ctx.mode), { mode: 0o600 });
-  chmodSync(hbaPath, 0o600);
-  writeFileSync(ctx.logPath, "", { flag: "wx", mode: 0o600 });
+  const hostBasedAccessPath = join(context.dataDir, "pg_hba.conf");
+  writeFileSync(hostBasedAccessPath, buildPgHbaConf(context.mode), { mode: 0o600 });
+  chmodSync(hostBasedAccessPath, 0o600);
+  writeFileSync(context.logPath, "", { flag: "wx", mode: 0o600 });
 }
 
 function buildQueryRunner(
-  ctx: AttemptContext,
+  context: AttemptContext,
   host: string,
   isStopped: () => boolean,
 ): (sql: string, targetDatabase?: string) => string {
-  return (sql: string, targetDatabase = ctx.databaseName): string => {
+  return (sql: string, targetDatabase = context.databaseName): string => {
     if (isStopped()) throw new Error("PostgreSQL fixture has already been stopped");
     if (sql.includes("\0")) throw new Error("PostgreSQL query must not contain NUL bytes");
     validateIdentifier(targetDatabase, "database name");
-    const queryEnv = buildSanitizedEnvironment(
-      ctx.binaries,
-      ctx.rootDir,
-      ctx.tempDir,
-      { PGPASSWORD: ctx.password },
-      ctx.ownerMarker,
+    const queryEnvironment = buildSanitizedEnvironment(
+      context.binaries,
+      context.rootDir,
+      context.tempDir,
+      { PGPASSWORD: context.password },
+      context.ownerMarker,
     );
-    const result = spawnSync(
-      ctx.binaries.executables.psql,
+    const result = runPostgresCommand(
+      context.binaries.executables.psql,
       [
-        "-X",
-        "-w",
-        "-v",
-        "ON_ERROR_STOP=1",
-        "-At",
-        "-h",
-        host,
-        "-p",
-        String(ctx.port),
-        "-U",
-        ctx.superuserName,
-        "-d",
-        targetDatabase,
-        "-c",
-        sql,
+        ...["-X", "-w", "-v", "ON_ERROR_STOP=1", "-At", "-h", host],
+        ...["-p", String(context.port), "-U", context.superuserName],
+        ...["-d", targetDatabase, "-c", sql],
       ],
-      { env: queryEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 15_000 },
+      queryEnvironment,
+      15_000,
     );
-    if (result.error) throw result.error;
     if (result.status !== 0) {
-      const detail = redactSecret(`${result.stdout}\n${result.stderr}`, ctx.password).trim();
+      const detail = redactSecret(`${result.stdout}\n${result.stderr}`, context.password).trim();
       throw new Error(`psql query failed (exit ${result.status}): ${detail}`);
     }
     return result.stdout.replace(/\r?\n$/, "");
   };
 }
 
-function runStartAttempt(ctx: AttemptContext): {
+function runStartAttempt(context: AttemptContext): {
   readonly fixture?: PostgresFixture;
   readonly error?: Error;
   readonly retryable: boolean;
@@ -276,8 +298,13 @@ function runStartAttempt(ctx: AttemptContext): {
   let unregister = () => {};
   const teardown = (): void => {
     if (stopped) return;
-    stopClusterSync(ctx.binaries, ctx.dataDir, ctx.baseEnv, ctx.stopTimeoutSeconds);
-    rmSync(ctx.rootDir, { recursive: true, force: true });
+    stopClusterSync(
+      context.binaries,
+      context.dataDir,
+      context.baseEnvironment,
+      context.stopTimeoutSeconds,
+    );
+    rmSync(context.rootDir, { recursive: true, force: true });
     stopped = true;
     unregister();
   };
@@ -290,82 +317,79 @@ function runStartAttempt(ctx: AttemptContext): {
   };
   unregister = registerFixtureCleanup(rollback);
   try {
-    mkdirSync(ctx.socketDir, { mode: 0o700 });
-    mkdirSync(ctx.tempDir, { mode: 0o700 });
-    chmodSync(ctx.socketDir, 0o700);
-    chmodSync(ctx.tempDir, 0o700);
-    validateSocketPathLength(ctx.socketDir, ctx.port);
+    mkdirSync(context.socketDir, { mode: 0o700 });
+    mkdirSync(context.tempDir, { mode: 0o700 });
+    chmodSync(context.socketDir, 0o700);
+    chmodSync(context.tempDir, 0o700);
+    validateSocketPathLength(context.socketDir, context.port);
     const owner: OwnerRecord = {
-      marker: ctx.ownerMarker,
+      marker: context.ownerMarker,
       pid: process.pid,
       createdAtMs: Date.now(),
-      mode: ctx.mode,
-      port: ctx.port,
-      dataDir: ctx.dataDir,
-      socketDir: ctx.socketDir,
+      mode: context.mode,
+      port: context.port,
+      dataDir: context.dataDir,
+      socketDir: context.socketDir,
     };
-    writeFileSync(join(ctx.rootDir, FIXTURE_OWNER_FILE), JSON.stringify(owner), {
+    writeFileSync(join(context.rootDir, FIXTURE_OWNER_FILE), JSON.stringify(owner), {
       flag: "wx",
       mode: 0o600,
     });
-    initializeCluster(ctx);
-    const started = spawnSync(
-      ctx.binaries.executables.pg_ctl,
-      ["-D", ctx.dataDir, "-l", ctx.logPath, "-w", "-t", String(ctx.startTimeoutSeconds), "start"],
-      {
-        env: ctx.baseEnv,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-        timeout: (ctx.startTimeoutSeconds + 10) * 1000,
-      },
+    initializeCluster(context);
+    const timeout = String(context.startTimeoutSeconds);
+    const startArgs = ["-D", context.dataDir, "-l", context.logPath, "-w", "-t", timeout, "start"];
+    const started = runPostgresCommand(
+      context.binaries.executables.pg_ctl,
+      startArgs,
+      context.baseEnvironment,
+      (context.startTimeoutSeconds + 10) * 1000,
     );
-    if (started.error) throw started.error;
     if (started.status !== 0) {
       const combined = [
-        redactSecret(started.stderr, ctx.password).trim(),
-        readTrailingLog(ctx.logPath, ctx.password),
+        redactSecret(started.stderr, context.password).trim(),
+        readTrailingLog(context.logPath, context.password),
       ]
         .filter(Boolean)
         .join("\n");
-      const retryable = ctx.mode === "loopback" && PORT_CONFLICT_PATTERN.test(combined);
+      const retryable = context.mode === "loopback" && PORT_CONFLICT_PATTERN.test(combined);
       rollback();
       return {
         retryable,
         error: new Error(
-          `pg_ctl start failed (exit ${started.status}, mode=${ctx.mode}, port=${ctx.port}): ${combined}`,
+          `pg_ctl start failed (exit ${started.status}, mode=${context.mode}, port=${context.port}): ${combined}`,
         ),
       };
     }
-    const pmState = readPostmasterPidState(ctx.dataDir);
-    if (pmState.kind !== "pid" || !isProcessAlive(pmState.pid)) {
-      throw new Error(`PostgreSQL postmaster did not report a live PID in ${ctx.dataDir}`);
+    const postmasterState = readPostmasterPidState(context.dataDir);
+    if (postmasterState.kind !== "pid" || !isProcessAlive(postmasterState.pid)) {
+      throw new Error(`PostgreSQL postmaster did not report a live PID in ${context.dataDir}`);
     }
-    const host = ctx.mode === "loopback" ? "127.0.0.1" : ctx.socketDir;
-    const query = buildQueryRunner(ctx, host, () => stopped);
-    if (ctx.databaseName !== "postgres") {
-      query(`CREATE DATABASE "${ctx.databaseName}";`, "postgres");
+    const host = context.mode === "loopback" ? "127.0.0.1" : context.socketDir;
+    const query = buildQueryRunner(context, host, () => stopped);
+    if (context.databaseName !== "postgres") {
+      query(`CREATE DATABASE "${context.databaseName}";`, "postgres");
     }
     unregister();
     unregister = registerFixtureCleanup(teardown);
     const connection: PostgresConnection = {
-      mode: ctx.mode,
+      mode: context.mode,
       host,
-      port: ctx.port,
-      superuserName: ctx.superuserName,
-      databaseName: ctx.databaseName,
-      password: ctx.password,
-      socketDir: ctx.socketDir,
+      port: context.port,
+      superuserName: context.superuserName,
+      databaseName: context.databaseName,
+      password: context.password,
+      socketDir: context.socketDir,
     };
     return {
       retryable: false,
       fixture: {
-        rootDir: ctx.rootDir,
-        dataDir: ctx.dataDir,
-        socketDir: ctx.socketDir,
-        logPath: ctx.logPath,
-        version: ctx.binaries.version,
+        rootDir: context.rootDir,
+        dataDir: context.dataDir,
+        socketDir: context.socketDir,
+        logPath: context.logPath,
+        version: context.binaries.version,
         connection,
-        postmasterPid: pmState.pid,
+        postmasterPid: postmasterState.pid,
         query,
         stop: teardown,
         [Symbol.dispose]: teardown,
@@ -374,17 +398,24 @@ function runStartAttempt(ctx: AttemptContext): {
   } catch (error) {
     rollback();
     const message =
-      error instanceof Error ? redactSecret(error.message, ctx.password) : String(error);
+      error instanceof Error ? redactSecret(error.message, context.password) : String(error);
     return { retryable: false, error: new Error(message, { cause: error }) };
   }
+}
+
+function assertIntegerRange(value: number, min: number, max: number, label: string): number {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${label} must be an integer in ${min}..${max}, got ${value}`);
+  }
+  return value;
 }
 
 export async function startPostgresFixture(
   options: PostgresFixtureOptions = {},
 ): Promise<PostgresFixture> {
-  const uid = process.getuid?.();
-  if (uid === undefined) throw new Error("PostgreSQL test fixture requires POSIX uid");
-  if (uid === 0) throw new Error("PostgreSQL test fixture must not run as root");
+  const userId = process.getuid?.();
+  if (userId === undefined) throw new Error("PostgreSQL test fixture requires POSIX uid");
+  if (userId === 0) throw new Error("PostgreSQL test fixture must not run as root");
   const requestedMode: unknown = options.mode ?? "socket";
   if (requestedMode !== "socket" && requestedMode !== "loopback") {
     throw new Error(`Invalid PostgreSQL fixture mode: "${String(requestedMode)}"`);
@@ -399,22 +430,24 @@ export async function startPostgresFixture(
   });
   const superuserName = validateIdentifier(options.superuserName ?? "postgres", "superuser name");
   const databaseName = validateIdentifier(options.databaseName ?? "postgres", "database name");
-  const maxConnections = options.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
-  const startTimeoutSeconds = options.startTimeoutSeconds ?? DEFAULT_START_TIMEOUT_SECONDS;
-  const stopTimeoutSeconds = options.stopTimeoutSeconds ?? DEFAULT_STOP_TIMEOUT_SECONDS;
-  if (!Number.isInteger(maxConnections) || maxConnections < 10 || maxConnections > 200) {
-    throw new Error(`maxConnections must be an integer in 10..200, got ${maxConnections}`);
-  }
-  if (
-    !Number.isInteger(startTimeoutSeconds) ||
-    startTimeoutSeconds < 1 ||
-    startTimeoutSeconds > 300
-  ) {
-    throw new Error(`startTimeoutSeconds must be an integer in 1..300, got ${startTimeoutSeconds}`);
-  }
-  if (!Number.isInteger(stopTimeoutSeconds) || stopTimeoutSeconds < 1 || stopTimeoutSeconds > 300) {
-    throw new Error(`stopTimeoutSeconds must be an integer in 1..300, got ${stopTimeoutSeconds}`);
-  }
+  const maxConnections = assertIntegerRange(
+    options.maxConnections ?? DEFAULT_MAX_CONNECTIONS,
+    10,
+    200,
+    "maxConnections",
+  );
+  const startTimeoutSeconds = assertIntegerRange(
+    options.startTimeoutSeconds ?? DEFAULT_START_TIMEOUT_SECONDS,
+    1,
+    300,
+    "startTimeoutSeconds",
+  );
+  const stopTimeoutSeconds = assertIntegerRange(
+    options.stopTimeoutSeconds ?? DEFAULT_STOP_TIMEOUT_SECONDS,
+    1,
+    300,
+    "stopTimeoutSeconds",
+  );
   const baseCandidate = options.baseDir ?? tmpdir();
   if (/[\r\n\0]/.test(baseCandidate) || !isAbsolute(baseCandidate)) {
     throw new Error(`Fixture baseDir must be a safe absolute path: "${baseCandidate}"`);
@@ -433,7 +466,7 @@ export async function startPostgresFixture(
     const socketDir = join(rootDir, "sock");
     const tempDir = join(rootDir, "tmp");
     const password = randomBytes(32).toString("base64url");
-    const outcome = runStartAttempt({
+    const startAttemptOutcome = runStartAttempt({
       mode,
       binaries,
       ownerMarker,
@@ -449,11 +482,11 @@ export async function startPostgresFixture(
       tempDir,
       logPath: join(rootDir, "start.log"),
       password,
-      baseEnv: buildSanitizedEnvironment(binaries, rootDir, tempDir, {}, ownerMarker),
+      baseEnvironment: buildSanitizedEnvironment(binaries, rootDir, tempDir, {}, ownerMarker),
     });
-    if (outcome.fixture) return outcome.fixture;
-    lastError = outcome.error ?? new Error("Failed to start PostgreSQL fixture");
-    if (!outcome.retryable) break;
+    if (startAttemptOutcome.fixture) return startAttemptOutcome.fixture;
+    lastError = startAttemptOutcome.error ?? new Error("Failed to start PostgreSQL fixture");
+    if (!startAttemptOutcome.retryable) break;
   }
   throw lastError ?? new Error("Failed to start PostgreSQL fixture");
 }

@@ -35,6 +35,7 @@ function createFakePostgresBinaries(
   options?: {
     readonly failStart?: boolean;
     readonly failFirstStartPortConflict?: boolean;
+    readonly failStopAttempts?: number;
     readonly leakPasswordInLog?: boolean;
     readonly recordPath?: string;
   },
@@ -43,6 +44,7 @@ function createFakePostgresBinaries(
   mkdirSync(binDir, { recursive: true });
   const record = options?.recordPath;
   const counterPath = join(root, "start-count");
+  const stopCounterPath = join(root, "stop-count");
   const logStep = (name: string) =>
     record
       ? `printf '%s|%s|PGHOST=%s|PGOPTIONS=%s|LD_PRELOAD=%s|PGAPPNAME=%s\\n' '${name}' "$*" "\${PGHOST:-}" "\${PGOPTIONS:-}" "\${LD_PRELOAD:-}" "\${PGAPPNAME:-}" >> '${record}'`
@@ -103,6 +105,15 @@ if [ "$cmd" = "start" ]; then
   ${startBody}
 fi
 if [ "$cmd" = "stop" ]; then
+  ${
+    options?.failStopAttempts
+      ? `count=0
+  if [ -f '${stopCounterPath}' ]; then count="$(cat '${stopCounterPath}')"; fi
+  count=$((count + 1))
+  printf '%s' "$count" > '${stopCounterPath}'
+  if [ "$count" -le ${options.failStopAttempts} ]; then exit 1; fi`
+      : ":"
+  }
   rm -f "$data/postmaster.pid"
   exit 0
 fi
@@ -200,6 +211,30 @@ describe("postgres fixture lifecycle and stale cleanup", () => {
       assert.deepEqual(remaining.removed, []);
       assert.deepEqual(remaining.skipped, []);
     } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it("retains exit cleanup handler when signal teardown fails with an external SIGINT listener", async () => {
+    const temp = makeShortBaseDir("sg");
+    // Fail both fast and immediate stop calls during SIGINT, then succeed on manual retry.
+    const binDir = createFakePostgresBinaries(join(temp, "pg18"), { failStopAttempts: 2 });
+    const previousExitCode = process.exitCode;
+    const exitCountBefore = process.listenerCount("exit");
+    const externalListener = () => {};
+    process.on("SIGINT", externalListener);
+    try {
+      const fixture = await startPostgresFixture({ binDir, baseDir: temp, mode: "socket" });
+      assert.equal(process.listenerCount("exit"), exitCountBefore + 1);
+      process.emit("SIGINT");
+      assert.equal(process.listenerCount("exit"), exitCountBefore + 1);
+      assert.equal(existsSync(fixture.rootDir), true);
+      fixture.stop();
+      assert.equal(existsSync(fixture.rootDir), false);
+      assert.equal(process.listenerCount("exit"), exitCountBefore);
+    } finally {
+      process.off("SIGINT", externalListener);
+      process.exitCode = previousExitCode;
       rmSync(temp, { recursive: true, force: true });
     }
   });
