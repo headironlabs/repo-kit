@@ -182,6 +182,7 @@ function consumeAdjacentParen(source: string, word: WordScanResult, state: Parse
 function consumeWord(source: string, index: number, state: ParserState): Step {
   const word = scanWord(source, index, parseShellEvents);
   if (word.error) return failStep(source, word.error);
+  if (word.nextIndex <= index) return failStep(source, `Unexpected '${source[index]}'`);
   const topCase = state.caseStack.at(-1);
   if (topCase?.depth === state.depth && topCase.expectingPattern) {
     if (!topCase.sawOpen && !topCase.hasPattern && isBareToken(word) && word.value === "esac") {
@@ -279,7 +280,8 @@ function stepCasePattern(source: string, index: number, top: CaseFrame, state: P
     Object.assign(top, { expectingPattern: false, sawOpen: false, hasPattern: false });
     return ok(index + 1);
   }
-  return ";&|(".includes(character)
+  return ";&|(".includes(character) ||
+    ((character === "<" || character === ">") && source[index + 1] !== "(")
     ? failStep(source, `Unexpected '${character}' in case pattern`)
     : consumeWord(source, index, state);
 }

@@ -45,34 +45,44 @@ const spanError = (error: string, endIndex = 0): SpanResult => ({
 
 export function scanAnsiC(source: string, start: number) {
   let value = "";
+  let truncated = false;
+  const append = (chunk: string) => {
+    if (truncated) return;
+    const nulIndex = chunk.indexOf("\0");
+    if (nulIndex === -1) value += chunk;
+    else {
+      value += chunk.slice(0, nulIndex);
+      truncated = true;
+    }
+  };
   for (let index = start + 2; index < source.length; index += 1) {
     const character = source[index]!;
     if (character === "'") return { value, endIndex: index, error: null as string | null };
     if (character !== "\\") {
-      value += character;
+      append(character);
       continue;
     }
     const next = source[++index];
     if (next === undefined) break;
     const hit = ANSI_KEYS.indexOf(next);
-    if (hit !== -1) value += ANSI_VALUES[hit]!;
+    if (hit !== -1) append(ANSI_VALUES[hit]!);
     else if (next === "x" || next === "u" || next === "U") {
       const limit = next === "x" ? 2 : next === "u" ? 4 : 8;
       const digits = new RegExp(`^[0-9A-Fa-f]{1,${limit}}`).exec(source.slice(index + 1))?.[0];
       const codePoint = digits ? Number.parseInt(digits, 16) : -1;
       if (!digits || codePoint > 0x10ffff)
         return { value, endIndex: index, error: "Invalid ANSI-C escape" };
-      value += String.fromCodePoint(codePoint);
+      append(String.fromCodePoint(codePoint));
       index += digits.length;
     } else if (next >= "0" && next <= "7") {
       const digits = /^[0-7]{1,3}/.exec(source.slice(index))![0];
-      value += String.fromCharCode(Number.parseInt(digits, 8) & 0xff);
+      append(String.fromCharCode(Number.parseInt(digits, 8) & 0xff));
       index += digits.length - 1;
     } else if (next === "c") {
       const control = source[++index];
       if (control === undefined) break;
-      value += String.fromCharCode(control.charCodeAt(0) & 0x1f);
-    } else value += `\\${next}`;
+      append(String.fromCharCode(control.charCodeAt(0) & 0x1f));
+    } else append(`\\${next}`);
   }
   return { value, endIndex: source.length, error: "Unclosed ANSI-C quoted string" };
 }
@@ -150,6 +160,7 @@ export function scanBalancedSpan(
   parse: ShellEventsParser,
 ): SpanResult | null {
   const isBrace = mode === "brace";
+  const insideDoubleQuotes = isBrace && outerDoubleQuoted;
   const offset = isBrace ? 2 : source.startsWith("$((", start) ? 3 : 2;
   if (isBrace && (source[start + 2] === undefined || " \t\n".includes(source[start + 2]!)))
     return spanError("Unsupported command-style braced parameter expansion", start);
@@ -163,7 +174,12 @@ export function scanBalancedSpan(
     } else if (character === "\\") {
       if (++index >= source.length)
         return spanError(`Trailing backslash in ${mode} expansion`, index);
-    } else if (quote === null && character === "$" && source[index + 1] === "'") {
+    } else if (
+      quote === null &&
+      !insideDoubleQuotes &&
+      character === "$" &&
+      source[index + 1] === "'"
+    ) {
       const ansi = scanAnsiC(source, index);
       if (ansi.error) return spanError(ansi.error, index);
       index = ansi.endIndex;
@@ -171,7 +187,7 @@ export function scanBalancedSpan(
       const nested = scanNestedExpansion(
         source,
         index,
-        quote === '"',
+        quote === '"' || insideDoubleQuotes,
         isBrace && !outerDoubleQuoted && quote === null,
         parse,
       );
@@ -180,10 +196,7 @@ export function scanBalancedSpan(
         subshells.push(...nested.subshells);
         index = nested.endIndex;
       } else if (character === quote) quote = null;
-      else if (
-        quote === null &&
-        (character === '"' || (character === "'" && !(isBrace && outerDoubleQuoted)))
-      )
+      else if (quote === null && (character === '"' || (character === "'" && !insideDoubleQuotes)))
         quote = character;
       else if (!isBrace && quote === null && character === "(") depth += 1;
       else if (quote === null && character === (isBrace ? "}" : ")")) {
@@ -290,7 +303,12 @@ export function scanConditionalBlock(source: string, start: number, parse: Shell
     } else if (character === "<" || character === ">") index += 1;
     else {
       const word = scanWord(source, index, parse);
-      if (word.error) return { endIndex: source.length, subshells, error: word.error };
+      if (word.error || word.nextIndex <= index)
+        return {
+          endIndex: source.length,
+          subshells,
+          error: word.error ?? `Unexpected '${character}'`,
+        };
       subshells.push(...word.subshells);
       index = word.nextIndex;
       if (word.value === "]]" && word.quoted === "none" && !word.hadEscape)
@@ -334,7 +352,8 @@ export function scanArrayInitializer(source: string, start: number, parse: Shell
       return fail(`Unexpected '${character}' inside array initializer`);
     else {
       const element = scanWord(source, index, parse);
-      if (element.error) return fail(element.error);
+      if (element.error || element.nextIndex <= index)
+        return fail(element.error ?? `Unexpected '${character}' inside array initializer`);
       hadDynamicExpansion ||= element.hadDynamicExpansion;
       subshells.push(...element.subshells);
       index = element.nextIndex;

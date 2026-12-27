@@ -50,6 +50,16 @@ describe("conditional blocks, expansions, and arithmetic fallback", () => {
     const doubleQuotedSingle = tokenizeShellEvents("echo \"${VALUE:-'$(printf inner)'}\"");
     assert.equal(hasSyntaxError(doubleQuotedSingle), false);
     assert.deepEqual(commandHeads(doubleQuotedSingle), ["echo", "printf"]);
+
+    const doubleQuotedAnsi = tokenizeShellEvents("echo \"${VALUE:-$'$(printf ansi)'}\"");
+    assert.equal(hasSyntaxError(doubleQuotedAnsi), false);
+    assert.deepEqual(commandHeads(doubleQuotedAnsi), ["echo", "printf"]);
+
+    const nestedDoubleQuoted = tokenizeShellEvents(
+      "echo \"${VALUE:-${OTHER:-$'$(printf nested)'}}\"",
+    );
+    assert.equal(hasSyntaxError(nestedDoubleQuoted), false);
+    assert.deepEqual(commandHeads(nestedDoubleQuoted), ["echo", "printf"]);
   });
 
   it("falls back from (( and $(( to subshell and command substitution when not arithmetic", () => {
@@ -110,7 +120,7 @@ describe("redirections, process substitution, and ANSI-C quoting", () => {
     assert.equal(hasSyntaxError(tokenizeShellEvents("cat <<-EOF\nhello\nEOF")), true);
   });
 
-  it("decodes ANSI-C escapes, maps |& to |, and rejects locale quoting", () => {
+  it("decodes ANSI-C escapes, truncates at NUL, maps |& to |, and rejects locale quoting", () => {
     const ansi = tokenizeShellEvents("printf $'a\\nb\\x41' |& cat");
     assert.equal(hasSyntaxError(ansi), false);
     assert.deepEqual(segmentTokens(ansi), [["printf", "a\nbA"], ["cat"]]);
@@ -118,6 +128,9 @@ describe("redirections, process substitution, and ANSI-C quoting", () => {
       ansi.some((event) => event.kind === "operator" && event.operator === "|"),
       true,
     );
+    const truncated = tokenizeShellEvents("printf $'a\\0b' $'a\\x00b'c $'a\\u0000b' $'a\\c@b'");
+    assert.equal(hasSyntaxError(truncated), false);
+    assert.deepEqual(segmentTokens(truncated), [["printf", "a", "ac", "a", "a"]]);
     assert.equal(hasSyntaxError(tokenizeShellEvents('echo $"hello"')), true);
   });
 });
@@ -170,6 +183,8 @@ describe("arrays, functions, case statements, and semicolon-less loops", () => {
     assert.equal(hasSyntaxError(tokenizeShellEvents("esac")), true);
     assert.equal(hasSyntaxError(tokenizeShellEvents("case $x in a) echo 1")), true);
     assert.equal(hasSyntaxError(tokenizeShellEvents("case $x in a | ) echo 1 ;; esac")), true);
+    assert.equal(hasSyntaxError(tokenizeShellEvents("case $x in <) echo 1 ;; esac")), true);
+    assert.equal(hasSyntaxError(tokenizeShellEvents("case $x in >) echo 1 ;; esac")), true);
 
     const forBare = tokenizeShellEvents('for item do echo "$item"; done');
     assert.equal(hasSyntaxError(forBare), false);
