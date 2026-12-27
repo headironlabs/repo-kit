@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import { defineRepoKitConfig, loadRepoKitConfig } from "./config-loader.ts";
 import { runGuardrailsCli, type CliIo } from "./guardrails/cli.ts";
 
@@ -238,4 +239,53 @@ describe("runGuardrailsCli", () => {
       },
       true,
     ));
+});
+
+describe("runGuardrailsCli policy declarations and entrypoint", () => {
+  it("exempts config forbiddenRepoTerms declarations while still scanning other content", () =>
+    withTempDirectory(
+      "repo-kit-cli-policy-exempt-",
+      async (root) => {
+        const configBody = validConfigSource('naming: { forbiddenRepoTerms: ["disallowed-term"] }');
+        writeFileSync(join(root, "repo-kit.config.ts"), configBody, "utf8");
+        writeFileSync(join(root, "index.ts"), "export const clean = 1;\n", "utf8");
+        execFileSync("git", ["add", "."], { cwd: root });
+
+        const cleanCapture = createMemoryIo();
+        assert.equal(await runGuardrailsCli(["--workspace-root", root], cleanCapture.io), 0);
+        assert.match(cleanCapture.stdout.join(""), /0 violations/);
+
+        writeFileSync(join(root, "index.ts"), 'export const bad = "disallowed-term";\n', "utf8");
+        execFileSync("git", ["add", "index.ts"], { cwd: root });
+        const dirtySourceCapture = createMemoryIo();
+        assert.equal(await runGuardrailsCli(["--workspace-root", root], dirtySourceCapture.io), 1);
+        assert.match(dirtySourceCapture.stdout.join(""), /index\.ts/);
+        assert.doesNotMatch(dirtySourceCapture.stdout.join(""), /repo-kit\.config\.ts/);
+
+        writeFileSync(join(root, "index.ts"), "export const clean = 1;\n", "utf8");
+        writeFileSync(
+          join(root, "repo-kit.config.ts"),
+          `${configBody}// disallowed-term outside policy declaration\n`,
+          "utf8",
+        );
+        execFileSync("git", ["add", "."], { cwd: root });
+        const dirtyConfigCapture = createMemoryIo();
+        assert.equal(await runGuardrailsCli(["--workspace-root", root], dirtyConfigCapture.io), 1);
+        assert.match(dirtyConfigCapture.stdout.join(""), /repo-kit\.config\.ts/);
+      },
+      true,
+    ));
+
+  it("executes when invoked directly through a symlinked entrypoint", () =>
+    withTempDirectory("repo-kit-cli-symlink-", async (root) => {
+      if (process.platform === "win32") return;
+      const realCliPath = fileURLToPath(new URL("./guardrails/cli.ts", import.meta.url));
+      const symlinkPath = join(root, "guardrails-cli-link.ts");
+      symlinkSync(realCliPath, symlinkPath);
+      const outcome = spawnSync(process.execPath, [symlinkPath, "--unknown"], {
+        encoding: "utf8",
+      });
+      assert.equal(outcome.status, 2);
+      assert.match(outcome.stderr, /Unknown or unexpected argument/);
+    }));
 });
