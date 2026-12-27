@@ -157,7 +157,9 @@ describe("executor-shell nested substitutions and quoting", () => {
   });
 
   it("handles parameter replacements, ANSI-C escapes, and legacy bracket arithmetic", () => {
-    const events = tokenizeShellEvents(`echo "\${v//a/'"'}" $'\\xc3\\xa9' $[1+2]`);
+    const events = tokenizeShellEvents(
+      `echo "\${v//a/'"'}" $'\\xc3\\xa9' $'left\\0right' $'left\\x00right' $'left\\c@right'tail $[1+2]`,
+    );
     assertBalancedSubshells(events);
     const seg = events.find((event) => event.kind === "segment");
     assert.ok(seg);
@@ -165,7 +167,21 @@ describe("executor-shell nested substitutions and quoting", () => {
     assert.equal(seg.tokens[1]?.hadDynamicExpansion, true);
     assert.equal(seg.tokens[2]?.quoted, "single");
     assert.equal(seg.tokens[2]?.value, "é");
-    assert.equal(seg.tokens[3]?.hadDynamicExpansion, true);
+    assert.equal(seg.tokens[3]?.value, "left");
+    assert.equal(seg.tokens[4]?.value, "left");
+    assert.equal(seg.tokens[5]?.value, "lefttail");
+    assert.equal(seg.tokens[6]?.hadDynamicExpansion, true);
+  });
+
+  it("handles compound slice arithmetic and omitted C-style loop clauses", () => {
+    const events = tokenizeShellEvents(
+      'echo "${value:$(offset_probe)+1:1+$(len_probe)}"\nfor ((;;)); do break; done',
+    );
+    assertBalancedSubshells(events);
+    const heads = commandHeads(events);
+    for (const expected of ["echo", "offset_probe", "len_probe", "break"]) {
+      assert.ok(heads.includes(expected), `missing ${expected} in ${JSON.stringify(heads)}`);
+    }
   });
 });
 

@@ -148,7 +148,8 @@ function decodeAnsiC(raw: string): string {
     cursor = i + m[0].length;
   }
   if (cursor < raw.length) pushUtf8(bytes, raw.slice(cursor));
-  return dec.decode(Uint8Array.from(bytes));
+  const nulIndex = bytes.indexOf(0);
+  return dec.decode(Uint8Array.from(nulIndex >= 0 ? bytes.slice(0, nulIndex) : bytes));
 }
 
 function scanLit(raw: string, dbl: boolean, acc: WordAcc): void {
@@ -225,9 +226,12 @@ function walkParts(parts: readonly AstNode[], ctx: WalkCtx, f: WordFlags, acc?: 
       if (acc) acc.dynamic = true;
       const pf: WordFlags = { arith: false, dbl: f.dbl, param: true };
       if (isObj(p.Index)) walkExpr(p.Index, ctx, "Arithm");
-      const sub = [p.Slice, p.Repl, p.Exp]
-        .filter(isObj)
-        .flatMap((o) => [o.Offset, o.Length, o.Orig, o.With, o.Word]);
+      if (isObj(p.Slice)) {
+        for (const expr of [p.Slice.Offset, p.Slice.Length]) {
+          if (isObj(expr)) walkExpr(expr, ctx, "Arithm");
+        }
+      }
+      const sub = [p.Repl, p.Exp].filter(isObj).flatMap((o) => [o.Orig, o.With, o.Word]);
       for (const w of sub) if (isObj(w)) walkParts(nodes(w.Parts), ctx, pf);
     } else if (t === "ArithmExp") {
       if (acc) acc.dynamic = true;
@@ -363,12 +367,15 @@ function walkCompound(cmd: AstNode, type: string, ctx: WalkCtx): void {
   if (type === "ForClause") {
     const loop = isObj(cmd.Loop) ? cmd.Loop : undefined;
     const lt = loop ? str(loop.Type) : undefined;
-    if (lt === "WordIter")
+    if (lt === "WordIter") {
       for (const w of nodes(loop!.Items)) walkParts(nodes(w.Parts), ctx, PLAIN);
-    else if (lt === "CStyleLoop")
-      for (const p of [loop!.Init, loop!.Cond, loop!.Post])
+    } else if (lt === "CStyleLoop") {
+      for (const p of [loop!.Init, loop!.Cond, loop!.Post]) {
         if (isObj(p)) walkExpr(p, ctx, "Arithm");
-        else if (loop) err(ctx, `Unsupported shfmt loop type: ${lt ?? "unknown"}`);
+      }
+    } else if (loop) {
+      err(ctx, `Unsupported shfmt loop type: ${lt ?? "unknown"}`);
+    }
     return walkStmtList(nodes(cmd.Do), ctx);
   }
   if (type === "CaseClause") {
