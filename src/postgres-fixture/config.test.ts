@@ -36,7 +36,7 @@ function createFakeVersionBinDir(root: string, version: string): string {
   return binDir;
 }
 
-describe("postgres fixture configuration and validation", () => {
+describe("postgres fixture version and scalar validation", () => {
   it("parses PostgreSQL versions including distro suffixes and custom majors", () => {
     assert.equal(parsePostgresVersionOutput("postgres", "postgres (PostgreSQL) 18.4\n"), "18.4");
     assert.equal(
@@ -75,7 +75,9 @@ describe("postgres fixture configuration and validation", () => {
     validateSocketPathLength("/tmp/acme-pg-short/sock", 5432);
     assert.throws(() => validateSocketPathLength(`/tmp/${"a".repeat(100)}`, 5432));
   });
+});
 
+describe("postgres fixture configuration builders", () => {
   it("builds sanitized env, initdb args, postgresql.conf, and strict pg_hba.conf", () => {
     const env = buildSanitizedEnvironment(
       { binDir: "/opt/pg/bin", libDir: "/opt/pg/lib" },
@@ -160,7 +162,9 @@ describe("postgres fixture configuration and validation", () => {
     assert.match(loopbackHba, /host all all ::\/0 reject/);
     assert.match(loopbackHba, /host all all 0\.0\.0\.0\/0 reject/);
   });
+});
 
+describe("postgres fixture binary and ownership validation", () => {
   it("checks trusted POSIX ownership and write bits including sticky root ancestors", () => {
     assert.equal(isTrustedPosixOwnershipAndMode({ uid: 0, mode: 0o755 }, 501), true);
     assert.equal(isTrustedPosixOwnershipAndMode({ uid: 501, mode: 0o700 }, 501), true);

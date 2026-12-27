@@ -312,7 +312,7 @@ export const SQL_RESERVED_KEYWORDS: ReadonlySet<string> = new Set(
     .split(" "),
 );
 
-export function isPostgresAdminKeyword(
+export function isPostgresRoleOptionKeyword(
   stmtText: string,
   localOffset: number,
   tokenLength: number,
