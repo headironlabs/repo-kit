@@ -1,0 +1,269 @@
+import type { ReviewApprovalConfig } from "./config.ts";
+
+const ASCII_CONTROL_PATTERN = /[\x00-\x1f\x7f]/;
+const BARE_PACKAGE_PATTERN = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
+const ENV_KEY_PATTERN = /^[A-Z][A-Z0-9_]*$/;
+const DOCS_EXTENSION_PATTERN = /^\.[a-z0-9]+$/i;
+
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function assertValid(condition: unknown, message: string): asserts condition {
+  if (!condition) {
+    throw new Error(`Invalid RepoKitConfig: ${message}`);
+  }
+}
+
+export function assertPositiveSafeInt(value: unknown, label: string): void {
+  assertValid(
+    typeof value === "number" && Number.isSafeInteger(value) && value > 0,
+    `${label} must be a positive safe integer`,
+  );
+}
+
+export function assertCleanString(value: unknown, label: string): asserts value is string {
+  assertValid(
+    typeof value === "string" &&
+      value.trim().length > 0 &&
+      value === value.trim() &&
+      !ASCII_CONTROL_PATTERN.test(value),
+    `${label} must be a non-empty trimmed string without control characters`,
+  );
+}
+
+export function assertNormalizedRelativeFilePath(value: unknown, label: string): void {
+  assertCleanString(value, label);
+  assertValid(
+    !value.startsWith("/") &&
+      !value.endsWith("/") &&
+      !value.includes("\\") &&
+      !/^[A-Za-z]:/.test(value) &&
+      !value.split("/").some((segment) => segment === "" || segment === "." || segment === ".."),
+    `${label} must be a normalized relative POSIX file path without parent traversal`,
+  );
+}
+
+export function assertNormalizedDirectoryPrefix(value: unknown, label: string): void {
+  assertCleanString(value, label);
+  const trimmed = value.endsWith("/") ? value.slice(0, -1) : value;
+  assertNormalizedRelativeFilePath(trimmed, label);
+}
+
+export function assertSafeRelativePath(value: unknown, label: string): void {
+  assertValid(typeof value === "string" && value.trim().length > 0, `${label} must be non-empty`);
+  assertValid(
+    !value.startsWith("/") &&
+      !value.startsWith("\\") &&
+      !/^[A-Za-z]:/.test(value) &&
+      !value.split(/[\\/]+/).includes(".."),
+    `${label} must be a relative path without parent traversal`,
+  );
+}
+
+export function assertNonEmptyStrings(values: readonly string[] | undefined, label: string): void {
+  assertValid(Array.isArray(values) && values.length > 0, `${label} must be a non-empty array`);
+  for (const item of values) {
+    assertCleanString(item, `${label}[]`);
+  }
+}
+
+export function assertOptionalStringArray(
+  values: readonly string[] | undefined,
+  label: string,
+): void {
+  if (values === undefined) return;
+  assertValid(Array.isArray(values), `${label} must be an array`);
+  for (const item of values) {
+    assertCleanString(item, `${label}[]`);
+  }
+}
+
+function assertSingleSegmentName(value: unknown, label: string, forbidLeadingDot: boolean): void {
+  assertCleanString(value, label);
+  assertValid(
+    !value.includes("/") &&
+      !value.includes("\\") &&
+      value !== "." &&
+      value !== ".." &&
+      (!forbidLeadingDot || !value.startsWith(".")),
+    `${label} must be a valid single path segment: ${value}`,
+  );
+}
+
+function validateExecutorFreeze(freeze: ReviewApprovalConfig["executorFreeze"]): void {
+  assertValid(isPlainObject(freeze), "reviewApproval.executorFreeze must be an object");
+  assertValid(
+    freeze.mode === "directory-lock" || freeze.mode === "entrypoint-closure",
+    "executorFreeze.mode must be directory-lock or entrypoint-closure",
+  );
+  if (freeze.mode === "entrypoint-closure") {
+    assertValid(
+      freeze.allowedRootFiles === undefined &&
+        freeze.allowedSubdirectoryRoots === undefined &&
+        freeze.allowedDocsExtensions === undefined,
+      "entrypoint-closure mode must not specify directory-lock allowlist fields",
+    );
+  }
+  assertNonEmptyStrings(freeze.exactFiles, "executorFreeze.exactFiles");
+  for (const filePath of freeze.exactFiles) {
+    assertNormalizedRelativeFilePath(filePath, "executorFreeze.exactFiles[]");
+  }
+  assertValid(Array.isArray(freeze.prefixes), "executorFreeze.prefixes must be an array");
+  for (const prefix of freeze.prefixes) {
+    assertNormalizedDirectoryPrefix(prefix, "executorFreeze.prefixes[]");
+  }
+  assertValid(
+    Array.isArray(freeze.allowedBareImports),
+    "executorFreeze.allowedBareImports must be an array",
+  );
+  for (const packageName of freeze.allowedBareImports) {
+    assertValid(
+      typeof packageName === "string" && BARE_PACKAGE_PATTERN.test(packageName),
+      `executorFreeze.allowedBareImports contains invalid package name: ${String(packageName)}`,
+    );
+  }
+  assertNonEmptyStrings(freeze.frozenPackageJsonScripts, "executorFreeze.frozenPackageJsonScripts");
+  if (freeze.frozenWorkspaceManifests !== undefined) {
+    assertValid(
+      Array.isArray(freeze.frozenWorkspaceManifests),
+      "executorFreeze.frozenWorkspaceManifests must be an array",
+    );
+    for (const manifestPath of freeze.frozenWorkspaceManifests) {
+      assertNormalizedRelativeFilePath(manifestPath, "executorFreeze.frozenWorkspaceManifests[]");
+    }
+  }
+  if (freeze.privilegedWorkflowSecrets !== undefined) {
+    assertValid(
+      isPlainObject(freeze.privilegedWorkflowSecrets),
+      "executorFreeze.privilegedWorkflowSecrets must be an object",
+    );
+    for (const [workflowPath, secretNames] of Object.entries(freeze.privilegedWorkflowSecrets)) {
+      assertNormalizedRelativeFilePath(workflowPath, "privilegedWorkflowSecrets key");
+      assertNonEmptyStrings(secretNames, `privilegedWorkflowSecrets[${workflowPath}]`);
+      for (const secretName of secretNames) {
+        assertValid(
+          ENV_KEY_PATTERN.test(secretName),
+          `privilegedWorkflowSecrets[${workflowPath}] must use UPPER_SNAKE_CASE: ${secretName}`,
+        );
+      }
+    }
+  }
+  if (freeze.frozenPackageJsonFields !== undefined) {
+    assertNonEmptyStrings(freeze.frozenPackageJsonFields, "executorFreeze.frozenPackageJsonFields");
+  }
+  if (freeze.forbiddenLifecycleScripts !== undefined) {
+    assertNonEmptyStrings(
+      freeze.forbiddenLifecycleScripts,
+      "executorFreeze.forbiddenLifecycleScripts",
+    );
+  }
+  assertOptionalStringArray(freeze.allowedRootFiles, "executorFreeze.allowedRootFiles");
+  for (const name of freeze.allowedRootFiles ?? []) {
+    assertSingleSegmentName(name, "executorFreeze.allowedRootFiles[]", false);
+  }
+  assertOptionalStringArray(
+    freeze.allowedSubdirectoryRoots,
+    "executorFreeze.allowedSubdirectoryRoots",
+  );
+  for (const name of freeze.allowedSubdirectoryRoots ?? []) {
+    assertSingleSegmentName(name, "executorFreeze.allowedSubdirectoryRoots[]", true);
+  }
+  assertOptionalStringArray(freeze.protectedRootExact, "executorFreeze.protectedRootExact");
+  for (const name of freeze.protectedRootExact ?? []) {
+    assertSingleSegmentName(name, "executorFreeze.protectedRootExact[]", false);
+  }
+  assertOptionalStringArray(freeze.protectedRootPrefixes, "executorFreeze.protectedRootPrefixes");
+  for (const name of freeze.protectedRootPrefixes ?? []) {
+    assertSingleSegmentName(name, "executorFreeze.protectedRootPrefixes[]", false);
+  }
+  assertOptionalStringArray(freeze.allowedDocsExtensions, "executorFreeze.allowedDocsExtensions");
+  for (const extension of freeze.allowedDocsExtensions ?? []) {
+    assertValid(
+      DOCS_EXTENSION_PATTERN.test(extension),
+      `executorFreeze.allowedDocsExtensions entry must match .ext: ${extension}`,
+    );
+  }
+}
+
+export function validateReviewApproval(review: ReviewApprovalConfig): void {
+  assertValid(isPlainObject(review), "reviewApproval must be an object");
+  if (review.workflowFile !== undefined) {
+    assertNormalizedRelativeFilePath(review.workflowFile, "reviewApproval.workflowFile");
+  }
+  if (review.controlBranch !== undefined) {
+    assertCleanString(review.controlBranch, "reviewApproval.controlBranch");
+  }
+  if (review.environment !== undefined) {
+    assertCleanString(review.environment, "reviewApproval.environment");
+  }
+  assertValid(
+    Array.isArray(review.targetBranches) && review.targetBranches.length > 0,
+    "reviewApproval.targetBranches must be non-empty",
+  );
+  for (const rule of review.targetBranches) {
+    assertValid(isPlainObject(rule), "reviewApproval.targetBranches[] must be an object");
+    assertCleanString(rule.base, "reviewApproval.targetBranches[].base");
+    assertValid(
+      isPlainObject(rule.allowedHeads),
+      "reviewApproval.targetBranches[].allowedHeads must be an object",
+    );
+    const allowedHeads =
+      rule.allowedHeads as ReviewApprovalConfig["targetBranches"][number]["allowedHeads"];
+    if (allowedHeads.kind === "exact") {
+      assertCleanString(allowedHeads.branch, "exact head branch");
+    } else if (allowedHeads.kind === "non-protected") {
+      if (allowedHeads.forbiddenPrefixes !== undefined) {
+        assertNonEmptyStrings(
+          allowedHeads.forbiddenPrefixes,
+          "reviewApproval.targetBranches[].allowedHeads.forbiddenPrefixes",
+        );
+      }
+    } else {
+      throw new Error(
+        `Invalid RepoKitConfig: unsupported allowedHeads.kind: ${String((allowedHeads as { kind?: unknown }).kind)}`,
+      );
+    }
+  }
+  assertValid(
+    isPlainObject(review.reviewProviders),
+    "reviewApproval.reviewProviders must be an object",
+  );
+  assertNonEmptyStrings(review.reviewProviders.accepted, "reviewApproval.reviewProviders.accepted");
+  for (const provider of review.reviewProviders.accepted) {
+    assertValid(
+      provider === "codex" || provider === "cubic",
+      `unsupported review provider: ${provider}`,
+    );
+  }
+  assertValid(
+    isPlainObject(review.ciVerification),
+    "reviewApproval.ciVerification must be an object",
+  );
+  if (review.ciVerification.kind === "ruleset-workflow") {
+    assertValid(
+      Array.isArray(review.ciVerification.trustedWorkflows) &&
+        review.ciVerification.trustedWorkflows.length > 0,
+      "reviewApproval.ciVerification.trustedWorkflows must be non-empty",
+    );
+    for (const workflow of review.ciVerification.trustedWorkflows) {
+      assertValid(isPlainObject(workflow), "trustedWorkflows[] must be an object");
+      assertNormalizedRelativeFilePath(workflow.path, "trustedWorkflows[].path");
+      if (workflow.workflowId !== undefined) {
+        assertPositiveSafeInt(workflow.workflowId, "trustedWorkflows[].workflowId");
+      }
+    }
+  } else if (review.ciVerification.kind === "native-receipt") {
+    assertNormalizedRelativeFilePath(
+      review.ciVerification.unifiedWorkflow,
+      "ciVerification.unifiedWorkflow",
+    );
+    assertCleanString(review.ciVerification.jobNamePrefix, "ciVerification.jobNamePrefix");
+    assertCleanString(review.ciVerification.receiptMarker, "ciVerification.receiptMarker");
+  } else {
+    throw new Error(
+      `Invalid RepoKitConfig: unsupported ciVerification.kind: ${String((review.ciVerification as { kind?: unknown }).kind)}`,
+    );
+  }
+  validateExecutorFreeze(review.executorFreeze);
+}

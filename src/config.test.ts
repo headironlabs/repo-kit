@@ -401,3 +401,71 @@ test("defineRepoKitConfig validates SQL, OpenAPI, and reviewApproval constraints
     /exceeds max count 64/,
   );
 });
+
+test("defineRepoKitConfig enforces strict normalization, cross-products, and clones before validation", () => {
+  const baseReview = {
+    targetBranches: [{ base: "dev", allowedHeads: { kind: "non-protected" as const } }],
+    reviewProviders: { accepted: ["codex" as const] },
+    ciVerification: {
+      kind: "ruleset-workflow" as const,
+      trustedWorkflows: [{ path: ".github/workflows/ci.yml" }],
+    },
+    executorFreeze: {
+      mode: "directory-lock" as const,
+      exactFiles: ["pnpm-lock.yaml"],
+      prefixes: [".github"],
+      allowedBareImports: ["yaml"],
+      frozenPackageJsonScripts: ["check:preflight"],
+    },
+  };
+  const valid = defineRepoKitConfig({
+    identity: {
+      repository: "acme/ledger",
+      repositoryId: 1001,
+      organizationId: 2002,
+      operatorActorIds: [3003],
+      app: { id: 4004, slug: "gatekeeper", displayName: "Gatekeeper", botLogin: "gatekeeper[bot]" },
+    },
+    guardrails: { limits: { mode: "zero-debt" } },
+    reviewApproval: baseReview,
+  });
+  assert.deepEqual(valid.reviewApproval?.executorFreeze.prefixes, [".github/"]);
+
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...valid,
+        reviewApproval: {
+          ...baseReview,
+          executorFreeze: { ...baseReview.executorFreeze, prefixes: ["./tools/"] },
+        },
+      }),
+    /normalized relative POSIX/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...valid,
+        reviewApproval: {
+          ...baseReview,
+          executorFreeze: {
+            ...baseReview.executorFreeze,
+            mode: "entrypoint-closure",
+            allowedRootFiles: ["README.md"],
+          },
+        },
+      }),
+    /entrypoint-closure/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...valid,
+        reviewApproval: {
+          ...baseReview,
+          executorFreeze: { ...baseReview.executorFreeze, allowedBareImports: [""] },
+        },
+      }),
+    /invalid package name/,
+  );
+});
