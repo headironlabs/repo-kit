@@ -153,8 +153,10 @@ describe("local specifier and extension probing", () => {
       writeTextFile(root, "tools/common-file.cts", "module.exports = 1;\n");
       writeTextFile(root, "tools/json-dir/index.json", '{"ok":true}\n');
       writeTextFile(root, "tools/node-dir/index.node", "binary");
+      writeTextFile(root, "tools/script-only.ts", "export const scriptOnly = 1;\n");
+      writeTextFile(root, "tools/script-types.d.ts", "export type ScriptType = string;\n");
       writeTextFile(root, "tools/target-dir.ts", "export const shadowed = 1;\n");
-      mkdirSync(path.join(root, "tools/target-dir"), { recursive: true });
+      mkdirSync(path.join(root, "tools/target-dir/nested"), { recursive: true });
       symlinkSync(path.join(root, "tools/json-dir"), path.join(root, "tools/link-dir"));
 
       const problems: string[] = [];
@@ -169,12 +171,16 @@ describe("local specifier and extension probing", () => {
         ).existing.map((candidate) => toPosixRelative(root, candidate));
 
       assert.deepEqual(resolve("./view.js"), ["tools/view.tsx"]);
+      assert.deepEqual(resolve("./script-only.jsx"), ["tools/script-only.ts"]);
+      assert.deepEqual(resolve("./script-types.jsx"), ["tools/script-types.d.ts"]);
       assert.deepEqual(resolve("./types.js"), ["tools/types.d.ts"]);
       assert.deepEqual(resolve("./module-file.mjs"), ["tools/module-file.mts"]);
       assert.deepEqual(resolve("./common-file.cjs"), ["tools/common-file.cts"]);
       assert.deepEqual(resolve("./json-dir"), ["tools/json-dir/index.json"]);
       assert.deepEqual(resolve("./node-dir"), ["tools/node-dir/index.node"]);
       assert.deepEqual(resolve("./target-dir/"), []);
+      assert.deepEqual(resolve("./target-dir/."), []);
+      assert.deepEqual(resolve("./target-dir/nested/.."), []);
       assert.deepEqual(resolve("."), []);
       assert.deepEqual(resolve(".."), []);
       assert.ok(resolve("./link-dir/").includes("tools/link-dir"));

@@ -24,7 +24,7 @@ export const UNSAFE_SPECIFIER_PATTERN = /[\x00-\x1f\x7f\\?#%]/;
 const BARE_PACKAGE_PATTERN = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 const JS_TO_TS_MAP: Readonly<Record<string, readonly string[]>> = {
   ".js": [".ts", ".tsx", ".d.ts"],
-  ".jsx": [".tsx"],
+  ".jsx": [".tsx", ".ts", ".d.ts"],
   ".mjs": [".mts", ".d.mts"],
   ".cjs": [".cts", ".d.cts"],
 };
@@ -228,6 +228,16 @@ function addFileVariants(candidates: Set<string>, basePath: string): void {
   for (const extension of FILE_EXTENSIONS) candidates.add(`${basePath}${extension}`);
 }
 
+function isDirectoryOnlySpecifier(specifier: string): boolean {
+  return (
+    specifier === "." ||
+    specifier === ".." ||
+    specifier.endsWith("/") ||
+    specifier.endsWith("/.") ||
+    specifier.endsWith("/..")
+  );
+}
+
 function addDirectoryVariants(candidates: Set<string>, basePath: string): void {
   for (const extension of INDEX_EXTENSIONS)
     candidates.add(path.join(basePath, `index${extension}`));
@@ -277,7 +287,7 @@ function addManifestCandidates(
       continue;
     }
     const expanded = new Set<string>();
-    if (!entry.endsWith("/")) addFileVariants(expanded, targetBase);
+    if (!isDirectoryOnlySpecifier(entry)) addFileVariants(expanded, targetBase);
     addDirectoryVariants(expanded, targetBase);
     let foundAny = false;
     for (const candidate of expanded) {
@@ -308,7 +318,7 @@ export function resolveAllLocalCandidates(
 ): { readonly existing: string[]; readonly unresolvedPackageMain: boolean } {
   const basePath = path.resolve(path.dirname(fromFile), specifier);
   const candidates = new Set<string>();
-  if (specifier === "." || specifier === ".." || specifier.endsWith("/")) {
+  if (isDirectoryOnlySpecifier(specifier)) {
     try {
       if (lstatSync(basePath).isSymbolicLink()) candidates.add(basePath);
     } catch {
