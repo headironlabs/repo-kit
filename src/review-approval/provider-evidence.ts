@@ -19,10 +19,12 @@ export {
   type CodexReviewState,
 } from "./provider-codex.ts";
 export {
+  HEX_COMMIT_SHA_PATTERN,
   classifyCubicCheckOutput,
   evaluateCubicReviewEvidence,
   hasReportedFindings,
   isCleanCubicReviewBody,
+  stripHtmlComments,
   type CubicCheckOutput,
   type CubicCheckRunEvidence,
   type CubicEvidenceInput,

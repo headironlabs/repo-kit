@@ -13,29 +13,36 @@ import { CUBIC_APP_ID } from "./thread-policy.ts";
 
 const HEAD_SHA = "a".repeat(40);
 const SHORT_HEAD = HEAD_SHA.slice(0, 10);
+const OTHER_SHORT_HEAD = "b".repeat(10);
 
 function codexSummaryBody(options: {
   commitSha?: string;
+  omitCodeReview?: boolean;
   status?: string;
   hasAnyFindings?: boolean;
   hasUnresolvedFindings?: boolean;
+  codeCompletedAt?: string;
   securityReview?: {
     commitSha: string;
     status: string;
     hasAnyFindings: boolean | null;
     hasUnresolvedFindings: boolean | null;
+    completedAt?: string;
   };
-  completedAt?: string;
-  extraText?: string;
 }): string {
-  const completedAt = options.completedAt ?? "2026-12-27T01:00:00Z";
+  const codeCompletedAt = options.codeCompletedAt ?? "2026-12-27T01:00:00Z";
+  const securityCompletedAt = options.securityReview?.completedAt ?? "2026-12-27T01:00:00Z";
   const payload = {
-    code_review: {
-      commit_sha: options.commitSha ?? HEAD_SHA,
-      status: options.status ?? "completed",
-      has_any_findings: options.hasAnyFindings ?? false,
-      has_unresolved_findings: options.hasUnresolvedFindings ?? false,
-    },
+    ...(options.omitCodeReview
+      ? {}
+      : {
+          code_review: {
+            commit_sha: options.commitSha ?? HEAD_SHA,
+            status: options.status ?? "completed",
+            has_any_findings: options.hasAnyFindings ?? false,
+            has_unresolved_findings: options.hasUnresolvedFindings ?? false,
+          },
+        }),
     ...(options.securityReview
       ? {
           security_review: {
@@ -50,13 +57,16 @@ function codexSummaryBody(options: {
   return [
     `<!-- codex-review-state:v1 ${JSON.stringify(payload)} -->`,
     "## Codex Review Summary",
-    `| 📝 **Code Review** | ✅ **Completed** <relative-time datetime="${completedAt}">${completedAt}</relative-time> |`,
+    ...(options.omitCodeReview
+      ? []
+      : [
+          `| 📝 **Code Review** | ✅ **Completed** <relative-time datetime="${codeCompletedAt}">${codeCompletedAt}</relative-time> |`,
+        ]),
     ...(options.securityReview
       ? [
-          `| 🔒 **Security Review** | ✅ **Completed** <relative-time datetime="${completedAt}">${completedAt}</relative-time> |`,
+          `| 🔒 **Security Review** | ✅ **Completed** <relative-time datetime="${securityCompletedAt}">${securityCompletedAt}</relative-time> |`,
         ]
       : []),
-    options.extraText ?? "",
   ].join("\n");
 }
 
@@ -69,12 +79,42 @@ function cubicReportBody(summaryLine = "**No issues found** across 3 files"): st
   ].join("\n");
 }
 
-describe("Codex provider evidence", () => {
-  it("accepts clean single-round review and converged multi-round review with unedited receipt", () => {
+function validCubicEvidence() {
+  return {
+    checkRun: {
+      appId: CUBIC_APP_ID,
+      name: "cubic · AI code reviewer",
+      headSha: HEAD_SHA,
+      status: "COMPLETED",
+      conclusion: "SUCCESS",
+      startedAt: "2026-12-27T01:00:00Z",
+      completedAt: "2026-12-27T01:02:00Z",
+      output: {
+        title: "AI review completed",
+        summary: "AI review completed with 1 review. No issues found in 3 files.",
+        text: null,
+        annotationsCount: 0,
+      },
+    },
+    reviewReport: {
+      commitSha: HEAD_SHA,
+      state: "COMMENTED",
+      body: cubicReportBody(),
+      submittedAt: "2026-12-27T01:01:30Z",
+    },
+  };
+}
+
+describe("Codex code review evidence", () => {
+  it("accepts clean single-round, ignores older-commit receipts, and converges multi-round with bound receipt", () => {
     const singleRound = evaluateCodexReviewEvidence({
       headSha: HEAD_SHA,
       commentBody: codexSummaryBody({}),
-      latestReceiptAt: "2026-12-27T01:00:00Z",
+      codeReceipt: {
+        commitPrefix: OTHER_SHORT_HEAD,
+        createdAt: "2026-12-27T00:10:00Z",
+        edited: true,
+      },
       latestBaseChangeAt: null,
       unresolvedThreadCount: 0,
     });
@@ -84,72 +124,97 @@ describe("Codex provider evidence", () => {
       headSha: HEAD_SHA,
       commentBody: codexSummaryBody({ hasAnyFindings: true, hasUnresolvedFindings: false }),
       codeReceipt: { commitPrefix: SHORT_HEAD, createdAt: "2026-12-27T01:00:20Z", edited: false },
-      latestReceiptAt: "2026-12-27T01:00:20Z",
       latestBaseChangeAt: "2026-12-27T00:50:00Z",
       unresolvedThreadCount: 0,
     });
     assert.deepEqual(multiRound.reasons, []);
   });
 
-  it("rejects edited receipts, stale base changes, and unresolved security findings", () => {
+  it("rejects edited current-head receipts, stale code reviews, and invalid HEAD SHAs", () => {
     assert.equal(
-      isUneditedComment({
-        createdAt: "2026-12-27T01:00:00Z",
-        updatedAt: "2026-12-27T01:01:00Z",
-      }),
+      isUneditedComment({ createdAt: "2026-12-27T01:00:00Z", updatedAt: "2026-12-27T01:01:00Z" }),
       false,
     );
     const edited = evaluateCodexReviewEvidence({
       headSha: HEAD_SHA,
       commentBody: codexSummaryBody({ hasAnyFindings: true, hasUnresolvedFindings: false }),
       codeReceipt: { commitPrefix: SHORT_HEAD, createdAt: "2026-12-27T01:00:20Z", edited: true },
-      latestReceiptAt: "2026-12-27T01:00:20Z",
       latestBaseChangeAt: null,
       unresolvedThreadCount: 0,
     });
-    assert.ok(edited.reasons.length > 0);
+    assert.match(edited.reasons.join("; "), /receipt targeting HEAD/);
 
-    const baseChangedAfterReview = evaluateCodexReviewEvidence({
+    const staleCodeFreshSecurity = evaluateCodexReviewEvidence({
       headSha: HEAD_SHA,
-      commentBody: codexSummaryBody({}),
-      latestReceiptAt: "2026-12-27T01:00:00Z",
+      commentBody: codexSummaryBody({
+        codeCompletedAt: "2026-12-27T00:50:00Z",
+        securityReview: {
+          commitSha: HEAD_SHA,
+          status: "completed",
+          hasAnyFindings: false,
+          hasUnresolvedFindings: false,
+          completedAt: "2026-12-27T01:10:00Z",
+        },
+      }),
+      securityReceipt: {
+        commitPrefix: SHORT_HEAD,
+        createdAt: "2026-12-27T01:10:10Z",
+        edited: false,
+      },
       latestBaseChangeAt: "2026-12-27T01:00:00Z",
       unresolvedThreadCount: 0,
     });
-    assert.match(baseChangedAfterReview.reasons.join("; "), /base branch changed/);
+    assert.match(staleCodeFreshSecurity.reasons.join("; "), /Codex code review/);
 
-    const securityPending = evaluateCodexReviewEvidence({
+    const badHead = evaluateCodexReviewEvidence({
+      headSha: "short",
+      commentBody: codexSummaryBody({}),
+      latestBaseChangeAt: null,
+      unresolvedThreadCount: 0,
+    });
+    assert.match(badHead.reasons.join("; "), /Invalid pull request HEAD SHA/);
+  });
+
+  it("parses clean receipts and rejects contradictory or mixed prose", () => {
+    assert.deepEqual(
+      parseCodexReceipt(
+        `<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues.\n\n**Reviewed commit:** \`${SHORT_HEAD}\``,
+      ),
+      { kind: "code", cleanPrefix: SHORT_HEAD },
+    );
+    assert.deepEqual(
+      parseCodexReceipt(
+        `<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues.\nP1: bad\n\n**Reviewed commit:** \`${SHORT_HEAD}\``,
+      ),
+      { kind: "code", cleanPrefix: null },
+    );
+  });
+});
+
+describe("Codex security lane isolation and freshness", () => {
+  it("ignores stale older-commit security receipts when HEAD security state is clean", () => {
+    const outcome = evaluateCodexReviewEvidence({
       headSha: HEAD_SHA,
       commentBody: codexSummaryBody({
         securityReview: {
           commitSha: HEAD_SHA,
-          status: "running",
+          status: "completed",
           hasAnyFindings: false,
           hasUnresolvedFindings: false,
         },
       }),
-      latestReceiptAt: "2026-12-27T01:00:00Z",
+      securityReceipt: {
+        commitPrefix: OTHER_SHORT_HEAD,
+        createdAt: "2026-12-27T00:10:00Z",
+        edited: true,
+      },
       latestBaseChangeAt: null,
       unresolvedThreadCount: 0,
     });
-    assert.match(securityPending.reasons.join("; "), /security review status/);
+    assert.deepEqual(outcome.reasons, []);
   });
 
-  it("parses clean Codex code and security receipts and rejects contradictory prose", () => {
-    const codeReceipt = parseCodexReceipt(
-      `<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues.\n\n**Reviewed commit:** \`${SHORT_HEAD}\``,
-    );
-    assert.deepEqual(codeReceipt, { kind: "code", cleanPrefix: SHORT_HEAD });
-
-    const contradictory = parseCodexReceipt(
-      `<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues.\nP1: bad\n\n**Reviewed commit:** \`${SHORT_HEAD}\``,
-    );
-    assert.deepEqual(contradictory, { kind: "code", cleanPrefix: null });
-  });
-});
-
-describe("Codex security lane freshness", () => {
-  it("requires a current-head security receipt for null-flag completed security state and ignores stale security receipts", () => {
+  it("requires a bound receipt for null-flag security state and checks state-only freshness", () => {
     const nullFlagBody = codexSummaryBody({
       securityReview: {
         commitSha: HEAD_SHA,
@@ -158,70 +223,46 @@ describe("Codex security lane freshness", () => {
         hasUnresolvedFindings: null,
       },
     });
-    const withReceipt = evaluateCodexReviewEvidence({
-      headSha: HEAD_SHA,
-      commentBody: nullFlagBody,
-      securityReceipt: {
-        commitPrefix: SHORT_HEAD,
-        createdAt: "2026-12-27T01:00:10Z",
-        edited: false,
-      },
-      latestReceiptAt: "2026-12-27T01:00:10Z",
-      latestBaseChangeAt: null,
-      unresolvedThreadCount: 0,
-    });
-    assert.deepEqual(withReceipt.reasons, []);
-
-    const withoutReceipt = evaluateCodexReviewEvidence({
-      headSha: HEAD_SHA,
-      commentBody: nullFlagBody,
-      latestReceiptAt: "2026-12-27T01:00:00Z",
-      latestBaseChangeAt: null,
-      unresolvedThreadCount: 0,
-    });
-    assert.match(withoutReceipt.reasons.join("; "), /security review/);
-
-    const staleOtherCommitReceipt = evaluateCodexReviewEvidence({
-      headSha: HEAD_SHA,
-      commentBody: codexSummaryBody({}),
-      securityReceipt: {
-        commitPrefix: "b".repeat(10),
-        createdAt: "2026-12-27T00:10:00Z",
-        edited: true,
-      },
-      latestReceiptAt: "2026-12-27T01:00:00Z",
-      latestBaseChangeAt: null,
-      unresolvedThreadCount: 0,
-    });
-    assert.deepEqual(staleOtherCommitReceipt.reasons, []);
-
-    const staleStateOnlySecurity = evaluateCodexReviewEvidence({
-      headSha: HEAD_SHA,
-      commentBody: [
-        `<!-- codex-review-state:v1 ${JSON.stringify({
-          code_review: {
-            commit_sha: HEAD_SHA,
-            status: "completed",
-            has_any_findings: false,
-            has_unresolved_findings: false,
-          },
-          security_review: {
-            commit_sha: HEAD_SHA,
-            status: "completed",
-            has_any_findings: false,
-            has_unresolved_findings: false,
-          },
-        })} -->`,
-        '| 📝 **Code Review** | ✅ **Completed** <relative-time datetime="2026-12-27T01:10:00Z">2026-12-27T01:10:00Z</relative-time> |',
-        '| 🔒 **Security Review** | ✅ **Completed** <relative-time datetime="2026-12-27T00:50:00Z">2026-12-27T00:50:00Z</relative-time> |',
-      ].join("\n"),
-      latestReceiptAt: "2026-12-27T01:10:00Z",
-      latestBaseChangeAt: "2026-12-27T01:00:00Z",
-      unresolvedThreadCount: 0,
-    });
+    assert.deepEqual(
+      evaluateCodexReviewEvidence({
+        headSha: HEAD_SHA,
+        commentBody: nullFlagBody,
+        securityReceipt: {
+          commitPrefix: SHORT_HEAD,
+          createdAt: "2026-12-27T01:00:10Z",
+          edited: false,
+        },
+        latestBaseChangeAt: null,
+        unresolvedThreadCount: 0,
+      }).reasons,
+      [],
+    );
     assert.match(
-      staleStateOnlySecurity.reasons.join("; "),
-      /security review predates or lacks a timestamp/,
+      evaluateCodexReviewEvidence({
+        headSha: HEAD_SHA,
+        commentBody: nullFlagBody,
+        latestBaseChangeAt: null,
+        unresolvedThreadCount: 0,
+      }).reasons.join("; "),
+      /security review/,
+    );
+    assert.match(
+      evaluateCodexReviewEvidence({
+        headSha: HEAD_SHA,
+        commentBody: codexSummaryBody({
+          codeCompletedAt: "2026-12-27T01:10:00Z",
+          securityReview: {
+            commitSha: HEAD_SHA,
+            status: "completed",
+            hasAnyFindings: false,
+            hasUnresolvedFindings: false,
+            completedAt: "2026-12-27T00:50:00Z",
+          },
+        }),
+        latestBaseChangeAt: "2026-12-27T01:00:00Z",
+        unresolvedThreadCount: 0,
+      }).reasons.join("; "),
+      /Codex security review/,
     );
   });
 });
@@ -240,63 +281,23 @@ describe("Cubic provider evidence and accepted providers selector", () => {
     assert.equal(isCleanCubicReviewBody(cubicReportBody(), HEAD_SHA), true);
     const reasons = evaluateCubicReviewEvidence({
       headSha: HEAD_SHA,
-      checkRun: {
-        appId: CUBIC_APP_ID,
-        name: "cubic · AI code reviewer",
-        headSha: HEAD_SHA,
-        status: "COMPLETED",
-        conclusion: "SUCCESS",
-        startedAt: "2026-12-27T01:00:00Z",
-        completedAt: "2026-12-27T01:02:00Z",
-        output: {
-          title: "AI review completed",
-          summary: "AI review completed with 1 review. No issues found in 3 files.",
-          text: null,
-          annotationsCount: 0,
-        },
-      },
-      reviewReport: {
-        commitSha: HEAD_SHA,
-        state: "COMMENTED",
-        body: cubicReportBody(),
-        submittedAt: "2026-12-27T01:01:30Z",
-      },
+      ...validCubicEvidence(),
       latestBaseChangeAt: "2026-12-27T00:55:00Z",
     });
     assert.deepEqual(reasons, []);
   });
 
-  it("blocks Cubic approval when an active Codex security review on HEAD has findings", () => {
+  it("blocks Cubic approval when a security-only Codex summary on HEAD has findings", () => {
     const outcome = evaluateAcceptedProviders(
       { accepted: ["cubic", "codex"], enforceSecurityReviewWhenPresent: true },
       {
         headSha: HEAD_SHA,
         latestBaseChangeAt: null,
         unresolvedThreadCount: 0,
-        cubic: {
-          checkRun: {
-            appId: CUBIC_APP_ID,
-            name: "cubic · AI code reviewer",
-            headSha: HEAD_SHA,
-            status: "COMPLETED",
-            conclusion: "SUCCESS",
-            startedAt: "2026-12-27T01:00:00Z",
-            completedAt: "2026-12-27T01:02:00Z",
-            output: {
-              title: "AI review completed",
-              summary: "AI review completed with 1 review. No issues found in 3 files.",
-              annotationsCount: 0,
-            },
-          },
-          reviewReport: {
-            commitSha: HEAD_SHA,
-            state: "COMMENTED",
-            body: cubicReportBody(),
-            submittedAt: "2026-12-27T01:01:30Z",
-          },
-        },
+        cubic: validCubicEvidence(),
         codex: {
           commentBody: codexSummaryBody({
+            omitCodeReview: true,
             securityReview: {
               commitSha: HEAD_SHA,
               status: "completed",
@@ -304,7 +305,6 @@ describe("Cubic provider evidence and accepted providers selector", () => {
               hasUnresolvedFindings: true,
             },
           }),
-          latestReceiptAt: null,
         },
       },
     );

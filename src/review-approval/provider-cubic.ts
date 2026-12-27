@@ -32,6 +32,8 @@ export interface CubicEvidenceInput {
   readonly latestBaseChangeAt: string | null;
 }
 
+export const HEX_COMMIT_SHA_PATTERN = /^[a-f0-9]{40}$/;
+
 const REPORTED_FINDINGS_PATTERN = /(?:\bP[0-3]\b|<violation\b|\*\*[1-9][0-9]* issues? found\*\*)/i;
 const CUBIC_COMPLETION_SUMMARY_PATTERN =
   /^AI review completed with [1-9][0-9]* reviews?\. (?:No issues found in \d+ files\.|All reported issues addressed\.)$/;
@@ -42,7 +44,7 @@ const CUBIC_QUOTA_PATTERN =
 const CUBIC_MERGE_ONLY_SUMMARY =
   "This commit only merges another branch into the PR branch, so cubic completed this check without running an AI review. cubic will review your next non-merge commit.";
 
-function stripHtmlComments(body: string): string {
+export function stripHtmlComments(body: string): string {
   let result = "";
   let cursor = 0;
   while (cursor < body.length) {
@@ -121,8 +123,14 @@ export function isCleanCubicReviewBody(body: string, headSha: string): boolean {
 
 export function evaluateCubicReviewEvidence(input: CubicEvidenceInput): string[] {
   const { checkRun, reviewReport, headSha, latestBaseChangeAt } = input;
+  if (!HEX_COMMIT_SHA_PATTERN.test(headSha)) {
+    return ["Invalid pull request HEAD SHA"];
+  }
   if (!checkRun) return ["Missing current-head Cubic check run"];
   const reasons: string[] = [];
+  if (latestBaseChangeAt !== null && !Number.isFinite(Date.parse(latestBaseChangeAt))) {
+    reasons.push(`Invalid base-branch change timestamp on pull request: ${latestBaseChangeAt}`);
+  }
   if (checkRun.appId !== CUBIC_APP_ID || checkRun.name !== "cubic · AI code reviewer") {
     reasons.push("Cubic check run identity mismatch");
   }
