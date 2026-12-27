@@ -66,7 +66,9 @@ describe("tokenizeShellEvents quotes, operators, comments, and fail-closed synta
       "echo $((1 + 2)",
       "echo hi >",
       "foo() { echo hi; }",
-      "cat <<EOF\nnever closed",
+      "cat <<EOF\nhello\nEOF",
+      "cat <<-'EOF'\n\thello\n\tEOF",
+      "echo $(cat <<'EOF'\nhello\nEOF\n)",
     ];
     for (const command of invalidInputs) {
       assert.equal(hasSyntaxError(command), true, `expected syntaxError for: ${command}`);
@@ -115,33 +117,35 @@ describe("tokenizeShellEvents expansions, heredocs, conditionals, and arithmetic
     assert.deepEqual(unwrapCommandSegment(firstSegmentTokens("[[ -f a ]]")).tokens, []);
   });
 
-  it("scans unquoted heredoc bodies, skips quoted bodies, and balances heredocs inside $(...)", () => {
-    const expandable = tokenizeShellEvents("cat <<EOF\n$(printf hello)\nEOF\n");
-    assert.deepEqual(
-      segmentsOf(expandable).map((segment) => segment.tokens.map((token) => token.value)),
-      [["cat"], ["printf", "hello"]],
-    );
-    const quotedAndNested = tokenizeShellEvents(
-      "result=$(cat <<'EOF'\n)\n$(node ignored.ts)\nEOF\n)\nprintf hi >| /dev/null",
+  it("recognizes arithmetic commands after control-flow prefix keywords", () => {
+    const events = tokenizeShellEvents(
+      "count=1; if (( count > 0 )); then printf yes; fi; while (( $(node cond.ts) )); do echo ok; done",
     );
     assert.equal(
-      quotedAndNested.some((event) => event.kind === "syntaxError"),
+      events.some((event) => event.kind === "syntaxError"),
       false,
     );
     assert.deepEqual(
-      segmentsOf(quotedAndNested).map((segment) => segment.tokens.map((token) => token.value)),
-      [["result=$(cat <<'EOF'\n)\n$(node ignored.ts)\nEOF\n)"], ["cat"], ["printf", "hi"]],
+      segmentsOf(events).map((segment) => segment.tokens.map((token) => token.value)),
+      [
+        ["count=1"],
+        ["if"],
+        ["then", "printf", "yes"],
+        ["fi"],
+        ["while"],
+        ["node", "cond.ts"],
+        ["do", "echo", "ok"],
+        ["done"],
+      ],
     );
   });
 
-  it("handles redirections, stdinRedirect, comments inside $(...), and tab-stripped heredocs", () => {
+  it("handles here-strings, clobber redirection, stdinRedirect, and comments inside $(...)", () => {
     const command = [
       "echo hi 2>&1 &>> output.log foo2>err.log",
-      "cat <<-END",
-      "\tindented body",
-      "\tEND",
+      "printf hi >| /dev/null",
       "echo $(printf ok # don't parse this\n)",
-      'grep x < input.txt && echo ok <<< "inline"',
+      'grep x < input.txt && echo ok <<< "$(node input.ts)"',
     ].join("\n");
     const events = tokenizeShellEvents(command);
     assert.equal(
@@ -155,11 +159,12 @@ describe("tokenizeShellEvents expansions, heredocs, conditionals, and arithmetic
       ]),
       [
         [["echo", "hi", "foo2"], false],
-        [["cat"], true],
+        [["printf", "hi"], false],
         [["echo", "$(printf ok # don't parse this\n)"], false],
         [["printf", "ok"], false],
         [["grep", "x"], true],
         [["echo", "ok"], true],
+        [["node", "input.ts"], false],
       ],
     );
   });
@@ -196,10 +201,10 @@ describe("unwrapCommandSegment wrappers, keywords, assignments, and shell invoca
   it("unwraps env, command, time, and exec wrappers and fails closed on unsafe forms", () => {
     const unwrapped = unwrapCommandSegment(
       firstSegmentTokens(
-        "OUTER=1 /usr/bin/env -i -u OLD -C packages/api -- INNER=2 command -p time -p exec -la runner node app.ts",
+        "OUTER=1 /usr/bin/env -i -u OLD -- INNER=2 command -p time -p exec -la runner node app.ts",
       ),
     );
-    assert.equal(unwrapped.workingDirectoryOverride, "packages/api");
+    assert.equal(unwrapped.workingDirectoryOverride, null);
     assert.equal(unwrapped.environmentAssignments.length, 2);
     assert.deepEqual(
       unwrapped.tokens.map((token) => token.value),
@@ -209,12 +214,17 @@ describe("unwrapCommandSegment wrappers, keywords, assignments, and shell invoca
     assert.equal(unwrapCommandSegment(firstSegmentTokens("command -pV sh")).isInertLookup, true);
     for (const rejected of [
       'env -S "node -e 1"',
+      "env -C packages/api node app.ts",
+      "env -iC /tmp node app.ts",
       'env -C "$DIRECTORY" node app.ts',
+      "env --chdir=/tmp node app.ts",
       'time -f "%e" node app.ts',
       "case $x in",
       "function foo {",
       'eval "node app.ts"',
       "bash -s",
+      'bash --rcfile /dev/null -c "printf hello"',
+      'bash --init-file=/dev/null -c "printf hello"',
     ]) {
       assert.ok(unwrapCommandSegment(firstSegmentTokens(rejected)).unsupportedReason, rejected);
     }

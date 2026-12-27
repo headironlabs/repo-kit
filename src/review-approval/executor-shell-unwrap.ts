@@ -41,16 +41,18 @@ export interface UnwrappedCommandSegment {
 
 const ASSIGNMENT_PATTERN = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s;
 const SHELL_EXECUTABLES = new Set(["sh", "bash", "zsh", "dash"]);
-const SHELL_LONG_FLAGS = new Set([
-  "--posix",
-  "--norc",
-  "--noprofile",
-  "--login",
-  "--restricted",
-  "--noediting",
-  "--verbose",
+const SHELL_LONG_FLAGS = new Set(["--posix", "--norc", "--noprofile"]);
+export const PREFIX_KEYWORDS = new Set([
+  "!",
+  "if",
+  "then",
+  "elif",
+  "else",
+  "while",
+  "until",
+  "do",
+  "{",
 ]);
-const PREFIX_KEYWORDS = new Set(["!", "if", "then", "elif", "else", "while", "until", "do", "{"]);
 const INERT_KEYWORDS = new Set(["[[", "fi", "done", "}", "for", "select"]);
 const UNSUPPORTED_KEYWORDS = new Set(["case", "function", "eval"]);
 
@@ -111,6 +113,18 @@ function unwrapShell(tokens: readonly ShellToken[]) {
       index += tokens[index + 1] ? 2 : 1;
     } else if (SHELL_LONG_FLAGS.has(value) || /^\+[A-Za-z]+$/.test(value)) {
       index += 1;
+    } else if (value.startsWith("--")) {
+      return {
+        tokens: [] as ShellToken[],
+        shellInvocation: {
+          shellName,
+          inlineCommand: null,
+          inlineCommandHadDynamicExpansion: false,
+          scriptFile: null,
+          scriptArguments: [],
+        },
+        unsupportedReason: `Unsupported shell option "${value}"`,
+      };
     } else if (/^-[A-Za-z]+$/.test(value)) {
       if (value.includes("c")) hasInlineFlag = true;
       if (value.includes("s")) hasStdinFlag = true;
@@ -184,7 +198,13 @@ function unwrapEnvironmentOptions(
         workingDirectoryOverride,
         unsupportedReason: "env -S/--split-string is not supported",
       };
-    } else if (flag === "-u" || flag === "--unset" || flag === "-C" || flag === "--chdir") {
+    } else if (flag === "-C" || flag === "--chdir" || /^-[A-Za-z]*C/.test(current.value)) {
+      return {
+        nextIndex: index,
+        workingDirectoryOverride,
+        unsupportedReason: "env working-directory overrides (-C, --chdir) are not supported",
+      };
+    } else if (flag === "-u" || flag === "--unset") {
       const parsed = readFlagValue(tokens, index, flag);
       if (parsed.value === undefined) {
         return {
@@ -192,16 +212,6 @@ function unwrapEnvironmentOptions(
           workingDirectoryOverride,
           unsupportedReason: `Missing value for env option "${flag}"`,
         };
-      }
-      if (flag === "-C" || flag === "--chdir") {
-        if (parsed.dynamic) {
-          return {
-            nextIndex: index,
-            workingDirectoryOverride,
-            unsupportedReason: `Dynamic env ${flag} directory is not supported`,
-          };
-        }
-        workingDirectoryOverride = parsed.value;
       }
       index = parsed.nextIndex + 1;
     } else if (current.value.startsWith("-")) {

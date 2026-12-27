@@ -1,4 +1,5 @@
 import {
+  PREFIX_KEYWORDS,
   isBareToken,
   type ShellEvent,
   type ShellOperator,
@@ -16,11 +17,6 @@ interface SpanResult {
   readonly endIndex: number;
   readonly subshells: ShellEvent[][];
   readonly error: string | null;
-}
-interface PendingHeredoc {
-  readonly delimiter: string;
-  readonly stripTabs: boolean;
-  readonly expandable: boolean;
 }
 
 const spanError = (error: string, endIndex = 0): SpanResult => ({
@@ -165,24 +161,6 @@ function scanBalancedSpan(source: string, start: number, mode: "brace" | "arithm
   );
 }
 
-function scanExpandableText(text: string): { subshells: ShellEvent[][]; error: string | null } {
-  const subshells: ShellEvent[][] = [];
-  for (let index = 0; index < text.length; index += 1) {
-    const character = text[index]!;
-    if (character === "\\" && index + 1 < text.length) index += 1;
-    else if (character === "$" && text[index + 1] === '"') continue;
-    else {
-      const nested = scanNestedExpansion(text, index, false);
-      if (nested) {
-        if (nested.error) return { subshells, error: nested.error };
-        subshells.push(...nested.subshells);
-        index = nested.endIndex;
-      }
-    }
-  }
-  return { subshells, error: null };
-}
-
 function scanWord(source: string, start: number) {
   let value = "";
   let quoted: "none" | "single" | "double" = "none";
@@ -271,52 +249,22 @@ function scanConditionalBlock(source: string, start: number) {
   return { endIndex: source.length, subshells, error: "Unclosed [[ conditional expression" };
 }
 
-function consumeHeredocs(source: string, startIndex: number, heredocs: PendingHeredoc[]) {
-  let index = startIndex;
-  const subshells: ShellEvent[][] = [];
-  for (const heredoc of heredocs.splice(0)) {
-    const bodyLines: string[] = [];
-    let closed = false;
-    while (index < source.length) {
-      const lineEnd = source.indexOf("\n", index);
-      const rawLine = source.slice(index, lineEnd === -1 ? source.length : lineEnd);
-      index = lineEnd === -1 ? source.length : lineEnd + 1;
-      if ((heredoc.stripTabs ? rawLine.replace(/^\t+/, "") : rawLine) === heredoc.delimiter) {
-        closed = true;
-        break;
-      }
-      bodyLines.push(rawLine);
-    }
-    if (!closed)
-      return {
-        nextIndex: source.length,
-        subshells,
-        error: `Unterminated heredoc delimiter "${heredoc.delimiter}"`,
-      };
-    if (heredoc.expandable && bodyLines.length > 0) {
-      const expanded = scanExpandableText(bodyLines.join("\n"));
-      if (expanded.error) return { nextIndex: source.length, subshells, error: expanded.error };
-      subshells.push(...expanded.subshells);
-    }
-  }
-  return { nextIndex: index, subshells, error: null as string | null };
-}
-
-function consumeRedirection(source: string, index: number, heredocs: PendingHeredoc[]) {
+function consumeRedirection(source: string, index: number) {
   const operator = REDIRECTION_PATTERN.exec(source.slice(index, index + 4))![0];
+  if (operator === "<<" || operator === "<<-") {
+    return {
+      nextIndex: source.length,
+      stdin: true,
+      subshells: [] as ShellEvent[][],
+      error: "Multiline heredocs (<<, <<-) are not supported in frozen executor scripts",
+    };
+  }
   let cursor = index + operator.length;
   while (source[cursor] === " " || source[cursor] === "\t") cursor += 1;
   const target = scanWord(source, cursor);
   const error = target.error ?? (target.nextIndex === cursor ? "Missing redirection target" : null);
   if (error)
     return { nextIndex: source.length, stdin: false, subshells: [] as ShellEvent[][], error };
-  if (operator === "<<" || operator === "<<-") {
-    heredocs.push({
-      delimiter: target.value,
-      stripTabs: operator === "<<-",
-      expandable: target.quoted === "none" && !target.hadEscape,
-    });
-  }
   return {
     nextIndex: target.nextIndex,
     stdin: operator.startsWith("<"),
@@ -373,7 +321,6 @@ function parseShellEvents(
   let tokens: ShellToken[] = [];
   let stdinRedirect = false;
   let pendingSubshells: ShellEvent[][] = [];
-  const pendingHeredocs: PendingHeredoc[] = [];
   let parenthesisDepth = 0;
   const flush = (): void => {
     if (tokens.length > 0 || stdinRedirect) {
@@ -398,25 +345,20 @@ function parseShellEvents(
       flush();
       events.push({ kind: "operator", operator: "\n" });
       index += 1;
-      if (pendingHeredocs.length > 0) {
-        const consumed = consumeHeredocs(source, index, pendingHeredocs);
-        if (consumed.error) return fail(consumed.error);
-        pendingSubshells.push(...consumed.subshells);
-        flush();
-        index = consumed.nextIndex;
-      }
     } else if ((character === "<" || character === ">") && source[index + 1] === "(") {
       return fail("Process substitution is not supported");
     } else if (REDIRECTION_PATTERN.test(source.slice(index, index + 4))) {
-      const result = consumeRedirection(source, index, pendingHeredocs);
+      const result = consumeRedirection(source, index);
       if (result.error) return fail(result.error);
       if (result.stdin) stdinRedirect = true;
       pendingSubshells.push(...result.subshells);
       index = result.nextIndex;
     } else if (
       source.startsWith("((", index) &&
-      (tokens.length === 0 ||
-        (tokens.length === 1 && tokens[0]!.value === "for" && isBareToken(tokens[0]!)))
+      tokens.every(
+        (token) =>
+          isBareToken(token) && (PREFIX_KEYWORDS.has(token.value) || token.value === "for"),
+      )
     ) {
       const arithmetic = scanBalancedSpan(source, index, "arithmetic");
       if (arithmetic.error) return fail(arithmetic.error);
@@ -459,8 +401,6 @@ function parseShellEvents(
       if (parenthesisDepth === 0) {
         if (!stopAtParen) return fail("Unbalanced closing parenthesis");
         flush();
-        if (pendingHeredocs.length > 0)
-          return fail(`Unterminated heredoc delimiter "${pendingHeredocs[0]!.delimiter}"`);
         return { events, endIndex: index, closedByParen: true, error: null };
       }
       flush();
@@ -476,8 +416,6 @@ function parseShellEvents(
   }
   flush();
   if (parenthesisDepth > 0 || stopAtParen) return fail("Unclosed subshell parenthesis");
-  if (pendingHeredocs.length > 0)
-    return fail(`Unterminated heredoc delimiter "${pendingHeredocs[0]!.delimiter}"`);
   return { events, endIndex: startIndex, closedByParen: false, error: null };
 }
 
