@@ -265,6 +265,36 @@ describe("Codex security lane isolation and freshness", () => {
       /Codex security review/,
     );
   });
+
+  it("blocks Cubic approval when prior-HEAD Codex security state is stale after HEAD advances", () => {
+    const outcome = evaluateAcceptedProviders(
+      { accepted: ["cubic", "codex"], enforceSecurityReviewWhenPresent: true },
+      {
+        headSha: HEAD_SHA,
+        latestBaseChangeAt: null,
+        unresolvedThreadCount: 0,
+        cubic: validCubicEvidence(),
+        codex: {
+          commentBody: codexSummaryBody({
+            omitCodeReview: true,
+            securityReview: {
+              commitSha: "b".repeat(40),
+              status: "completed",
+              hasAnyFindings: true,
+              hasUnresolvedFindings: true,
+            },
+          }),
+          securityReceipt: {
+            commitPrefix: OTHER_SHORT_HEAD,
+            createdAt: "2026-12-27T00:20:00Z",
+            edited: false,
+          },
+        },
+      },
+    );
+    assert.equal(outcome.passed, false);
+    assert.match(outcome.reasons.join("; "), /does not match HEAD/);
+  });
 });
 
 describe("Cubic provider evidence and accepted providers selector", () => {

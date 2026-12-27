@@ -234,6 +234,12 @@ export function evaluateCodexSecurityLane(
     return ["Invalid pull request HEAD SHA"];
   }
   const security = codexState?.securityReview ?? null;
+  const hasAnySecurityState =
+    security !== null &&
+    (security.commitSha !== null ||
+      security.status !== null ||
+      security.hasAnyFindings !== null ||
+      security.hasUnresolvedFindings !== null);
   const hasCurrentSecurityState = security !== null && security.commitSha === input.headSha;
   const receiptClass = classifyReceiptForHead(
     input.securityReceipt,
@@ -241,12 +247,17 @@ export function evaluateCodexSecurityLane(
     hasCurrentSecurityState ? security.completedAt : null,
   );
   if (
-    !hasCurrentSecurityState &&
+    !hasAnySecurityState &&
     (receiptClass.status === "none" || receiptClass.status === "other-commit")
   ) {
     return [];
   }
   const reasons: string[] = [];
+  if (hasAnySecurityState && !hasCurrentSecurityState) {
+    reasons.push(
+      `Codex security review SHA (${security.commitSha ?? "none"}) does not match HEAD (${input.headSha}); re-run security review on HEAD`,
+    );
+  }
   if (receiptClass.status === "malformed" || receiptClass.status === "invalid-current-head") {
     reasons.push(
       "Codex security review receipt targeting HEAD is malformed, edited, or not bound to the summary completion window",
