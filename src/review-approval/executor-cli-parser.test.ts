@@ -6,6 +6,7 @@ import {
   extractScriptFileReferences,
   parseNodeCommand,
   parsePackageManagerCommand,
+  type ParsedPackageManagerCommand,
 } from "./executor-cli-parser.ts";
 import { tokenizeShellEvents, type ShellToken } from "./executor-shell.ts";
 
@@ -23,318 +24,261 @@ describe("parseNodeCommand flags and entrypoints", () => {
   it("handles optional-equals flags without consuming the next token", () => {
     for (const flag of ["--inspect", "--inspect-brk", "--inspect-wait", "--force-fips"]) {
       const parsed = parseNodeCommand([bare("node"), bare(flag), bare("tools/check.mjs")]);
-      assert.ok(parsed);
-      assert.equal(parsed.unsupportedReason, null);
-      assert.equal(parsed.unrecognizedFlag, null);
-      assert.equal(parsed.entrypoint, "tools/check.mjs");
-      assert.equal(parsed.entrypointTokenIndex, 2);
+      assert.equal(parsed?.unsupportedReason, null);
+      assert.equal(parsed?.unrecognizedFlag, null);
+      assert.equal(parsed?.entrypoint, "tools/check.mjs");
+      assert.equal(parsed?.entrypointTokenIndex, 2);
 
       const withEquals = parseNodeCommand([
         bare("node"),
         bare(`${flag}=127.0.0.1:9229`),
         bare("tools/check.mjs"),
       ]);
-      assert.ok(withEquals);
-      assert.equal(withEquals.unsupportedReason, null);
-      assert.equal(withEquals.entrypoint, "tools/check.mjs");
-      assert.equal(withEquals.entrypointTokenIndex, 2);
+      assert.equal(withEquals?.unsupportedReason, null);
+      assert.equal(withEquals?.entrypoint, "tools/check.mjs");
+      assert.equal(withEquals?.entrypointTokenIndex, 2);
     }
   });
 
   it("consumes one value token for --inspect-port and --debug-port", () => {
     for (const flag of ["--inspect-port", "--debug-port"]) {
-      const separated = parseNodeCommand([
-        bare("node"),
-        bare(flag),
-        bare("9229"),
-        bare("tools/server.mjs"),
-      ]);
-      assert.ok(separated);
-      assert.equal(separated.unsupportedReason, null);
-      assert.equal(separated.entrypoint, "tools/server.mjs");
-      assert.equal(separated.entrypointTokenIndex, 3);
+      const separated = parseNodeCommand(["node", flag, "9229", "tools/server.mjs"].map(bare));
+      assert.equal(separated?.unsupportedReason, null);
+      assert.equal(separated?.entrypoint, "tools/server.mjs");
+      assert.equal(separated?.entrypointTokenIndex, 3);
 
-      const inline = parseNodeCommand([
-        bare("node"),
-        bare(`${flag}=9229`),
-        bare("tools/server.mjs"),
-      ]);
-      assert.ok(inline);
-      assert.equal(inline.unsupportedReason, null);
-      assert.equal(inline.entrypoint, "tools/server.mjs");
-      assert.equal(inline.entrypointTokenIndex, 2);
+      const inline = parseNodeCommand(["node", `${flag}=9229`, "tools/server.mjs"].map(bare));
+      assert.equal(inline?.unsupportedReason, null);
+      assert.equal(inline?.entrypoint, "tools/server.mjs");
+      assert.equal(inline?.entrypointTokenIndex, 2);
 
-      const missing = parseNodeCommand([bare("node"), bare(flag)]);
-      assert.ok(missing);
-      assert.match(missing.unsupportedReason ?? "", /Missing value/);
+      assert.match(parseNodeCommand(["node", flag].map(bare))?.unsupportedReason ?? "", /Missing/);
     }
   });
 
-  it("rejects unsupported boolean/value flags, stdin, debugger subcommand, and empty --run", () => {
-    const defaultConfig = parseNodeCommand([
-      bare("node"),
-      bare("--experimental-default-config-file"),
-      bare("tools/check.mjs"),
-    ]);
-    assert.match(defaultConfig?.unsupportedReason ?? "", /--experimental-default-config-file/);
-
-    const defaultConfigEquals = parseNodeCommand([
-      bare("node"),
-      bare("--experimental-default-config-file=custom.json"),
-      bare("tools/check.mjs"),
-    ]);
-    assert.match(
-      defaultConfigEquals?.unsupportedReason ?? "",
-      /--experimental-default-config-file/,
-    );
-
-    const configFile = parseNodeCommand([
-      bare("node"),
-      bare("--config-file"),
-      bare("node.config.json"),
-      bare("tools/check.mjs"),
-    ]);
-    assert.match(configFile?.unsupportedReason ?? "", /--config-file/);
-
-    const booleanWithValue = parseNodeCommand([
-      bare("node"),
-      bare("--test=true"),
-      bare("tools/check.test.ts"),
-    ]);
-    assert.match(booleanWithValue?.unsupportedReason ?? "", /does not accept a value/);
-
-    const inspectSubcommand = parseNodeCommand([bare("node"), bare("inspect"), bare("app.mjs")]);
-    assert.match(inspectSubcommand?.unsupportedReason ?? "", /inspect/);
-
-    const stdinInvocation = parseNodeCommand([bare("node"), bare("-")]);
-    assert.match(stdinInvocation?.unsupportedReason ?? "", /stdin/);
-
-    const emptyRun = parseNodeCommand([bare("node"), bare("--run"), bare("")]);
-    assert.match(emptyRun?.unsupportedReason ?? "", /missing a script name/);
+  it("rejects unsupported flags, stdin, debugger subcommand, and empty --run", () => {
+    const cases: ReadonlyArray<readonly [readonly string[], RegExp]> = [
+      [
+        ["node", "--experimental-default-config-file", "a.mjs"],
+        /--experimental-default-config-file/,
+      ],
+      [
+        ["node", "--experimental-default-config-file=x", "a.mjs"],
+        /--experimental-default-config-file/,
+      ],
+      [["node", "--config-file", "node.config.json", "a.mjs"], /--config-file/],
+      [["node", "--test=true", "a.test.ts"], /does not accept a value/],
+      [["node", "inspect", "app.mjs"], /inspect/],
+      [["node", "-"], /stdin/],
+      [["node", "--run", ""], /missing a script name/],
+    ];
+    for (const [tokens, pattern] of cases) {
+      assert.match(parseNodeCommand(tokens.map(bare))?.unsupportedReason ?? "", pattern);
+    }
   });
 
   it("fails closed on unknown bare flags and skips unknown --flag=value safely", () => {
-    const unknownShort = parseNodeCommand([bare("node"), bare("-Z"), bare("tools/check.mjs")]);
-    assert.ok(unknownShort);
-    assert.equal(unknownShort.unrecognizedFlag, "-Z");
+    assert.equal(parseNodeCommand(["node", "-Z", "a.mjs"].map(bare))?.unrecognizedFlag, "-Z");
+    assert.equal(
+      parseNodeCommand(["node", "--custom-switch", "a.mjs"].map(bare))?.unrecognizedFlag,
+      "--custom-switch",
+    );
+    assert.equal(parseNodeCommand(["node", "-Z=1", "a.mjs"].map(bare))?.unrecognizedFlag, "-Z");
 
-    const unknownLong = parseNodeCommand([
-      bare("node"),
-      bare("--custom-switch"),
-      bare("tools/check.mjs"),
-    ]);
-    assert.ok(unknownLong);
-    assert.equal(unknownLong.unrecognizedFlag, "--custom-switch");
-
-    const unknownShortEquals = parseNodeCommand([
-      bare("node"),
-      bare("-Z=1"),
-      bare("tools/check.mjs"),
-    ]);
-    assert.ok(unknownShortEquals);
-    assert.equal(unknownShortEquals.unrecognizedFlag, "-Z");
-
-    const memoryFlag = parseNodeCommand([
-      bare("node"),
-      bare("--max-old-space-size=4096"),
-      bare("tools/check.mjs"),
-    ]);
-    assert.ok(memoryFlag);
-    assert.equal(memoryFlag.unsupportedReason, null);
-    assert.equal(memoryFlag.unrecognizedFlag, null);
-    assert.equal(memoryFlag.entrypoint, "tools/check.mjs");
+    const memoryFlag = parseNodeCommand(
+      ["node", "--max-old-space-size=4096", "tools/check.mjs"].map(bare),
+    );
+    assert.equal(memoryFlag?.unsupportedReason, null);
+    assert.equal(memoryFlag?.unrecognizedFlag, null);
+    assert.equal(memoryFlag?.entrypoint, "tools/check.mjs");
   });
 });
 
 describe("parseNodeCommand test, bench, and reporter modes", () => {
   it("collects all positional targets under --test and --bench and supports --run delegation", () => {
-    const testParsed = parseNodeCommand([
-      bare("node"),
-      bare("--test"),
-      bare("--test-name-pattern"),
-      bare("unit"),
-      bare("src/**/*.test.ts"),
-      bare("tools/extra.test.ts"),
-      bare("--trailing-pattern"),
-    ]);
-    assert.ok(testParsed);
-    assert.equal(testParsed.isTestMode, true);
-    assert.equal(testParsed.isBenchMode, false);
-    assert.equal(testParsed.isTestOrBenchMode, true);
-    assert.deepEqual(testParsed.testTargets, [
+    const testParsed = parseNodeCommand(
+      [
+        "node",
+        "--test",
+        "--test-name-pattern",
+        "unit",
+        "src/**/*.test.ts",
+        "tools/extra.test.ts",
+        "--trailing-pattern",
+      ].map(bare),
+    );
+    assert.equal(testParsed?.isTestMode, true);
+    assert.equal(testParsed?.isBenchMode, false);
+    assert.equal(testParsed?.isTestOrBenchMode, true);
+    assert.deepEqual(testParsed?.testTargets, [
       "src/**/*.test.ts",
       "tools/extra.test.ts",
       "--trailing-pattern",
     ]);
 
-    const benchParsed = parseNodeCommand([
-      bare("node"),
-      bare("--bench"),
-      bare("benches/a.bench.ts"),
-      bare("benches/b.bench.ts"),
-    ]);
-    assert.ok(benchParsed);
-    assert.equal(benchParsed.isBenchMode, true);
-    assert.equal(benchParsed.isTestMode, false);
-    assert.deepEqual(benchParsed.testTargets, ["benches/a.bench.ts", "benches/b.bench.ts"]);
+    const benchParsed = parseNodeCommand(
+      ["node", "--bench", "benches/a.bench.ts", "benches/b.bench.ts"].map(bare),
+    );
+    assert.equal(benchParsed?.isBenchMode, true);
+    assert.equal(benchParsed?.isTestMode, false);
+    assert.deepEqual(benchParsed?.testTargets, ["benches/a.bench.ts", "benches/b.bench.ts"]);
 
-    const runParsed = parseNodeCommand([bare("node"), bare("--run"), bare("check:docs")]);
-    assert.ok(runParsed);
-    assert.equal(runParsed.delegatedScript, "check:docs");
-    assert.equal(runParsed.delegatedScriptHadDynamicExpansion, false);
-    assert.equal(runParsed.unsupportedReason, null);
+    const runParsed = parseNodeCommand(["node", "--run", "check:docs"].map(bare));
+    assert.equal(runParsed?.delegatedScript, "check:docs");
+    assert.equal(runParsed?.delegatedScriptHadDynamicExpansion, false);
+    assert.equal(runParsed?.unsupportedReason, null);
 
-    const versionParsed = parseNodeCommand([bare("node"), bare("--version")]);
-    assert.ok(versionParsed);
-    assert.equal(versionParsed.isInfoOnly, true);
-    assert.equal(versionParsed.unsupportedReason, null);
+    const versionParsed = parseNodeCommand(["node", "--version"].map(bare));
+    assert.equal(versionParsed?.isInfoOnly, true);
+    assert.equal(versionParsed?.unsupportedReason, null);
   });
 
   it("tracks separate built-in reporter sets for --test and --bench", () => {
     for (const reporter of ["spec", "tap", "dot", "junit", "lcov"]) {
-      const parsed = parseNodeCommand([
-        bare("node"),
-        bare("--test"),
-        bare("--test-reporter"),
-        bare(reporter),
-        bare("a.test.ts"),
-      ]);
-      assert.ok(parsed);
-      assert.deepEqual(parsed.preloadSpecifiers, []);
+      const parsed = parseNodeCommand(
+        ["node", "--test", "--test-reporter", reporter, "a.test.ts"].map(bare),
+      );
+      assert.deepEqual(parsed?.preloadSpecifiers, []);
     }
-
-    const testJson = parseNodeCommand([
-      bare("node"),
-      bare("--test"),
-      bare("--test-reporter"),
-      bare("json"),
-      bare("a.test.ts"),
-    ]);
-    assert.ok(testJson);
-    assert.deepEqual(testJson.preloadSpecifiers, ["json"]);
-    assert.deepEqual(testJson.preloadTokenIndices, [3]);
+    const testJson = parseNodeCommand(
+      ["node", "--test", "--test-reporter", "json", "a.test.ts"].map(bare),
+    );
+    assert.deepEqual(testJson?.preloadSpecifiers, ["json"]);
+    assert.deepEqual(testJson?.preloadTokenIndices, [3]);
 
     for (const reporter of ["spec", "json"]) {
-      const parsed = parseNodeCommand([
-        bare("node"),
-        bare("--bench"),
-        bare("--bench-reporter"),
-        bare(reporter),
-        bare("a.bench.ts"),
-      ]);
-      assert.ok(parsed);
-      assert.deepEqual(parsed.preloadSpecifiers, []);
+      const parsed = parseNodeCommand(
+        ["node", "--bench", "--bench-reporter", reporter, "a.bench.ts"].map(bare),
+      );
+      assert.deepEqual(parsed?.preloadSpecifiers, []);
     }
-
     for (const reporter of ["junit", "lcov", "dot", "tap"]) {
-      const parsed = parseNodeCommand([
-        bare("node"),
-        bare("--bench"),
-        bare("--bench-reporter"),
-        bare(reporter),
-        bare("a.bench.ts"),
-      ]);
-      assert.ok(parsed);
-      assert.deepEqual(parsed.preloadSpecifiers, [reporter]);
-      assert.deepEqual(parsed.preloadTokenIndices, [3]);
+      const parsed = parseNodeCommand(
+        ["node", "--bench", "--bench-reporter", reporter, "a.bench.ts"].map(bare),
+      );
+      assert.deepEqual(parsed?.preloadSpecifiers, [reporter]);
+      assert.deepEqual(parsed?.preloadTokenIndices, [3]);
     }
   });
 
-  it("captures inline evaluations, frozen files, and global setup entrypoints", () => {
+  it("captures inline evaluations, frozen files, and stops flags after inline-eval positionals", () => {
     const parsed = parseNodeCommand([
-      bare("node"),
-      bare("--env-file=.env.ci"),
-      bare("--env-file-if-exists"),
-      bare(".env.local"),
-      bare("--openssl-config"),
-      bare("openssl.cnf"),
-      bare("--test"),
-      bare("--test-global-setup"),
-      bare("tools/setup.mjs"),
-      bare("-e"),
+      ...[
+        "node",
+        "--env-file=.env.ci",
+        "--env-file-if-exists",
+        ".env.local",
+        "--openssl-config",
+        "openssl.cnf",
+        "--test",
+        "--test-global-setup",
+        "tools/setup.mjs",
+        "-e",
+      ].map(bare),
       { value: "console.log($VALUE)", quoted: "double", hadDynamicExpansion: true },
       bare("tools/a.test.ts"),
     ]);
-    assert.ok(parsed);
-    assert.deepEqual(parsed.requiredFrozenFiles, [".env.ci", "openssl.cnf"]);
-    assert.deepEqual(parsed.requiredFrozenPaths, [".env.local"]);
-    assert.deepEqual(parsed.localEntrypoints, ["tools/setup.mjs"]);
-    assert.deepEqual(parsed.inlineEvaluationEntries, [
+    assert.deepEqual(parsed?.requiredFrozenFiles, [".env.ci", "openssl.cnf"]);
+    assert.deepEqual(parsed?.requiredFrozenPaths, [".env.local"]);
+    assert.deepEqual(parsed?.localEntrypoints, ["tools/setup.mjs"]);
+    assert.deepEqual(parsed?.inlineEvaluationEntries, [
       { code: "console.log($VALUE)", hadDynamicExpansion: true },
     ]);
-    assert.deepEqual(parsed.testTargets, ["tools/a.test.ts"]);
-    assert.equal(parseNodeCommand([bare("bash"), bare("script.sh")]), null);
+    assert.deepEqual(parsed?.testTargets, ["tools/a.test.ts"]);
+
+    const positionalPreload = parseNodeCommand(
+      ["node", "-e", "console.log(process.argv)", "marker", "--require", "./hook.cjs"].map(bare),
+    );
+    assert.equal(positionalPreload?.unsupportedReason, null);
+    assert.deepEqual(positionalPreload?.preloadSpecifiers, []);
+    assert.equal(positionalPreload?.entrypoint, null);
+
+    const positionalRun = parseNodeCommand(
+      ["node", "-e", "console.log(1)", "marker", "--run", "build"].map(bare),
+    );
+    assert.equal(positionalRun?.delegatedScript, null);
+    assert.equal(parseNodeCommand(["bash", "script.sh"].map(bare)), null);
   });
 });
 
 describe("parsePackageManagerCommand", () => {
-  it("parses directory and workspace flags and extracts run and shorthand scripts", () => {
-    const pnpmRun = parsePackageManagerCommand([
-      bare("./scripts/pnpm.sh"),
-      bare("--dir"),
-      bare("apps/web"),
-      bare("run"),
-      bare("--if-present"),
-      bare("build"),
-    ]);
-    assert.ok(pnpmRun);
-    assert.equal(pnpmRun.packageManager, "pnpm.sh");
-    assert.equal(pnpmRun.targetDirectory, "apps/web");
-    assert.equal(pnpmRun.delegatedScript, "build");
-    assert.equal(pnpmRun.isShorthandInvocation, false);
-
-    const npmWorkspace = parsePackageManagerCommand([
-      bare("npm"),
-      bare("--prefix=packages/core"),
-      bare("-w"),
-      bare("core"),
-      bare("test"),
-    ]);
-    assert.ok(npmWorkspace);
-    assert.equal(npmWorkspace.targetDirectory, "packages/core");
-    assert.equal(npmWorkspace.workspaceSelector, "core");
-    assert.equal(npmWorkspace.delegatedScript, "test");
-    assert.equal(npmWorkspace.isShorthandInvocation, true);
-
-    const attachedShort = parsePackageManagerCommand([
-      bare("pnpm"),
-      bare("-Cpackages/api"),
-      bare("-wapi"),
-      bare("typecheck"),
-    ]);
-    assert.ok(attachedShort);
-    assert.equal(attachedShort.targetDirectory, "packages/api");
-    assert.equal(attachedShort.workspaceSelector, "api");
-    assert.equal(attachedShort.delegatedScript, "typecheck");
-    assert.equal(attachedShort.isShorthandInvocation, true);
-
-    const npmStart = parsePackageManagerCommand([bare("npm"), bare("start")]);
-    assert.equal(npmStart?.delegatedScript, "start");
-    assert.equal(npmStart?.isShorthandInvocation, true);
-
-    const npmInstall = parsePackageManagerCommand([bare("npm"), bare("install")]);
-    assert.equal(npmInstall?.delegatedScript, null);
-
-    const pnpmBuiltin = parsePackageManagerCommand([bare("pnpm"), bare("install")]);
-    assert.equal(pnpmBuiltin?.delegatedScript, null);
-
-    const pnpmTestShorthand = parsePackageManagerCommand([bare("pnpm"), bare("t")]);
-    assert.equal(pnpmTestShorthand?.delegatedScript, "test");
-    assert.equal(pnpmTestShorthand?.isShorthandInvocation, true);
-
-    const yarnCwd = parsePackageManagerCommand([
-      bare("yarn"),
-      bare("--cwd"),
-      bare("apps/docs"),
-      bare("run-script"),
-      bare("--"),
-      bare("lint"),
-    ]);
-    assert.equal(yarnCwd?.targetDirectory, "apps/docs");
-    assert.equal(yarnCwd?.delegatedScript, "lint");
+  it("parses directory/workspace flags, run/shorthand scripts, pnpm -w, npm trailing flags, and bun built-ins", () => {
+    const cases: ReadonlyArray<readonly [readonly string[], Partial<ParsedPackageManagerCommand>]> =
+      [
+        [
+          ["./scripts/pnpm.sh", "--dir", "apps/web", "run", "--if-present", "build"],
+          {
+            packageManager: "pnpm.sh",
+            targetDirectory: "apps/web",
+            delegatedScript: "build",
+            isShorthandInvocation: false,
+          },
+        ],
+        [
+          ["npm", "--prefix=packages/core", "-w", "core", "test"],
+          {
+            targetDirectory: "packages/core",
+            workspaceSelector: "core",
+            delegatedScript: "test",
+            isShorthandInvocation: true,
+          },
+        ],
+        [
+          ["pnpm", "-Cpackages/api", "typecheck"],
+          {
+            targetDirectory: "packages/api",
+            delegatedScript: "typecheck",
+            isShorthandInvocation: true,
+          },
+        ],
+        [["npm", "start"], { delegatedScript: "start", isShorthandInvocation: true }],
+        [["npm", "install"], { delegatedScript: null }],
+        [["pnpm", "install"], { delegatedScript: null }],
+        [["pnpm", "t"], { delegatedScript: "test", isShorthandInvocation: true }],
+        [
+          ["pnpm", "-w", "test"],
+          {
+            targetDirectory: ".",
+            workspaceSelector: null,
+            delegatedScript: "test",
+            isShorthandInvocation: true,
+          },
+        ],
+        [
+          ["pnpm", "--workspace-root", "run", "build"],
+          { targetDirectory: ".", delegatedScript: "build" },
+        ],
+        [
+          ["npm", "run", "test", "--workspace", "web"],
+          { delegatedScript: "test", workspaceSelector: "web" },
+        ],
+        [["npm", "test", "-w", "web"], { delegatedScript: "test", workspaceSelector: "web" }],
+        [
+          ["npm", "run", "test", "--", "--workspaces"],
+          { unsupportedReason: null, delegatedScript: "test" },
+        ],
+        [["npm", "run", "-"], { unsupportedReason: null, delegatedScript: "-" }],
+        [["bun", "test"], { delegatedScript: null }],
+        [["bun", "build", "./index.ts"], { delegatedScript: null }],
+        [["bun", "run", "test"], { delegatedScript: "test" }],
+        [
+          ["yarn", "--cwd", "apps/docs", "run-script", "--", "lint"],
+          { targetDirectory: "apps/docs", delegatedScript: "lint" },
+        ],
+      ];
+    for (const [rawTokens, expected] of cases) {
+      const parsed = parsePackageManagerCommand(rawTokens.map(bare));
+      assert.ok(parsed, rawTokens.join(" "));
+      for (const [key, value] of Object.entries(expected))
+        assert.equal(
+          parsed[key as keyof ParsedPackageManagerCommand],
+          value,
+          `${rawTokens.join(" ")}:${key}`,
+        );
+    }
   });
 
-  it("rejects multi-workspace flags, filters, runners, dlx, npm exec, and bun x", () => {
+  it("rejects multi-workspace flags, filters, runners, dlx, npm exec, bun x, and invalid pnpm -w", () => {
     const rejectedCases: readonly string[][] = [
       ["pnpm", "--workspaces", "test"],
       ["pnpm", "-r", "build"],
@@ -343,6 +287,10 @@ describe("parsePackageManagerCommand", () => {
       ["pnpm", "-Fweb", "build"],
       ["pnpm", "exec", "--filter", "web", "tsc"],
       ["pnpm", "run", "-r", "build"],
+      ["npm", "run", "test", "--workspaces"],
+      ["npm", "test", "--workspaces"],
+      ["pnpm", "-w=true", "test"],
+      ["pnpm", "--workspace-root=true", "test"],
       ["npx", "prettier", "--check", "."],
       ["pnpx", "eslint", "."],
       ["bunx", "tsc"],
@@ -355,52 +303,32 @@ describe("parsePackageManagerCommand", () => {
     ];
     for (const rawTokens of rejectedCases) {
       const parsed = parsePackageManagerCommand(rawTokens.map(bare));
-      assert.ok(parsed, `Expected parsed result for ${rawTokens.join(" ")}`);
-      assert.ok(parsed.unsupportedReason, `Expected rejection for ${rawTokens.join(" ")}`);
+      assert.ok(parsed, rawTokens.join(" "));
+      assert.ok(parsed.unsupportedReason, rawTokens.join(" "));
     }
   });
 
-  it("unwraps pnpm exec with and without double-dash separator", () => {
-    const withSeparator = parsePackageManagerCommand([
-      bare("pnpm"),
-      bare("exec"),
-      bare("--"),
-      bare("node"),
-      bare("tools/check.mjs"),
-    ]);
-    assert.ok(withSeparator);
-    assert.equal(withSeparator.unsupportedReason, null);
-    assert.deepEqual(
-      withSeparator.unwrappedExecTokens?.map((token) => token.value),
-      ["node", "tools/check.mjs"],
-    );
-
-    const withoutSeparator = parsePackageManagerCommand([
-      bare("pnpm"),
-      bare("exec"),
-      bare("prettier"),
-      bare("--check"),
-      bare("README.md"),
-    ]);
-    assert.ok(withoutSeparator);
-    assert.equal(withoutSeparator.unsupportedReason, null);
-    assert.deepEqual(
-      withoutSeparator.unwrappedExecTokens?.map((token) => token.value),
-      ["prettier", "--check", "README.md"],
-    );
-
-    const dashedCommand = parsePackageManagerCommand([
-      bare("pnpm"),
-      bare("exec"),
-      bare("--"),
-      bare("-r"),
-    ]);
-    assert.equal(dashedCommand?.unsupportedReason, null);
-    assert.deepEqual(
-      dashedCommand?.unwrappedExecTokens?.map((token) => token.value),
-      ["-r"],
-    );
-
+  it("unwraps pnpm exec with and without double-dash separator including lone dash", () => {
+    const execCases: ReadonlyArray<readonly [readonly string[], readonly string[]]> = [
+      [
+        ["pnpm", "exec", "--", "node", "tools/check.mjs"],
+        ["node", "tools/check.mjs"],
+      ],
+      [
+        ["pnpm", "exec", "prettier", "--check", "README.md"],
+        ["prettier", "--check", "README.md"],
+      ],
+      [["pnpm", "exec", "--", "-r"], ["-r"]],
+      [["pnpm", "exec", "-"], ["-"]],
+    ];
+    for (const [rawTokens, expected] of execCases) {
+      const parsed = parsePackageManagerCommand(rawTokens.map(bare));
+      assert.equal(parsed?.unsupportedReason, null, rawTokens.join(" "));
+      assert.deepEqual(
+        parsed?.unwrappedExecTokens?.map((token) => token.value),
+        expected,
+      );
+    }
     assert.equal(parsePackageManagerCommand(firstSegmentTokens("echo hello")), null);
   });
 });
@@ -434,23 +362,18 @@ describe("command extraction helpers", () => {
       assert.deepEqual(extractScriptFileReferences(command), ["tools/check.mjs"], command);
       assert.deepEqual(extractNodeScriptInvocations(command), ["tools/check.mjs"], command);
     }
-
-    const relativePreload = "node --import ./scripts/hook.mjs tools/check.mjs";
-    assert.deepEqual(extractScriptFileReferences(relativePreload), [
-      "scripts/hook.mjs",
-      "tools/check.mjs",
-    ]);
-    assert.deepEqual(extractNodeScriptInvocations(relativePreload), [
-      "scripts/hook.mjs",
-      "tools/check.mjs",
-    ]);
-
-    const inlineRelativePreload = "node --import=./scripts/hook.mjs tools/check.mjs";
-    assert.deepEqual(extractScriptFileReferences(inlineRelativePreload), [
-      "scripts/hook.mjs",
-      "tools/check.mjs",
-    ]);
-
+    assert.deepEqual(
+      extractScriptFileReferences("node --import ./scripts/hook.mjs tools/check.mjs"),
+      ["scripts/hook.mjs", "tools/check.mjs"],
+    );
+    assert.deepEqual(
+      extractNodeScriptInvocations("node --import ./scripts/hook.mjs tools/check.mjs"),
+      ["scripts/hook.mjs", "tools/check.mjs"],
+    );
+    assert.deepEqual(
+      extractScriptFileReferences("node --import=./scripts/hook.mjs tools/check.mjs"),
+      ["scripts/hook.mjs", "tools/check.mjs"],
+    );
     assert.deepEqual(
       extractScriptFileReferences(
         "pnpm exec -- node tools/run.mjs scripts/ignored.sh",

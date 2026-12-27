@@ -55,6 +55,7 @@ const MODULE_EXTENSION_PATTERN = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
 const PACKAGE_MANAGERS = toWordSet("npm pnpm pnpm.sh yarn bun");
 const PACKAGE_RUNNERS = toWordSet("npx pnpx bunx");
 const NPM_SHORTHAND_SCRIPTS = toWordSet("test t tst start stop restart");
+const BUN_NATIVE_BUILTINS = toWordSet("test build repl");
 const PACKAGE_MANAGER_VALUE_FLAGS = toWordSet("--config --loglevel --script-shell --mode");
 const PACKAGE_MANAGER_TARGET_FLAGS = toWordSet("--dir -C --prefix --cwd --workspace -w");
 const PACKAGE_MANAGER_REJECTED_FLAGS = toWordSet("--workspaces -r --recursive --filter -F");
@@ -65,7 +66,7 @@ const PACKAGE_MANAGER_BUILTINS = toWordSet(
     "dedupe audit fund init create patch patch-commit patch-remove import fetch deploy setup " +
     "version help completion bin root exec dlx run run-script x bunx ci clean-install it " +
     "install-test ic install-clean ci-clean docs home repo bugs search explore token team " +
-    "owner org access deprecate dist-tag ping profile stars unpublish workspaces " +
+    "owner org access deprecate dist-tag ping profile stars unpublish workspaces pm " +
     "self-update approve-builds ignored-builds licenses sbom catalogs",
 );
 const MAX_INLINE_SHELL_DEPTH = 16;
@@ -206,9 +207,11 @@ export function parseNodeCommand(tokens: readonly ShellToken[]): ParsedNodeComma
       index = nextIndex;
       continue;
     } else if (result.isTestOrBenchMode) result.testTargets.push(token.value);
-    else if (result.inlineEvaluationEntries.length === 0) {
-      result.entrypoint = token.value;
-      result.entrypointTokenIndex = index;
+    else {
+      if (result.inlineEvaluationEntries.length === 0) {
+        result.entrypoint = token.value;
+        result.entrypointTokenIndex = index;
+      }
       break;
     }
     index += 1;
@@ -236,14 +239,20 @@ function consumePackageManagerFlag(
   };
   if (token.hadDynamicExpansion)
     return stop(`Unsupported dynamic package manager flag "${token.value}"`);
+  const isPnpm = result.packageManager === "pnpm" || result.packageManager === "pnpm.sh";
   const { name, inlineValue } = splitFlag(token.value);
   const shortPrefix = token.value.slice(0, 2);
-  const flagName =
+  if (name === "--workspace-root" || (isPnpm && name === "-w")) {
+    if (inlineValue !== null) return stop(`Flag "${name}" does not accept a value`);
+    result.targetDirectory = ".";
+    return index + 1;
+  }
+  const useShort =
     inlineValue === null &&
     !token.value.startsWith("--") &&
-    PACKAGE_MANAGER_SHORT_VALUE_FLAGS.has(shortPrefix)
-      ? shortPrefix
-      : name;
+    PACKAGE_MANAGER_SHORT_VALUE_FLAGS.has(shortPrefix) &&
+    !(isPnpm && shortPrefix === "-w");
+  const flagName = useShort ? shortPrefix : name;
   if (PACKAGE_MANAGER_REJECTED_FLAGS.has(flagName))
     return stop(`Unsupported workspace flag "${flagName}"`);
   const isTargetFlag = PACKAGE_MANAGER_TARGET_FLAGS.has(flagName);
@@ -254,6 +263,24 @@ function consumePackageManagerFlag(
     result.workspaceSelector = parsed.token.value;
   else if (isTargetFlag) result.targetDirectory = parsed.token.value;
   return parsed.nextIndex;
+}
+
+function scanTrailingNpmFlags(
+  tokens: readonly ShellToken[],
+  startIndex: number,
+  result: Mutable<ParsedPackageManagerCommand>,
+): ParsedPackageManagerCommand {
+  if (result.packageManager !== "npm") return result;
+  for (let index = startIndex; index < tokens.length;) {
+    const token = tokens[index]!;
+    if (token.value === "--" && !token.hadDynamicExpansion) break;
+    if (!token.value.startsWith("-") || token.value === "-") index += 1;
+    else {
+      index = consumePackageManagerFlag(tokens, index, result);
+      if (result.unsupportedReason) return result;
+    }
+  }
+  return result;
 }
 
 function parseRunSubcommand(
@@ -267,13 +294,13 @@ function parseRunSubcommand(
     if (!afterDoubleDash && token.value === "--" && !token.hadDynamicExpansion) {
       afterDoubleDash = true;
       index += 1;
-    } else if (!afterDoubleDash && token.value.startsWith("-")) {
+    } else if (!afterDoubleDash && token.value.startsWith("-") && token.value !== "-") {
       index = consumePackageManagerFlag(tokens, index, result);
       if (result.unsupportedReason) return result;
     } else {
       result.delegatedScript = token.value;
       result.delegatedScriptHadDynamicExpansion = token.hadDynamicExpansion;
-      return result;
+      return scanTrailingNpmFlags(tokens, index + 1, result);
     }
   }
   result.delegatedScript = "";
@@ -330,7 +357,7 @@ export function parsePackageManagerCommand(
         execIndex += 1;
         break;
       }
-      if (!execToken.value.startsWith("-")) break;
+      if (!execToken.value.startsWith("-") || execToken.value === "-") break;
       execIndex = consumePackageManagerFlag(tokens, execIndex, result);
       if (result.unsupportedReason) return result;
     }
@@ -341,15 +368,15 @@ export function parsePackageManagerCommand(
   }
   if (subcommand === "run" || subcommand === "run-script")
     return parseRunSubcommand(tokens, subcommandIndex + 1, result);
-  const isIgnored =
-    packageManager === "npm"
-      ? !NPM_SHORTHAND_SCRIPTS.has(subcommand)
-      : !subcommandToken.hadDynamicExpansion && PACKAGE_MANAGER_BUILTINS.has(subcommand);
-  if (isIgnored) return result;
+  const isBuiltin =
+    !subcommandToken.hadDynamicExpansion &&
+    (PACKAGE_MANAGER_BUILTINS.has(subcommand) ||
+      (packageManager === "bun" && BUN_NATIVE_BUILTINS.has(subcommand)));
+  if (packageManager === "npm" ? !NPM_SHORTHAND_SCRIPTS.has(subcommand) : isBuiltin) return result;
   result.delegatedScript = subcommand === "t" || subcommand === "tst" ? "test" : subcommand;
   result.delegatedScriptHadDynamicExpansion = subcommandToken.hadDynamicExpansion;
   result.isShorthandInvocation = true;
-  return result;
+  return scanTrailingNpmFlags(tokens, subcommandIndex + 1, result);
 }
 
 function walkSegments(
@@ -370,9 +397,8 @@ function walkSegments(
       visit(manager.unwrappedExecTokens, manager.unwrappedExecTokens);
     else visitor(effective, rawTokens);
   };
-  for (const event of tokenizeShellEvents(command)) {
+  for (const event of tokenizeShellEvents(command))
     if (event.kind === "segment") visit(event.tokens, event.tokens);
-  }
 }
 
 export function extractScriptDelegations(command: string): string[] {
@@ -388,17 +414,18 @@ export function extractScriptDelegations(command: string): string[] {
 
 export function extractNodeScriptInvocations(command: string): string[] {
   const invocations: string[] = [];
+  const pushTarget = (target: string, allowBare: boolean): void => {
+    if (isNodeLocalTarget(target, allowBare)) invocations.push(path.posix.normalize(target));
+  };
   walkSegments(command, (tokens) => {
     const parsedNode = parseNodeCommand(tokens);
     if (!parsedNode) return;
-    const pushTarget = (target: string, allowBare: boolean): void => {
-      if (isNodeLocalTarget(target, allowBare)) invocations.push(path.posix.normalize(target));
-    };
-    for (const specifier of parsedNode.preloadSpecifiers)
-      if (isRelativeLocalPath(specifier)) pushTarget(specifier, false);
-    for (const entry of parsedNode.localEntrypoints) pushTarget(entry, false);
+    parsedNode.preloadSpecifiers.forEach(
+      (specifier) => isRelativeLocalPath(specifier) && pushTarget(specifier, false),
+    );
+    parsedNode.localEntrypoints.forEach((entry) => pushTarget(entry, false));
     if (parsedNode.entrypoint) pushTarget(parsedNode.entrypoint, true);
-    for (const target of parsedNode.testTargets) pushTarget(target, true);
+    parsedNode.testTargets.forEach((target) => pushTarget(target, true));
   });
   return invocations;
 }
@@ -414,15 +441,17 @@ export function extractScriptFileReferences(
       const candidate = token.value.includes("=")
         ? (splitFlag(token.value).inlineValue ?? "")
         : token.value;
-      if (!candidate || excludedTokens?.has(candidate)) return;
-      if (preloadIndices.has(index) && !isRelativeLocalPath(candidate)) return;
       if (
-        !candidate.includes("://") &&
-        !candidate.startsWith("/") &&
-        !candidate.includes("$") &&
-        SCRIPT_FILE_PATTERN.test(candidate)
+        !candidate ||
+        excludedTokens?.has(candidate) ||
+        (preloadIndices.has(index) && !isRelativeLocalPath(candidate)) ||
+        candidate.includes("://") ||
+        candidate.startsWith("/") ||
+        candidate.includes("$") ||
+        !SCRIPT_FILE_PATTERN.test(candidate)
       )
-        references.push(path.posix.normalize(candidate));
+        return;
+      references.push(path.posix.normalize(candidate));
     });
   });
   return references;
