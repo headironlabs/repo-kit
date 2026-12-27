@@ -91,10 +91,18 @@ test("countRustProductionLines excludes inline cfg(test) blocks including CRLF a
   assert.equal(countRustProductionLines(crlfIndented), 3);
 });
 
-test("ratchet config rejects symlinks, symlinked parents, existing initBaseline, and enforces monotonic updates", () => {
+function withTempRatchetRoot(run: (root: string, ratchetPath: string) => void): void {
   const root = mkdtempSync(join(tmpdir(), "repo-kit-ratchet-"));
   try {
     const ratchetPath = join(root, "tools", "file-size-ratchet.json");
+    run(root, ratchetPath);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("ratchet config initializes baseline, rejects duplicates, and enforces monotonic updates", () => {
+  withTempRatchetRoot((root, ratchetPath) => {
     const init = evaluateRatchet({
       ratchetPath,
       ratchetRelPath: "tools/file-size-ratchet.json",
@@ -150,6 +158,20 @@ test("ratchet config rejects symlinks, symlinked parents, existing initBaseline,
       lineCounts: new Map([["src/big.ts", 90]]),
     });
     assert.equal(stale.violations[0]?.rule, "stale-baseline");
+    assert.ok(readFileSync(ratchetPath, "utf8").endsWith("\n"));
+  });
+});
+
+test("ratchet config rejects symlinks, symlinked parents, prototype keys, and FIFOs", () => {
+  withTempRatchetRoot((root, ratchetPath) => {
+    evaluateRatchet({
+      ratchetPath,
+      ratchetRelPath: "tools/file-size-ratchet.json",
+      workspaceRoot: root,
+      threshold: 100,
+      lineCounts: new Map([["src/big.ts", 140]]),
+      initBaseline: true,
+    });
 
     const symlinkPath = join(root, "tools", "link.json");
     symlinkSync(ratchetPath, symlinkPath);
@@ -238,9 +260,5 @@ test("ratchet config rejects symlinks, symlinked parents, existing initBaseline,
         /non-symlink/,
       );
     }
-
-    assert.ok(readFileSync(ratchetPath, "utf8").endsWith("\n"));
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  });
 });

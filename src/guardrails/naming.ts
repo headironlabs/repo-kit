@@ -10,7 +10,7 @@ import {
 } from "./scanners.ts";
 import {
   SQL_RESERVED_KEYWORDS,
-  isPostgresAdminKeyword,
+  isPostgresRoleOptionKeyword,
   splitSqlStatements,
   stripSqlCommentsAndStrings,
   unquoteSqlIdentifier,
@@ -381,7 +381,7 @@ export function checkIdentifierNaming(
             !isQuoted &&
             (SQL_RESERVED_KEYWORDS.has(lowered) ||
               (lowered === "admin" &&
-                isPostgresAdminKeyword(stmt.text, localOffset, rawToken.length)))
+                isPostgresRoleOptionKeyword(stmt.text, localOffset, rawToken.length)))
           ) {
             continue;
           }

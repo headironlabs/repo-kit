@@ -155,7 +155,7 @@ test("defineRepoKitConfig rejects invalid repository, actor, and cross-product l
   );
 });
 
-test("defineRepoKitConfig validates SQL, OpenAPI, and reviewApproval constraints", () => {
+test("defineRepoKitConfig validates SQL, OpenAPI action/exemption, and naming allowlist constraints", () => {
   const cfg = baseConfig();
   assert.throws(
     () =>
@@ -256,6 +256,10 @@ test("defineRepoKitConfig validates SQL, OpenAPI, and reviewApproval constraints
       }),
     /without parent traversal/,
   );
+});
+
+test("defineRepoKitConfig validates reviewApproval branch, CI verification, and executor freeze paths", () => {
+  const cfg = baseConfig();
   assert.throws(
     () =>
       defineRepoKitConfig({
@@ -343,6 +347,10 @@ test("defineRepoKitConfig validates SQL, OpenAPI, and reviewApproval constraints
       }),
     /without parent traversal/,
   );
+});
+
+test("defineRepoKitConfig validates OpenAPI specGlobs patterns and limits", () => {
+  const cfg = baseConfig();
   const validGlobs = defineRepoKitConfig({
     ...cfg,
     guardrails: {
