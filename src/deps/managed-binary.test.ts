@@ -5,8 +5,10 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -20,6 +22,7 @@ import {
   defaultInstallDir,
   findExtractedBinary,
   installFromArchive,
+  installFromRawBinary,
   parseCliArgs,
   selectUniqueTarBinaryEntry,
   tryCopyVerifiedPrebakedBinary,
@@ -140,6 +143,76 @@ test("installFromArchive verifies archive and binary SHA-256 and rejects tamperi
           root,
         ),
       /SHA-256 mismatch/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("installFromRawBinary copies, chmods, verifies SHA-256, and rejects tampering or symlinks", () => {
+  const root = mkdtempSync(join(tmpdir(), "repo-kit-deps-raw-"));
+  try {
+    const spec: ManagedToolSpec = {
+      name: "shfmt",
+      binaryName: "shfmt",
+      version: "9.9.9",
+      archiveFormat: "raw",
+      versionArgs: ["--version"],
+      matchVersion: (output, expectedVersion) => output.trim() === `v${expectedVersion}`,
+      releases: MANAGED_TOOLS.shfmt.releases,
+    };
+    const sourcePath = join(root, "downloaded-shfmt");
+    writeFileSync(sourcePath, "#!/bin/sh\necho v9.9.9\n", "utf8");
+    chmodSync(sourcePath, 0o600);
+    const validDigest = sha256Of(sourcePath);
+
+    const installDir = join(root, ".cache", "shfmt", "9.9.9");
+    const installed = installFromRawBinary(
+      spec,
+      sourcePath,
+      validDigest,
+      validDigest,
+      installDir,
+      root,
+    );
+    assert.equal(installed, join(installDir, "shfmt"));
+    assert.equal(statSync(installed).mode & 0o777, 0o755);
+    assert.deepEqual(readdirSync(installDir), ["shfmt"]);
+
+    const badDigestDir = join(root, ".cache", "raw-bad-digest");
+    assert.throws(
+      () =>
+        installFromRawBinary(spec, sourcePath, "0".repeat(64), "0".repeat(64), badDigestDir, root),
+      /SHA-256 mismatch/,
+    );
+    assert.deepEqual(readdirSync(badDigestDir), []);
+
+    assert.throws(
+      () =>
+        installFromRawBinary(
+          spec,
+          sourcePath,
+          validDigest,
+          "0".repeat(64),
+          join(root, ".cache", "raw-mismatched-spec"),
+          root,
+        ),
+      /matching archive and binary SHA-256/,
+    );
+
+    const symlinkPath = join(root, "shfmt-link");
+    symlinkSync(sourcePath, symlinkPath);
+    assert.throws(
+      () =>
+        installFromRawBinary(
+          spec,
+          symlinkPath,
+          validDigest,
+          validDigest,
+          join(root, ".cache", "raw-symlink"),
+          root,
+        ),
+      /regular non-symlink file/,
     );
   } finally {
     rmSync(root, { recursive: true, force: true });

@@ -143,6 +143,43 @@ export function installFromArchive(
   }
 }
 
+export function installFromRawBinary(
+  spec: ManagedToolSpec,
+  sourcePath: string,
+  expectedSha256: string,
+  expectedBinarySha256: string,
+  installDir: string,
+  workspaceRoot = defaultWorkspaceRoot(),
+): string {
+  assertOutsideForbiddenDirs(installDir, workspaceRoot, spec.name);
+  if (expectedSha256.toLowerCase() !== expectedBinarySha256.toLowerCase()) {
+    throw new Error(
+      `Raw binary release for ${spec.name} ${spec.version} requires matching archive and binary SHA-256 digests`,
+    );
+  }
+  assertRegularNonSymlinkFile(sourcePath);
+  ensureRegularDirectoryTree(installDir, workspaceRoot);
+
+  const stagedBinary = join(installDir, `.${spec.binaryName}.${randomUUID()}.tmp`);
+  const finalBinary = join(installDir, spec.binaryName);
+  try {
+    streamRegularFileSha256(
+      sourcePath,
+      expectedSha256,
+      `${spec.name} ${spec.version} binary`,
+      stagedBinary,
+    );
+    chmodSync(stagedBinary, 0o755);
+    verifyToolBinary(spec, stagedBinary, expectedBinarySha256);
+    renameSync(stagedBinary, finalBinary);
+  } catch (error) {
+    rmSync(stagedBinary, { force: true });
+    throw error;
+  }
+  verifyToolBinary(spec, finalBinary, expectedBinarySha256);
+  return finalBinary;
+}
+
 function resolvePrebakedRoot(explicit?: string): string | undefined {
   const raw = explicit !== undefined ? explicit : process.env.REPO_KIT_PREBAKED_TOOLS_ROOT;
   const trimmed = raw?.trim();
@@ -232,12 +269,17 @@ export function ensureTool(
     );
     if (prebaked !== undefined) return prebaked;
 
+    const archiveFormat = spec.archiveFormat ?? "tar.gz";
     const scratch = mkdtempSync(join(dirname(installDir), `.download-${spec.name}-`));
     chmodSync(scratch, 0o700);
     try {
-      const archivePath = join(scratch, `${spec.name}-${spec.version}.tar.gz`);
+      const downloadName =
+        archiveFormat === "raw"
+          ? `${spec.name}-${spec.version}`
+          : `${spec.name}-${spec.version}.tar.gz`;
+      const downloadPath = join(scratch, downloadName);
       const script = join(PACKAGE_ROOT, "scripts", "download-release.sh");
-      const download = spawnSync("bash", [script, release.url, archivePath, "120"], {
+      const download = spawnSync("bash", [script, release.url, downloadPath, "120"], {
         encoding: "utf8",
         timeout: 130_000,
       });
@@ -247,9 +289,19 @@ export function ensureTool(
           `Failed to download ${spec.name}: ${download.stderr.trim() || `exit ${download.status}`}`,
         );
       }
+      if (archiveFormat === "raw") {
+        return installFromRawBinary(
+          spec,
+          downloadPath,
+          release.sha256,
+          release.binarySha256,
+          installDir,
+          workspaceRoot,
+        );
+      }
       return installFromArchive(
         spec,
-        archivePath,
+        downloadPath,
         release.sha256,
         release.binarySha256,
         installDir,
