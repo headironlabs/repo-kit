@@ -193,5 +193,68 @@ describe("arrays, functions, case statements, and semicolon-less loops", () => {
     const forArithmetic = tokenizeShellEvents('for (( i=0; i<1; i++ )) do echo "$i"; done');
     assert.equal(hasSyntaxError(forArithmetic), false);
     assert.deepEqual(commandHeads(forArithmetic), ["for", "echo", "done"]);
+
+    const forMultiline = tokenizeShellEvents('for item\nin a b\ndo echo "$item"\ndone');
+    assert.equal(hasSyntaxError(forMultiline), false);
+    assert.deepEqual(commandHeads(forMultiline), ["for", "echo", "done"]);
+  });
+});
+
+describe("Round 3 contract regressions", () => {
+  it("handles headers, continuations, subscripts, and descriptor-scoped stdin", () => {
+    const spacedFn = tokenizeShellEvents("helper () { printf ok; }");
+    assert.equal(hasSyntaxError(spacedFn), false);
+    assert.deepEqual(segmentTokens(spacedFn)[0], ["function", "helper", "{", "printf", "ok"]);
+
+    const multilineFn = tokenizeShellEvents("helper()\n{\n  printf ok\n}");
+    assert.equal(hasSyntaxError(multilineFn), false);
+    assert.deepEqual(segmentTokens(multilineFn)[0], ["function", "helper", "{"]);
+    assert.deepEqual(commandHeads(multilineFn), ["function", "printf", "}"]);
+
+    assert.equal(hasSyntaxError(tokenizeShellEvents("function helper echo ok")), true);
+    assert.equal(hasSyntaxError(tokenizeShellEvents("()")), true);
+    assert.equal(hasSyntaxError(tokenizeShellEvents("echo (hi)")), true);
+    assert.equal(hasSyntaxError(tokenizeShellEvents("[[ ]]")), true);
+    assert.equal(hasSyntaxError(tokenizeShellEvents("[[ -n a; -n b ]]")), true);
+
+    const contCase = tokenizeShellEvents("case a i\\\nn a) printf ok ;; esac");
+    assert.equal(hasSyntaxError(contCase), false);
+    assert.deepEqual(commandHeads(contCase), ["case", "printf", "esac"]);
+
+    const contCmdSub = tokenizeShellEvents('echo "$\\\n(printf evil)"');
+    assert.equal(hasSyntaxError(contCmdSub), false);
+    assert.deepEqual(commandHeads(contCmdSub), ["echo", "printf"]);
+
+    assert.equal(hasSyntaxError(tokenizeShellEvents("$'\\c' \"$(printf evil)\" # '")), true);
+    assert.equal(hasSyntaxError(tokenizeShellEvents("cat <\\\n<EOF\nhi\nEOF")), true);
+    assert.equal(hasSyntaxError(tokenizeShellEvents("values=(a)\\\nextra")), true);
+
+    const subscript = tokenizeShellEvents('values[0]=one; values[0 + 1]+=two; printf "%s" ok');
+    assert.equal(hasSyntaxError(subscript), false);
+    assert.deepEqual(commandHeads(subscript), ["printf"]);
+    assert.equal(hasSyntaxError(tokenizeShellEvents("a[0=1")), true);
+    assert.equal(hasSyntaxError(tokenizeShellEvents("values[0]=(1 2)")), true);
+
+    const fd3 = tokenizeShellEvents("read -r value 3</dev/null");
+    assert.equal(
+      fd3.some((event) => event.kind === "segment" && event.stdinRedirect),
+      false,
+    );
+    const fd0 = tokenizeShellEvents("read -r value 00</dev/null");
+    assert.equal(
+      fd0.some((event) => event.kind === "segment" && event.stdinRedirect),
+      true,
+    );
+    const spaced = tokenizeShellEvents("read -r value 3 </dev/null");
+    assert.equal(
+      spaced.some((event) => event.kind === "segment" && event.stdinRedirect),
+      true,
+    );
+    const fd2Dup = tokenizeShellEvents("echo hi 2<&1");
+    assert.equal(
+      fd2Dup.some((event) => event.kind === "segment" && event.stdinRedirect),
+      false,
+    );
+    assert.equal(hasSyntaxError(tokenizeShellEvents("declare +x values=(a b)")), false);
   });
 });
