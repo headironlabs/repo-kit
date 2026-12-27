@@ -134,6 +134,26 @@ describe("github-client transport, pagination, and link security", () => {
       result.items.map((item) => item.id),
       [1, 2],
     );
+    const graphqlUrls: string[] = [];
+    const recordGraphql: typeof fetch = async (input) => {
+      graphqlUrls.push(String(input));
+      return jsonResponse({ data: { viewer: { login: "bot" } } });
+    };
+    const enterprise = {
+      token: "tok",
+      apiBaseUrl: "https://github.example.test/api/v3",
+      fetchImpl: recordGraphql,
+    };
+    await githubGraphql("query { viewer { login } }", {}, enterprise);
+    await githubGraphql(
+      "query { viewer { login } }",
+      {},
+      { token: "tok", fetchImpl: recordGraphql },
+    );
+    assert.deepEqual(graphqlUrls, [
+      "https://github.example.test/api/graphql",
+      "https://api.github.com/graphql",
+    ]);
   });
 });
 

@@ -165,14 +165,31 @@ export async function githubJson<T = unknown>(
   }
 }
 
+function resolveGraphqlTarget(rawBaseUrl?: string): {
+  readonly origin: string;
+  readonly path: string;
+} {
+  const { url, basePath } = normalizeOrigin(rawBaseUrl);
+  const path = basePath.endsWith("/api/v3")
+    ? `${basePath.slice(0, -"/api/v3".length)}/api/graphql`
+    : `${basePath}/graphql`;
+  return { origin: url.origin, path };
+}
+
 export async function githubGraphql<TData = Record<string, unknown>>(
   query: string,
   variables: Record<string, unknown>,
   options: GitHubRequestOptions,
 ): Promise<TData> {
+  const target = resolveGraphqlTarget(options.apiBaseUrl);
   const payload = requireObject(
-    await githubJson("/graphql", { ...options, method: "POST", body: { query, variables } }),
-    "/graphql",
+    await githubJson(target.path, {
+      ...options,
+      apiBaseUrl: target.origin,
+      method: "POST",
+      body: { query, variables },
+    }),
+    target.path,
   );
   if (Array.isArray(payload.errors) && payload.errors.length > 0) {
     const messages = payload.errors.map((entry) => {
@@ -181,7 +198,7 @@ export async function githubGraphql<TData = Record<string, unknown>>(
     });
     throw new Error(`GitHub GraphQL query failed: ${messages.join("; ")}`);
   }
-  return requireObject(payload.data, "/graphql data") as TData;
+  return requireObject(payload.data, `${target.path} data`) as TData;
 }
 
 export async function paginatePullRequestConnection<TNode>(
