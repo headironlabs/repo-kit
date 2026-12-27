@@ -68,7 +68,7 @@ describe("executor-shell-unwrap helpers and keywords", () => {
     assert.equal(benign[0]?.unsupportedReason, null);
     assert.deepEqual(benign[0]?.tokens, []);
 
-    for (const shadowed of ["node", "pnpm", "cd", "bash", "scripts/pnpm.sh"]) {
+    for (const shadowed of ["node", "pnpm", "cd", "bash", "scripts/pnpm.sh", "export", "builtin"]) {
       const result = unwrapCommandSegment([bare("function"), bare(shadowed)]);
       assert.match(result.unsupportedReason ?? "", /shadows executor command/);
     }
@@ -143,23 +143,43 @@ describe("executor-shell-unwrap wrapper commands", () => {
     ]);
     assert.deepEqual(tokenValues(clean), ["node", "script.mjs"]);
 
-    const [afterDash] = unwrapSource("env -- MODE=test node check.mjs");
+    const [afterDash] = unwrapSource("env -- MODE=test --foo=bar node check.mjs");
     assert.equal(afterDash?.unsupportedReason, null);
+    assert.equal(afterDash?.externalExecution, true);
     assert.deepEqual(afterDash?.assignments, [
       { name: "MODE", value: "test", hadDynamicExpansion: false, isAppend: false },
+      { name: "--foo", value: "bar", hadDynamicExpansion: false, isAppend: false },
     ]);
     assert.deepEqual(tokenValues(afterDash), ["node", "check.mjs"]);
+
+    const [singleDash] = unwrapSource("env - MODE=test build.mode=prod node");
+    assert.equal(singleDash?.unsupportedReason, null);
+    assert.deepEqual(singleDash?.assignments, [
+      { name: "MODE", value: "test", hadDynamicExpansion: false, isAppend: false },
+      { name: "build.mode", value: "prod", hadDynamicExpansion: false, isAppend: false },
+    ]);
+    assert.deepEqual(tokenValues(singleDash), ["node"]);
+
+    assert.match(
+      unwrapSource("env - -C /tmp node")[0]?.unsupportedReason ?? "",
+      /Unsupported env flag/,
+    );
+    assert.deepEqual(tokenValues(unwrapSource("env -iu FOO node")[0]), ["node"]);
+    assert.deepEqual(tokenValues(unwrapSource("env -ui FOO node")[0]), ["FOO", "node"]);
 
     const [unsetLetterC] = unwrapSource("env -uC node script.mjs");
     assert.equal(unsetLetterC?.unsupportedReason, null);
     assert.deepEqual(tokenValues(unsetLetterC), ["node", "script.mjs"]);
 
     const [appendInEnv] = unwrapSource("env FOO+=bar node");
-    assert.deepEqual(appendInEnv?.assignments, []);
-    assert.equal(appendInEnv?.tokens[0]?.value, "FOO+=bar");
+    assert.deepEqual(appendInEnv?.assignments, [
+      { name: "FOO+", value: "bar", hadDynamicExpansion: false, isAppend: false },
+    ]);
+    assert.deepEqual(tokenValues(appendInEnv), ["node"]);
 
     for (const unsafe of [
       "env -C /tmp node",
+      "env -iC /tmp node",
       "env --chdir=/tmp node",
       "env -S 'node -v'",
       "env --split-string='node -v'",
@@ -210,6 +230,19 @@ describe("executor-shell-unwrap wrapper commands", () => {
 
     const [evalRejected] = unwrapSource('eval "echo hi"');
     assert.match(evalRejected?.unsupportedReason ?? "", /eval/);
+
+    assert.deepEqual(tokenValues(unwrapSource("builtin cd /tmp")[0]), ["cd", "/tmp"]);
+    assert.match(unwrapSource('builtin eval "echo hi"')[0]?.unsupportedReason ?? "", /eval/);
+
+    const [envCommand] = unwrapSource("env command -v node");
+    assert.equal(envCommand?.inertLookup, false);
+    assert.equal(envCommand?.externalExecution, true);
+    assert.deepEqual(tokenValues(envCommand), ["command", "-v", "node"]);
+
+    const [execCommand] = unwrapSource("exec command -v node");
+    assert.equal(execCommand?.inertLookup, false);
+    assert.equal(execCommand?.externalExecution, true);
+    assert.deepEqual(tokenValues(execCommand), ["command", "-v", "node"]);
   });
 });
 

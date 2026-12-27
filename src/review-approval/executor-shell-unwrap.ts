@@ -21,6 +21,7 @@ export interface UnwrappedCommandSegment {
   readonly tokens: readonly ShellToken[];
   readonly shellInvocation: ShellScriptInvocation | null;
   readonly inertLookup: boolean;
+  readonly externalExecution: boolean;
   readonly unsupportedReason: string | null;
 }
 
@@ -28,20 +29,29 @@ type OffsetOutcome = { readonly nextIndex: number } | { readonly error: string }
 type CommandOutcome = OffsetOutcome & { readonly inertLookup?: boolean };
 
 const ASSIGNMENT_PATTERN = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?(\+?=)([\s\S]*)$/;
-const SIMPLE_ASSIGNMENT_PATTERN = /^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/;
+const ENVIRONMENT_ASSIGNMENT_PATTERN = /^([^=]+)=([\s\S]*)$/;
 const DECLARATION_FLAG_PATTERN = /^(?:[-+][A-Za-z]+|--)$/;
 const BARE_IDENTIFIER_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?$/;
 const INERT_CLOSING_KEYWORDS = new Set(["fi", "done", "}", "esac", "[["]);
 const DECLARATION_BUILTINS = new Set(["export", "declare", "typeset", "local", "readonly"]);
-const BUILTIN_NAMES = new Set([...DECLARATION_BUILTINS, "command", "exec", "eval", "source"]);
+const BUILTIN_NAMES = new Set([
+  ...DECLARATION_BUILTINS,
+  "builtin",
+  "command",
+  "exec",
+  "eval",
+  "source",
+]);
 const SHELL_EXECUTABLES = new Set(["sh", "bash", "zsh", "dash"]);
 const SHELL_ALLOWED_LONG_FLAGS = new Set(["--posix", "--norc", "--noprofile"]);
 const SHELL_SHORT_OPTIONS = "euoxlpf";
-const SHADOWABLE_COMMANDS = new Set(
-  "node,npm,pnpm,yarn,bun,npx,pnpx,bunx,env,command,exec,time,cd,pushd,popd,sh,bash,zsh,dash,source,.,eval,pnpm.sh".split(
+const SHADOWABLE_COMMANDS = new Set([
+  ...DECLARATION_BUILTINS,
+  "builtin",
+  ..."node,npm,pnpm,yarn,bun,npx,pnpx,bunx,env,command,exec,time,cd,pushd,popd,sh,bash,zsh,dash,source,.,eval,pnpm.sh".split(
     ",",
   ),
-);
+]);
 
 const buildResult = (
   assignments: readonly EnvironmentAssignment[],
@@ -52,6 +62,7 @@ const buildResult = (
   tokens,
   shellInvocation: overrides.shellInvocation ?? null,
   inertLookup: overrides.inertLookup ?? false,
+  externalExecution: overrides.externalExecution ?? false,
   unsupportedReason: overrides.unsupportedReason ?? null,
 });
 export function baseNameOf(value: string): string {
@@ -95,9 +106,10 @@ function parseAssignment(
   token: ShellToken,
   mode: "bare" | "declaration" | "environment",
 ): EnvironmentAssignment | null {
-  if (mode === "bare" && (token.hasBareAssignmentPrefix !== true || token.quoted !== "none"))
+  if (mode === "bare" && (token.hasBareAssignmentPrefix !== true || token.quoted !== "none")) {
     return null;
-  const pattern = mode === "environment" ? SIMPLE_ASSIGNMENT_PATTERN : ASSIGNMENT_PATTERN;
+  }
+  const pattern = mode === "environment" ? ENVIRONMENT_ASSIGNMENT_PATTERN : ASSIGNMENT_PATTERN;
   const match = pattern.exec(token.value);
   if (!match) return null;
   const isAppend = mode !== "environment" && match[2] === "+=";
@@ -122,8 +134,9 @@ function validateFunctionDeclaration(tokens: readonly ShellToken[], start: numbe
   const nameToken = tokens[start + 1];
   if (!nameToken || !nameToken.value) return "Function declaration is missing a name";
   if (nameToken.hadDynamicExpansion) return "Function declaration name uses dynamic expansion";
-  if (tokens.length > start + 2)
+  if (tokens.length > start + 2) {
     return `Unexpected trailing tokens in function declaration "${nameToken.value}"`;
+  }
   const shadowed =
     SHADOWABLE_COMMANDS.has(nameToken.value) ||
     SHADOWABLE_COMMANDS.has(baseNameOf(nameToken.value));
@@ -153,6 +166,35 @@ function consumeDeclaration(
   return null;
 }
 
+function consumeShortFlags(
+  label: string,
+  tokens: readonly ShellToken[],
+  cursor: number,
+  allowedFlags: string,
+  valueFlag: string | null,
+): CommandOutcome {
+  const token = tokens[cursor]!;
+  if (token.hadDynamicExpansion)
+    return { error: `Unsupported dynamic ${label} flag "${token.value}"` };
+  if (label === "time" && token.value !== "-p")
+    return { error: `Unsupported time flag "${token.value}"` };
+  let inertLookup = false;
+  const characters = token.value.slice(1);
+  const attachedIndex = valueFlag ? characters.indexOf(valueFlag) : -1;
+  const checked = attachedIndex >= 0 ? characters.slice(0, attachedIndex) : characters;
+  for (const character of checked) {
+    if (label === "command" && (character === "v" || character === "V")) inertLookup = true;
+    else if (!allowedFlags.includes(character))
+      return { error: `Unsupported ${label} flag "${token.value}"` };
+  }
+  if (attachedIndex >= 0 && attachedIndex === characters.length - 1) {
+    return cursor + 1 >= tokens.length
+      ? { error: `Missing value for flag "-${valueFlag}"` }
+      : { nextIndex: cursor + 2, inertLookup };
+  }
+  return { nextIndex: cursor + 1, inertLookup };
+}
+
 function consumeEnvironment(
   tokens: readonly ShellToken[],
   start: number,
@@ -162,27 +204,30 @@ function consumeEnvironment(
   let parsingFlags = true;
   while (cursor < tokens.length) {
     const token = tokens[cursor]!;
-    const parsedAssignment = parseAssignment(token, "environment");
     if (parsingFlags && isDoubleDash(token)) {
       parsingFlags = false;
       cursor += 1;
-    } else if (parsedAssignment) {
+    } else if (parsingFlags && token.value === "-" && !token.hadDynamicExpansion) cursor += 1;
+    else if (parsingFlags && token.value.startsWith("-")) {
+      if (token.hadDynamicExpansion)
+        return { error: `Unsupported dynamic env flag "${token.value}"` };
+      const { name, inlineValue } = splitFlag(token.value);
+      const outcome: OffsetOutcome = name.startsWith("--")
+        ? name === "--ignore-environment" && inlineValue === null
+          ? { nextIndex: cursor + 1 }
+          : name === "--unset"
+            ? readFlagValue(tokens, cursor, "--unset")
+            : { error: `Unsupported env flag "${token.value}"` }
+        : consumeShortFlags("env", tokens, cursor, "i", "u");
+      if ("error" in outcome) return outcome;
+      cursor = outcome.nextIndex;
+    } else if (token.value.startsWith("="))
+      return { error: `Unsupported env assignment "${token.value}"` };
+    else {
+      const parsedAssignment = parseAssignment(token, "environment");
+      if (!parsedAssignment) return { nextIndex: cursor };
       assignments.push(parsedAssignment);
       cursor += 1;
-    } else if (!parsingFlags || !token.value.startsWith("-") || token.value === "-") {
-      return { nextIndex: cursor };
-    } else {
-      const { name, inlineValue } = splitFlag(token.value);
-      if ((name === "-i" || name === "--ignore-environment") && inlineValue === null) cursor += 1;
-      else if (
-        name === "-u" ||
-        name === "--unset" ||
-        (token.value.startsWith("-u") && !token.value.startsWith("--"))
-      ) {
-        const result = readFlagValue(tokens, cursor, name.startsWith("--") ? "--unset" : "-u");
-        if ("error" in result) return result;
-        cursor = result.nextIndex;
-      } else return { error: `Unsupported env flag "${token.value}"` };
     }
   }
   return { nextIndex: cursor };
@@ -201,22 +246,10 @@ function consumeWrapperFlags(
     const token = tokens[cursor]!;
     if (isDoubleDash(token)) return { nextIndex: cursor + 1, inertLookup };
     if (!token.value.startsWith("-") || token.value === "-") break;
-    if (token.hadDynamicExpansion)
-      return { error: `Unsupported dynamic ${label} flag "${token.value}"` };
-    if (label === "time" && token.value !== "-p")
-      return { error: `Unsupported time flag "${token.value}"` };
-    const characters = token.value.slice(1);
-    const attachedIndex = valueFlag ? characters.indexOf(valueFlag) : -1;
-    const checked = attachedIndex >= 0 ? characters.slice(0, attachedIndex) : characters;
-    for (const character of checked) {
-      if (label === "command" && (character === "v" || character === "V")) inertLookup = true;
-      else if (!allowedFlags.includes(character))
-        return { error: `Unsupported ${label} flag "${token.value}"` };
-    }
-    if (attachedIndex >= 0 && attachedIndex === characters.length - 1) {
-      if (cursor + 1 >= tokens.length) return { error: `Missing value for flag "-${valueFlag}"` };
-      cursor += 2;
-    } else cursor += 1;
+    const result = consumeShortFlags(label, tokens, cursor, allowedFlags, valueFlag);
+    if ("error" in result) return result;
+    if (result.inertLookup) inertLookup = true;
+    cursor = result.nextIndex;
   }
   return { nextIndex: cursor, inertLookup };
 }
@@ -225,9 +258,10 @@ function unwrapShell(
   tokens: readonly ShellToken[],
   start: number,
   assignments: readonly EnvironmentAssignment[],
+  externalExecution: boolean,
 ): UnwrappedCommandSegment {
   const fail = (unsupportedReason: string) =>
-    buildResult(assignments, tokens.slice(start), { unsupportedReason });
+    buildResult(assignments, tokens.slice(start), { externalExecution, unsupportedReason });
   let cursor = start + 1;
   let readInline = false;
   while (cursor < tokens.length) {
@@ -262,6 +296,7 @@ function unwrapShell(
   if (readInline) {
     return target
       ? buildResult(assignments, [], {
+          externalExecution,
           shellInvocation: {
             kind: "inline",
             command: target.value,
@@ -276,6 +311,7 @@ function unwrapShell(
     assignments,
     baseNameOf(target.value) === "pnpm.sh" ? [target, ...argumentTokens] : [],
     {
+      externalExecution,
       shellInvocation: {
         kind: "file",
         path: target.value,
@@ -289,6 +325,7 @@ function unwrapShell(
 export function unwrapCommandSegment(rawTokens: readonly ShellToken[]): UnwrappedCommandSegment {
   const assignments: EnvironmentAssignment[] = [];
   let cursor = 0;
+  let externalExecution = false;
   while (
     cursor < rawTokens.length &&
     isBareToken(rawTokens[cursor]!) &&
@@ -298,43 +335,55 @@ export function unwrapCommandSegment(rawTokens: readonly ShellToken[]): Unwrappe
   while (cursor < rawTokens.length) {
     const head = rawTokens[cursor]!;
     const fail = (unsupportedReason: string) =>
-      buildResult(assignments, rawTokens.slice(cursor), { unsupportedReason });
-    if (isBareToken(head) && INERT_CLOSING_KEYWORDS.has(head.value))
-      return cursor + 1 < rawTokens.length
-        ? fail(`Unexpected trailing tokens after shell keyword "${head.value}"`)
-        : buildResult(assignments, []);
-    if (isBareToken(head) && head.value === "function") {
-      const error = validateFunctionDeclaration(rawTokens, cursor);
-      return error ? fail(error) : buildResult(assignments, []);
+      buildResult(assignments, rawTokens.slice(cursor), { externalExecution, unsupportedReason });
+    if (!externalExecution) {
+      if (isBareToken(head) && INERT_CLOSING_KEYWORDS.has(head.value))
+        return cursor + 1 < rawTokens.length
+          ? fail(`Unexpected trailing tokens after shell keyword "${head.value}"`)
+          : buildResult(assignments, []);
+      if (isBareToken(head) && head.value === "function") {
+        const error = validateFunctionDeclaration(rawTokens, cursor);
+        return error ? fail(error) : buildResult(assignments, []);
+      }
+      const parsedAssignment = parseAssignment(head, "bare");
+      if (parsedAssignment) {
+        assignments.push(parsedAssignment);
+        cursor += 1;
+        continue;
+      }
     }
-    const parsedAssignment = parseAssignment(head, "bare");
-    if (parsedAssignment) {
-      assignments.push(parsedAssignment);
-      cursor += 1;
-      continue;
-    }
-    const builtinName = matchBuiltinName(head);
+    const builtinName = externalExecution ? null : matchBuiltinName(head);
     if (builtinName && DECLARATION_BUILTINS.has(builtinName)) {
       const error = consumeDeclaration(builtinName, rawTokens, cursor, assignments);
       return error ? fail(error) : buildResult(assignments, []);
     }
     if (builtinName === "eval") return fail('Unsupported dynamic shell builtin "eval"');
     const baseName = head.hadDynamicExpansion ? "" : baseNameOf(head.value);
-    if (SHELL_EXECUTABLES.has(baseName)) return unwrapShell(rawTokens, cursor, assignments);
+    if (SHELL_EXECUTABLES.has(baseName))
+      return unwrapShell(rawTokens, cursor, assignments, externalExecution);
+    const isExternalTime = baseName === "time" && (!externalExecution || head.value.includes("/"));
     const outcome: CommandOutcome | null =
-      builtinName === "command"
-        ? consumeWrapperFlags("command", rawTokens, cursor, "p", null)
-        : builtinName === "exec"
-          ? consumeWrapperFlags("exec", rawTokens, cursor, "lc", "a")
-          : baseName === "env"
-            ? consumeEnvironment(rawTokens, cursor, assignments)
-            : baseName === "time"
-              ? consumeWrapperFlags("time", rawTokens, cursor, "p", null)
-              : null;
+      builtinName === "builtin"
+        ? consumeWrapperFlags("builtin", rawTokens, cursor, "", null)
+        : builtinName === "command"
+          ? consumeWrapperFlags("command", rawTokens, cursor, "p", null)
+          : builtinName === "exec"
+            ? consumeWrapperFlags("exec", rawTokens, cursor, "lc", "a")
+            : baseName === "env"
+              ? consumeEnvironment(rawTokens, cursor, assignments)
+              : isExternalTime
+                ? consumeWrapperFlags("time", rawTokens, cursor, "p", null)
+                : null;
     if (!outcome) break;
     if ("error" in outcome) return fail(outcome.error);
     if (outcome.inertLookup) return buildResult(assignments, [], { inertLookup: true });
+    if (
+      builtinName === "exec" ||
+      baseName === "env" ||
+      (baseName === "time" && head.value.includes("/"))
+    )
+      externalExecution = true;
     cursor = outcome.nextIndex;
   }
-  return buildResult(assignments, rawTokens.slice(cursor));
+  return buildResult(assignments, rawTokens.slice(cursor), { externalExecution });
 }
