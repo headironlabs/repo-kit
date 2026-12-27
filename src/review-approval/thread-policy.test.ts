@@ -101,4 +101,42 @@ describe("review thread disposition policy", () => {
     ]);
     assert.match(badTimestamp[0]!, /invalid timestamp/);
   });
+
+  it("honors the selected provider list without blocking on unselected providers", () => {
+    const mixedThreads = [
+      {
+        id: "codex-unreplied",
+        isResolved: true,
+        comments: [
+          {
+            createdAt: "2026-12-27T01:00:00Z",
+            body: "P2: Codex note",
+            author: { __typename: "Bot", login: "chatgpt-codex-connector" },
+          },
+        ],
+      },
+      {
+        id: "cubic-unreplied",
+        isResolved: true,
+        resolvedBy: { __typename: "User", login: "alice" },
+        comments: [
+          {
+            createdAt: "2026-12-27T01:00:00Z",
+            body: "P2: Cubic note",
+            author: { __typename: "Bot", login: "cubic-dev-ai" },
+          },
+        ],
+      },
+    ];
+
+    const codexOnly = evaluateCodexThreadDispositions(mixedThreads);
+    assert.equal(codexOnly.length, 1);
+    assert.match(codexOnly[0]!, /codex-unreplied/);
+
+    const cubicOnly = evaluateReviewThreadDispositions(mixedThreads, ["cubic"]);
+    assert.equal(cubicOnly.length, 1);
+    assert.match(cubicOnly[0]!, /cubic-unreplied/);
+
+    assert.deepEqual(evaluateReviewThreadDispositions(mixedThreads, []), []);
+  });
 });

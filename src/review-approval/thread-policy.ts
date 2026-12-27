@@ -151,7 +151,7 @@ function evaluateThreadForProviders(
   }
 
   if (
-    (checkCodex || initialCodexMilliseconds < Number.POSITIVE_INFINITY) &&
+    checkCodex &&
     initialCodexMilliseconds < Number.POSITIVE_INFINITY &&
     !hasSubsequentHumanReply(parsedComments, initialCodexMilliseconds)
   ) {
@@ -160,10 +160,7 @@ function evaluateThreadForProviders(
     );
   }
 
-  if (
-    (checkCubic || initialCubicMilliseconds < Number.POSITIVE_INFINITY) &&
-    initialCubicMilliseconds < Number.POSITIVE_INFINITY
-  ) {
+  if (checkCubic && initialCubicMilliseconds < Number.POSITIVE_INFINITY) {
     const resolvedByCubicWithProof =
       isCubicIdentity(thread.resolvedBy ?? null) && hasCubicAddressedMarker;
     if (
