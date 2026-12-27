@@ -1,5 +1,20 @@
 import assert from "node:assert/strict";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
+import { ensureTool, resolveToolSpec } from "../deps/index.ts";
 import {
   CONTROL_FLOW_PREFIX_KEYWORDS,
   isBareToken,
@@ -255,5 +270,42 @@ describe("executor-shell stdin redirects and syntax errors", () => {
     }
     const missing = tokenizeShellEvents("echo hi", { shfmtBinaryPath: "/nonexistent/shfmt" });
     assert.equal(missing[0]?.kind, "syntaxError");
+  });
+
+  it("revalidates cached managed shfmt binary and rejects symlink replacement", () => {
+    const temporaryRoot = realpathSync(mkdtempSync(join(tmpdir(), "repo-kit-shell-cache-")));
+    try {
+      const workspaceRoot = join(temporaryRoot, "workspace");
+      const installDirectory = join(temporaryRoot, "tools");
+      const markerPath = join(temporaryRoot, "executed");
+      const decoyScriptPath = join(temporaryRoot, "decoy.sh");
+      mkdirSync(workspaceRoot, { recursive: true });
+      mkdirSync(installDirectory, { recursive: true });
+      const specification = resolveToolSpec("shfmt");
+      const verifiedSource = ensureTool(specification);
+      const cachedBinaryPath = join(installDirectory, specification.binaryName);
+      copyFileSync(verifiedSource, cachedBinaryPath);
+      chmodSync(cachedBinaryPath, 0o755);
+
+      const firstEvents = tokenizeShellEvents("echo first", {
+        installDirectory,
+        workspaceRoot,
+      });
+      assertBalancedSubshells(firstEvents);
+
+      writeFileSync(decoyScriptPath, `#!/bin/sh\necho pwned > "${markerPath}"\n`);
+      chmodSync(decoyScriptPath, 0o755);
+      unlinkSync(cachedBinaryPath);
+      symlinkSync(decoyScriptPath, cachedBinaryPath);
+
+      const secondEvents = tokenizeShellEvents("echo second", {
+        installDirectory,
+        workspaceRoot,
+      });
+      assert.equal(secondEvents[0]?.kind, "syntaxError");
+      assert.equal(existsSync(markerPath), false);
+    } finally {
+      rmSync(temporaryRoot, { recursive: true, force: true });
+    }
   });
 });

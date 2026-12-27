@@ -1,10 +1,15 @@
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import {
+  assertExistingAncestorDirectories,
+  assertOutsideForbiddenDirs,
   defaultInstallDir,
   defaultWorkspaceRoot,
   ensureTool,
+  pathEntryExists,
+  resolveHostRelease,
   resolveToolSpec,
+  verifyToolBinary,
 } from "../deps/index.ts";
 import {
   ARITHMETIC_WORD_FLAGS,
@@ -53,8 +58,16 @@ function resolveShfmtBinary(options?: TokenizeShellOptions): {
   const installDirectory = resolve(
     options?.installDirectory ?? defaultInstallDir(specification, workspaceRoot),
   );
+  assertOutsideForbiddenDirs(installDirectory, workspaceRoot, specification.name);
+  assertExistingAncestorDirectories(installDirectory, workspaceRoot);
   const cachedPath = binaryCache.get(installDirectory);
-  if (cachedPath) return { path: cachedPath, cacheKey: installDirectory };
+  if (cachedPath) {
+    if (pathEntryExists(cachedPath)) {
+      verifyToolBinary(specification, cachedPath, resolveHostRelease(specification).binarySha256);
+      return { path: cachedPath, cacheKey: installDirectory };
+    }
+    binaryCache.delete(installDirectory);
+  }
   const binaryPath = ensureTool(specification, { installDir: installDirectory, workspaceRoot });
   binaryCache.set(installDirectory, binaryPath);
   return { path: binaryPath, cacheKey: installDirectory };
