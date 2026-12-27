@@ -9,6 +9,7 @@ import {
   buildPostgresConf,
   buildSanitizedEnvironment,
   escapeConfigString,
+  isTrustedPosixOwnershipAndMode,
   parsePostgresVersionOutput,
   redactSecret,
   resolvePostgresBinaries,
@@ -159,7 +160,21 @@ describe("postgres fixture configuration and validation", () => {
     assert.match(loopbackHba, /host all all 0\.0\.0\.0\/0 reject/);
   });
 
-  it("rejects empty, relative, unsafe, world-writable, mismatched, or non-18 bin directories", () => {
+  it("checks trusted POSIX ownership and write bits including sticky root ancestors", () => {
+    assert.equal(isTrustedPosixOwnershipAndMode({ uid: 0, mode: 0o755 }, 501), true);
+    assert.equal(isTrustedPosixOwnershipAndMode({ uid: 501, mode: 0o700 }, 501), true);
+    assert.equal(isTrustedPosixOwnershipAndMode({ uid: 501, mode: 0o555 }, 501), true);
+    assert.equal(isTrustedPosixOwnershipAndMode({ uid: 65534, mode: 0o755 }, 501), false);
+    assert.equal(isTrustedPosixOwnershipAndMode({ uid: 0, mode: 0o775 }, 501), false);
+    assert.equal(isTrustedPosixOwnershipAndMode({ uid: 501, mode: 0o775 }, 501), false);
+    assert.equal(isTrustedPosixOwnershipAndMode({ uid: 501, mode: 0o777 }, 501), false);
+    assert.equal(isTrustedPosixOwnershipAndMode({ uid: 0, mode: 0o1777 }, 501, false), false);
+    assert.equal(isTrustedPosixOwnershipAndMode({ uid: 0, mode: 0o1777 }, 501, true), true);
+    assert.equal(isTrustedPosixOwnershipAndMode({ uid: 501, mode: 0o1777 }, 501, true), false);
+    assert.equal(isTrustedPosixOwnershipAndMode({ uid: 0, mode: 0o775 }, 501, true), false);
+  });
+
+  it("rejects empty, relative, unsafe, group/world-writable, mismatched, or non-18 bin directories", () => {
     const temp = mkdtempSync(join(tmpdir(), "acme-pg-cfg-"));
     try {
       const validBin = createFakeVersionBinDir(join(temp, "pg18"), "18.4");
@@ -170,24 +185,46 @@ describe("postgres fixture configuration and validation", () => {
       const writableBin = createFakeVersionBinDir(join(temp, "wbin"), "18.4");
       chmodSync(writableBin, 0o777);
 
+      const groupWritableBin = createFakeVersionBinDir(join(temp, "gbin"), "18.4");
+      chmodSync(groupWritableBin, 0o775);
+
+      const groupWritableParent = join(temp, "gparent");
+      const groupParentBin = createFakeVersionBinDir(join(groupWritableParent, "pg18"), "18.4");
+      chmodSync(groupWritableParent, 0o775);
+
       const writableLibRoot = join(temp, "wlib");
       const writableLibBin = createFakeVersionBinDir(writableLibRoot, "18.4");
       const writableLibDir = join(writableLibRoot, "lib");
       mkdirSync(writableLibDir, { recursive: true });
-      chmodSync(writableLibDir, 0o777);
+      chmodSync(writableLibDir, 0o775);
+
+      const writableLibFileRoot = join(temp, "wlibfile");
+      const writableLibFileBin = createFakeVersionBinDir(writableLibFileRoot, "18.4");
+      const writableLibFileDir = join(writableLibFileRoot, "lib");
+      mkdirSync(writableLibFileDir, { recursive: true });
+      const libFile = join(writableLibFileDir, "libpq.dylib");
+      writeFileSync(libFile, "fake");
+      chmodSync(libFile, 0o664);
 
       const writableExecBin = createFakeVersionBinDir(join(temp, "wexec"), "18.4");
       chmodSync(join(writableExecBin, "psql"), 0o777);
+
+      const groupWritableExecBin = createFakeVersionBinDir(join(temp, "gexec"), "18.4");
+      chmodSync(join(groupWritableExecBin, "psql"), 0o775);
 
       assert.throws(() => resolvePostgresBinaries("   "));
       assert.throws(() => resolvePostgresBinaries("relative/bin"));
       assert.throws(() => resolvePostgresBinaries("/tmp/bad:dir"));
       assert.throws(() => resolvePostgresBinaries("/tmp/bad\ndir"));
-      assert.throws(() => resolvePostgresBinaries(writableBin), /non-world-writable directory/);
+      assert.throws(() => resolvePostgresBinaries(writableBin), /without group\/world write/);
+      assert.throws(() => resolvePostgresBinaries(groupWritableBin), /without group\/world write/);
+      assert.throws(() => resolvePostgresBinaries(groupParentBin), /without group\/world write/);
       assert.throws(() => resolvePostgresBinaries(writableLibBin), /lib directory/);
+      assert.throws(() => resolvePostgresBinaries(writableLibFileBin), /group\/world-writable/);
+      assert.throws(() => resolvePostgresBinaries(writableExecBin), /without group\/world write/);
       assert.throws(
-        () => resolvePostgresBinaries(writableExecBin),
-        /non-world-writable regular file/,
+        () => resolvePostgresBinaries(groupWritableExecBin),
+        /without group\/world write/,
       );
       assert.throws(() => resolvePostgresBinaries(oldBin), /PostgreSQL 18\.x/);
       assert.throws(() => resolvePostgresBinaries(mixedBin), /Mismatched PostgreSQL versions/);

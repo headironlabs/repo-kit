@@ -17,6 +17,7 @@ export {
   buildPostgresConf,
   buildSanitizedEnvironment,
   escapeConfigString,
+  isTrustedPosixOwnershipAndMode,
   parsePostgresVersionOutput,
   redactSecret,
   resolvePostgresBinaries,
