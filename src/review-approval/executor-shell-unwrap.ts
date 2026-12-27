@@ -54,13 +54,11 @@ const buildResult = (
   inertLookup: overrides.inertLookup ?? false,
   unsupportedReason: overrides.unsupportedReason ?? null,
 });
-
 export function baseNameOf(value: string): string {
   const trimmed = value.replace(/\/+$/, "");
   const slashIndex = trimmed.lastIndexOf("/");
   return slashIndex >= 0 ? trimmed.slice(slashIndex + 1) : trimmed;
 }
-
 export function splitFlag(value: string): {
   readonly name: string;
   readonly inlineValue: string | null;
@@ -93,14 +91,17 @@ export function readFlagValue(
     : { error: `Token "${current.value}" does not match flag "${flagName}"` };
 }
 
-function parseAssignment(token: ShellToken, requirePrefix: boolean): EnvironmentAssignment | null {
-  if (requirePrefix && (token.hasBareAssignmentPrefix !== true || token.quoted !== "none")) {
+function parseAssignment(
+  token: ShellToken,
+  mode: "bare" | "declaration" | "environment",
+): EnvironmentAssignment | null {
+  if (mode === "bare" && (token.hasBareAssignmentPrefix !== true || token.quoted !== "none"))
     return null;
-  }
-  const match = (requirePrefix ? ASSIGNMENT_PATTERN : SIMPLE_ASSIGNMENT_PATTERN).exec(token.value);
+  const pattern = mode === "environment" ? SIMPLE_ASSIGNMENT_PATTERN : ASSIGNMENT_PATTERN;
+  const match = pattern.exec(token.value);
   if (!match) return null;
-  const isAppend = requirePrefix && match[2] === "+=";
-  const value = requirePrefix ? match[3]! : match[2]!;
+  const isAppend = mode !== "environment" && match[2] === "+=";
+  const value = mode !== "environment" ? match[3]! : match[2]!;
   return {
     name: match[1]!,
     value,
@@ -112,15 +113,14 @@ function parseAssignment(token: ShellToken, requirePrefix: boolean): Environment
 const isDoubleDash = (token: ShellToken): boolean =>
   token.value === "--" && !token.hadDynamicExpansion;
 
-function matchBuiltinName(token: ShellToken): string | null {
-  return !token.hadDynamicExpansion && !token.value.includes("/") && BUILTIN_NAMES.has(token.value)
+const matchBuiltinName = (token: ShellToken): string | null =>
+  !token.hadDynamicExpansion && !token.value.includes("/") && BUILTIN_NAMES.has(token.value)
     ? token.value
     : null;
-}
 
 function validateFunctionDeclaration(tokens: readonly ShellToken[], start: number): string | null {
   const nameToken = tokens[start + 1];
-  if (!nameToken || nameToken.value === "") return "Function declaration is missing a name";
+  if (!nameToken || !nameToken.value) return "Function declaration is missing a name";
   if (nameToken.hadDynamicExpansion) return "Function declaration name uses dynamic expansion";
   if (tokens.length > start + 2)
     return `Unexpected trailing tokens in function declaration "${nameToken.value}"`;
@@ -139,7 +139,7 @@ function consumeDeclaration(
   let parsingFlags = true;
   for (let cursor = start + 1; cursor < tokens.length; cursor += 1) {
     const token = tokens[cursor]!;
-    const parsedAssignment = parseAssignment(token, true);
+    const parsedAssignment = parseAssignment(token, "declaration");
     if (parsedAssignment) assignments.push(parsedAssignment);
     else if (parsingFlags && isDoubleDash(token)) parsingFlags = false;
     else if (
@@ -159,29 +159,31 @@ function consumeEnvironment(
   assignments: EnvironmentAssignment[],
 ): OffsetOutcome {
   let cursor = start + 1;
+  let parsingFlags = true;
   while (cursor < tokens.length) {
     const token = tokens[cursor]!;
-    if (isDoubleDash(token)) return { nextIndex: cursor + 1 };
-    const parsedAssignment = parseAssignment(token, false);
-    if (parsedAssignment) {
+    const parsedAssignment = parseAssignment(token, "environment");
+    if (parsingFlags && isDoubleDash(token)) {
+      parsingFlags = false;
+      cursor += 1;
+    } else if (parsedAssignment) {
       assignments.push(parsedAssignment);
       cursor += 1;
-      continue;
+    } else if (!parsingFlags || !token.value.startsWith("-") || token.value === "-") {
+      return { nextIndex: cursor };
+    } else {
+      const { name, inlineValue } = splitFlag(token.value);
+      if ((name === "-i" || name === "--ignore-environment") && inlineValue === null) cursor += 1;
+      else if (
+        name === "-u" ||
+        name === "--unset" ||
+        (token.value.startsWith("-u") && !token.value.startsWith("--"))
+      ) {
+        const result = readFlagValue(tokens, cursor, name.startsWith("--") ? "--unset" : "-u");
+        if ("error" in result) return result;
+        cursor = result.nextIndex;
+      } else return { error: `Unsupported env flag "${token.value}"` };
     }
-    if (!token.value.startsWith("-") || token.value === "-") return { nextIndex: cursor };
-    const { name, inlineValue } = splitFlag(token.value);
-    if ((name === "-i" || name === "--ignore-environment") && inlineValue === null) {
-      cursor += 1;
-      continue;
-    }
-    const isUnset =
-      name === "-u" ||
-      name === "--unset" ||
-      (token.value.startsWith("-u") && !token.value.startsWith("--"));
-    if (!isUnset) return { error: `Unsupported env flag "${token.value}"` };
-    const result = readFlagValue(tokens, cursor, name.startsWith("--") ? "--unset" : "-u");
-    if ("error" in result) return result;
-    cursor = result.nextIndex;
   }
   return { nextIndex: cursor };
 }
@@ -212,9 +214,8 @@ function consumeWrapperFlags(
         return { error: `Unsupported ${label} flag "${token.value}"` };
     }
     if (attachedIndex >= 0 && attachedIndex === characters.length - 1) {
-      const result = readFlagValue(tokens, cursor, `-${valueFlag}`);
-      if ("error" in result) return result;
-      cursor = result.nextIndex;
+      if (cursor + 1 >= tokens.length) return { error: `Missing value for flag "-${valueFlag}"` };
+      cursor += 2;
     } else cursor += 1;
   }
   return { nextIndex: cursor, inertLookup };
@@ -306,7 +307,7 @@ export function unwrapCommandSegment(rawTokens: readonly ShellToken[]): Unwrappe
       const error = validateFunctionDeclaration(rawTokens, cursor);
       return error ? fail(error) : buildResult(assignments, []);
     }
-    const parsedAssignment = parseAssignment(head, true);
+    const parsedAssignment = parseAssignment(head, "bare");
     if (parsedAssignment) {
       assignments.push(parsedAssignment);
       cursor += 1;

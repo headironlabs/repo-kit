@@ -19,6 +19,9 @@ function unwrapSource(source: string): UnwrappedCommandSegment[] {
     .map((event) => unwrapCommandSegment(event.tokens));
 }
 
+const tokenValues = (segment: UnwrappedCommandSegment | undefined): string[] =>
+  segment ? segment.tokens.map((token) => token.value) : [];
+
 describe("executor-shell-unwrap helpers and keywords", () => {
   it("extracts base names, splits flags, and reads attached or separated flag values", () => {
     assert.equal(baseNameOf("/usr/bin/env"), "env");
@@ -48,10 +51,7 @@ describe("executor-shell-unwrap helpers and keywords", () => {
   it("strips control-flow prefix keywords and handles inert closing keywords", () => {
     const prefixed = unwrapCommandSegment([bare("if"), bare("!"), bare("node"), bare("check.mjs")]);
     assert.equal(prefixed.unsupportedReason, null);
-    assert.deepEqual(
-      prefixed.tokens.map((token) => token.value),
-      ["node", "check.mjs"],
-    );
+    assert.deepEqual(tokenValues(prefixed), ["node", "check.mjs"]);
 
     for (const keyword of ["fi", "done", "}", "esac", "[["]) {
       const inert = unwrapCommandSegment([bare(keyword)]);
@@ -86,10 +86,7 @@ describe("executor-shell-unwrap assignments and declaration builtins", () => {
       { name: "FOO", value: "1", hadDynamicExpansion: false, isAppend: false },
       { name: "BAR", value: "2", hadDynamicExpansion: true, isAppend: true },
     ]);
-    assert.deepEqual(
-      assigned?.tokens.map((token) => token.value),
-      ["node", "run.mjs"],
-    );
+    assert.deepEqual(tokenValues(assigned), ["node", "run.mjs"]);
 
     const [arrayAppend] = unwrapSource('arr+=("$dynamic")');
     assert.equal(arrayAppend?.unsupportedReason, null);
@@ -101,10 +98,7 @@ describe("executor-shell-unwrap assignments and declaration builtins", () => {
     const [quoted] = unwrapSource('"FOO=1" argument');
     assert.equal(quoted?.unsupportedReason, null);
     assert.deepEqual(quoted?.assignments, []);
-    assert.deepEqual(
-      quoted?.tokens.map((token) => token.value),
-      ["FOO=1", "argument"],
-    );
+    assert.deepEqual(tokenValues(quoted), ["FOO=1", "argument"]);
   });
 
   it("handles export/declare/local flags and rejects slashed builtin masquerading", () => {
@@ -113,6 +107,13 @@ describe("executor-shell-unwrap assignments and declaration builtins", () => {
     assert.equal(exported?.tokens.length, 0);
     assert.equal(exported?.assignments[0]?.name, "PATH");
     assert.equal(exported?.assignments[0]?.hadDynamicExpansion, true);
+
+    const [quotedExport] = unwrapSource('export "MODE=test" "PATH+=/opt/bin"');
+    assert.equal(quotedExport?.unsupportedReason, null);
+    assert.deepEqual(quotedExport?.assignments, [
+      { name: "MODE", value: "test", hadDynamicExpansion: false, isAppend: false },
+      { name: "PATH", value: "/opt/bin", hadDynamicExpansion: true, isAppend: true },
+    ]);
 
     const [declared] = unwrapSource("declare +x -a items");
     assert.equal(declared?.unsupportedReason, null);
@@ -140,17 +141,18 @@ describe("executor-shell-unwrap wrapper commands", () => {
     assert.deepEqual(clean?.assignments, [
       { name: "KEY", value: "VAL", hadDynamicExpansion: false, isAppend: false },
     ]);
-    assert.deepEqual(
-      clean?.tokens.map((token) => token.value),
-      ["node", "script.mjs"],
-    );
+    assert.deepEqual(tokenValues(clean), ["node", "script.mjs"]);
+
+    const [afterDash] = unwrapSource("env -- MODE=test node check.mjs");
+    assert.equal(afterDash?.unsupportedReason, null);
+    assert.deepEqual(afterDash?.assignments, [
+      { name: "MODE", value: "test", hadDynamicExpansion: false, isAppend: false },
+    ]);
+    assert.deepEqual(tokenValues(afterDash), ["node", "check.mjs"]);
 
     const [unsetLetterC] = unwrapSource("env -uC node script.mjs");
     assert.equal(unsetLetterC?.unsupportedReason, null);
-    assert.deepEqual(
-      unsetLetterC?.tokens.map((token) => token.value),
-      ["node", "script.mjs"],
-    );
+    assert.deepEqual(tokenValues(unsetLetterC), ["node", "script.mjs"]);
 
     const [appendInEnv] = unwrapSource("env FOO+=bar node");
     assert.deepEqual(appendInEnv?.assignments, []);
@@ -182,30 +184,26 @@ describe("executor-shell-unwrap wrapper commands", () => {
     const [passthroughP] = unwrapSource("command -p -- node check.mjs");
     assert.equal(passthroughP?.unsupportedReason, null);
     assert.equal(passthroughP?.inertLookup, false);
-    assert.deepEqual(
-      passthroughP?.tokens.map((token) => token.value),
-      ["node", "check.mjs"],
-    );
+    assert.deepEqual(tokenValues(passthroughP), ["node", "check.mjs"]);
 
     const [commandUnknown] = unwrapSource("command -x node");
     assert.match(commandUnknown?.unsupportedReason ?? "", /Unsupported command flag/);
 
     const [timeOk] = unwrapSource("time -p node check.mjs");
     assert.equal(timeOk?.unsupportedReason, null);
-    assert.deepEqual(
-      timeOk?.tokens.map((token) => token.value),
-      ["node", "check.mjs"],
-    );
+    assert.deepEqual(tokenValues(timeOk), ["node", "check.mjs"]);
 
     const [timeUnsafe] = unwrapSource("/usr/bin/time -o out node");
     assert.match(timeUnsafe?.unsupportedReason ?? "", /Unsupported time flag/);
 
     const [execOk] = unwrapSource("exec -l -c -a worker node check.mjs");
     assert.equal(execOk?.unsupportedReason, null);
-    assert.deepEqual(
-      execOk?.tokens.map((token) => token.value),
-      ["node", "check.mjs"],
-    );
+    assert.deepEqual(tokenValues(execOk), ["node", "check.mjs"]);
+
+    const [execCombined] = unwrapSource("exec -la worker node check.mjs");
+    assert.equal(execCombined?.unsupportedReason, null);
+    assert.deepEqual(tokenValues(execCombined), ["node", "check.mjs"]);
+    assert.match(unwrapSource("exec -la")[0]?.unsupportedReason ?? "", /Missing value/);
 
     const [execUnknown] = unwrapSource("exec -z node");
     assert.match(execUnknown?.unsupportedReason ?? "", /Unsupported exec flag/);
@@ -251,10 +249,7 @@ describe("executor-shell-unwrap shell executables", () => {
       arguments: ["run", "check:docs"],
       hadDynamicExpansion: false,
     });
-    assert.deepEqual(
-      pnpmCall?.tokens.map((token) => token.value),
-      ["scripts/pnpm.sh", "run", "check:docs"],
-    );
+    assert.deepEqual(tokenValues(pnpmCall), ["scripts/pnpm.sh", "run", "check:docs"]);
 
     const [otherScript] = unwrapSource("/bin/sh --posix scripts/helper.sh arg1");
     assert.equal(otherScript?.unsupportedReason, null);
