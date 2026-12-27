@@ -260,7 +260,7 @@ function buildQueryRunner(
       const detail = redactSecret(`${result.stdout}\n${result.stderr}`, ctx.password).trim();
       throw new Error(`psql query failed (exit ${result.status}): ${detail}`);
     }
-    return result.stdout.trim();
+    return result.stdout.replace(/\r?\n$/, "");
   };
 }
 
@@ -282,7 +282,7 @@ function runStartAttempt(ctx: AttemptContext): {
     try {
       teardown();
     } catch {
-      unregister();
+      if (stopped) unregister();
     }
   };
   unregister = registerFixtureCleanup(rollback);
@@ -382,7 +382,11 @@ export async function startPostgresFixture(
   const uid = process.getuid?.();
   if (uid === undefined) throw new Error("PostgreSQL test fixture requires POSIX uid");
   if (uid === 0) throw new Error("PostgreSQL test fixture must not run as root");
-  const mode: FixtureMode = options.mode ?? "socket";
+  const requestedMode: unknown = options.mode ?? "socket";
+  if (requestedMode !== "socket" && requestedMode !== "loopback") {
+    throw new Error(`Invalid PostgreSQL fixture mode: "${String(requestedMode)}"`);
+  }
+  const mode: FixtureMode = requestedMode;
   const dirPrefix = validateFixtureDirPrefix(options.dirPrefix ?? DEFAULT_FIXTURE_DIR_PREFIX);
   const ownerMarker = validateOwnerMarker(options.ownerMarker ?? DEFAULT_FIXTURE_OWNER_MARKER);
   const majorVersion = validateMajorVersion(options.majorVersion ?? POSTGRES_MAJOR_VERSION);

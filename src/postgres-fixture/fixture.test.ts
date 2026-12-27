@@ -113,7 +113,10 @@ exit 1`,
     `if [ "$1" = "--version" ]; then printf 'psql (PostgreSQL) 18.4\\n'; exit 0; fi
 ${logStep("psql")}
 [ -n "\${PGPASSWORD:-}" ] || exit 3
-printf 'ok\\n'`,
+case "$*" in
+  *"SELECT '  ok  '"*) printf '  ok  \\n' ;;
+  *) printf 'ok\\n' ;;
+esac`,
   );
   return binDir;
 }
@@ -141,6 +144,11 @@ describe("postgres fixture lifecycle and stale cleanup", () => {
       assert.equal(statSync(join(fixture.dataDir, "pg_hba.conf")).mode & 0o777, 0o600);
       assert.equal(existsSync(join(rootDir, ".init-password")), false);
       assert.equal(fixture.query("SELECT 1"), "ok");
+      assert.equal(fixture.query("SELECT '  ok  '"), "  ok  ");
+      await assert.rejects(
+        () => startPostgresFixture({ binDir, baseDir: temp, mode: "tcp" as "socket" }),
+        /Invalid PostgreSQL fixture mode/,
+      );
       fixture.stop();
       fixture.stop();
       assert.equal(existsSync(rootDir), false);
