@@ -47,6 +47,8 @@ describe("tokenizeShellEvents basic tokens, quotes, comments, and operators", ()
       "tee >(cat)",
       "echo $((1 + 2)",
       "echo hi >",
+      "bash -c $'printf hello\\n'",
+      "echo \"$(echo $'hi')\"",
     ];
     for (const command of invalidInputs) {
       const events = tokenizeShellEvents(command);
@@ -139,6 +141,30 @@ describe("tokenizeShellEvents expansions, subshells, and redirections", () => {
       true,
     );
   });
+
+  it("supports clobber redirection and comments containing apostrophes inside substitutions", () => {
+    const clobber = tokenizeShellEvents("printf hello >| /dev/null");
+    assert.equal(
+      clobber.some((event) => event.kind === "syntaxError"),
+      false,
+    );
+    assert.deepEqual(
+      segmentsOf(clobber).map((segment) => segment.tokens.map((token) => token.value)),
+      [["printf", "hello"]],
+    );
+    const commented = tokenizeShellEvents("echo $(printf hello # don't parse this\n)");
+    assert.equal(
+      commented.some((event) => event.kind === "syntaxError"),
+      false,
+    );
+    assert.deepEqual(
+      segmentsOf(commented).map((segment) => segment.tokens.map((token) => token.value)),
+      [
+        ["echo", "$(printf hello # don't parse this\n)"],
+        ["printf", "hello"],
+      ],
+    );
+  });
 });
 
 describe("unwrapCommandSegment wrappers, assignments, and shell invocations", () => {
@@ -178,17 +204,21 @@ describe("unwrapCommandSegment wrappers, assignments, and shell invocations", ()
       ["node", "app.ts"],
     );
     assert.equal(unwrapCommandSegment(firstSegmentTokens("command -v node")).isInertLookup, true);
+    assert.equal(unwrapCommandSegment(firstSegmentTokens("command -pv sh")).isInertLookup, true);
+    assert.equal(unwrapCommandSegment(firstSegmentTokens("command -pV sh")).isInertLookup, true);
     assert.ok(unwrapCommandSegment(firstSegmentTokens('env -S "node -e 1"')).unsupportedReason);
     assert.ok(unwrapCommandSegment(firstSegmentTokens('env -iS "node"')).unsupportedReason);
   });
 
   it("unwraps shell -c scripts and passes through pnpm.sh invocations", () => {
     const inline = unwrapCommandSegment(
-      firstSegmentTokens('bash -euo pipefail --noprofile -c "echo $HOME"'),
+      firstSegmentTokens('bash -euo pipefail -O nullglob --noprofile -c "echo $HOME"'),
     );
     assert.equal(inline.shellInvocation?.shellName, "bash");
     assert.equal(inline.shellInvocation?.inlineCommand, "echo $HOME");
     assert.equal(inline.shellInvocation?.inlineCommandHadDynamicExpansion, true);
+    const plusShopt = unwrapCommandSegment(firstSegmentTokens("bash +O extglob -c 'echo ok'"));
+    assert.equal(plusShopt.shellInvocation?.inlineCommand, "echo ok");
     const pnpmWrapper = unwrapCommandSegment(
       firstSegmentTokens("bash scripts/pnpm.sh run check:docs"),
     );

@@ -34,7 +34,7 @@ export interface UnwrappedCommandSegment {
 }
 
 const ASSIGNMENT_PATTERN = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s;
-const REDIRECTION_PATTERN = /^(?:<<<|<<-|<<|&>>|&>|>>|<>|>&|<&|>|<)/;
+const REDIRECTION_PATTERN = /^(?:<<<|<<-|<<|&>>|&>|>>|>\||<>|>&|<&|>|<)/;
 const DYNAMIC_DOLLAR_PATTERN = /[A-Za-z_0-9{@*#?$!-]/;
 const SHELL_EXECUTABLES = new Set(["sh", "bash", "zsh", "dash"]);
 const SHELL_LONG_FLAGS = new Set(
@@ -139,7 +139,15 @@ function scanExpansion(
     }
     if (character === "\\" && index + 1 < source.length) index += 1;
     else if (character === quote) quote = null;
-    else if (quote === null && (character === "'" || character === '"')) quote = character;
+    else if (
+      quote === null &&
+      character === "#" &&
+      (index === start + 2 || " \t\n;&|()".includes(source[index - 1]!))
+    ) {
+      while (index < source.length && source[index] !== "\n") index += 1;
+    } else if (quote === null && character === "$" && source[index + 1] === "'") {
+      return expansionError("ANSI-C quoting ($'...') is not supported", start);
+    } else if (quote === null && (character === "'" || character === '"')) quote = character;
     else if (character === "`" || (character === "$" && source[index + 1] === "(")) {
       const nested = scanExpansion(source, index, quote === '"');
       if (!nested || nested.error) return expansionError("Unclosed command substitution", start);
@@ -177,6 +185,8 @@ function scanWord(source: string, start: number) {
     if (quote === "'") {
       if (character === "'") quote = null;
       else value += character;
+    } else if (quote === null && character === "$" && source[index + 1] === "'") {
+      return fail("ANSI-C quoting ($'...') is not supported");
     } else if (quote === null && (character === "'" || character === '"')) {
       quote = character;
       if (character === '"' || quoted === "none") quoted = character === '"' ? "double" : "single";
@@ -340,11 +350,12 @@ function unwrapShell(tokens: readonly ShellToken[]) {
       index += 1;
       break;
     }
-    if (value === "-o" || value === "+o") index += tokens[index + 1] ? 2 : 1;
-    else if (SHELL_LONG_FLAGS.has(value) || /^\+[A-Za-z]+$/.test(value)) index += 1;
+    if (value === "-o" || value === "+o" || value === "-O" || value === "+O") {
+      index += tokens[index + 1] ? 2 : 1;
+    } else if (SHELL_LONG_FLAGS.has(value) || /^\+[A-Za-z]+$/.test(value)) index += 1;
     else if (/^-[A-Za-z]+$/.test(value)) {
       if (value.includes("c")) hasInlineFlag = true;
-      index += value.includes("o") && tokens[index + 1] ? 2 : 1;
+      index += (value.includes("o") || value.includes("O")) && tokens[index + 1] ? 2 : 1;
     } else break;
   }
   const remaining = tokens.slice(index);
@@ -444,9 +455,10 @@ export function unwrapCommandSegment(tokens: readonly ShellToken[]): UnwrappedCo
       while (index < tokens.length && tokens[index]!.value.startsWith("-")) {
         const flag = tokens[index++]!.value;
         if (flag === "--") break;
-        if (name === "command" && (flag === "-v" || flag === "-V"))
+        if (name === "command" && /^-[A-Za-z]*[vV][A-Za-z]*$/.test(flag)) {
           return finish([], { isInertLookup: true });
-        if (name === "exec" && flag === "-a" && tokens[index]) index += 1;
+        }
+        if (name === "exec" && /^-[A-Za-z]*a$/.test(flag) && tokens[index]) index += 1;
       }
     } else break;
   }
