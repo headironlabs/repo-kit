@@ -30,7 +30,9 @@ type CommandOutcome = OffsetOutcome & { readonly inertLookup?: boolean };
 
 const ASSIGNMENT_PATTERN = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?(\+?=)([\s\S]*)$/;
 const ENVIRONMENT_ASSIGNMENT_PATTERN = /^([^=]+)=([\s\S]*)$/;
-const DECLARATION_FLAG_PATTERN = /^(?:[-+][A-Za-z]+|--)$/;
+const EXPORT_FLAG_PATTERN = /^-[fnp]+$/;
+const READONLY_FLAG_PATTERN = /^-[aAfp]+$/;
+const DECLARE_FLAG_PATTERN = /^[-+][aAfFgilnrtuxp]+$/;
 const BARE_IDENTIFIER_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?$/;
 const INERT_CLOSING_KEYWORDS = new Set(["fi", "done", "}", "esac", "[["]);
 const DECLARATION_BUILTINS = new Set(["export", "declare", "typeset", "local", "readonly"]);
@@ -143,6 +145,19 @@ function validateFunctionDeclaration(tokens: readonly ShellToken[], start: numbe
   return shadowed ? `Function declaration shadows executor command "${nameToken.value}"` : null;
 }
 
+function validateDeclarationFlag(builtinName: string, value: string): string | null {
+  if (builtinName === "export") {
+    return EXPORT_FLAG_PATTERN.test(value) ? null : `Unsupported "export" flag "${value}"`;
+  }
+  if (builtinName === "readonly") {
+    return READONLY_FLAG_PATTERN.test(value) ? null : `Unsupported "readonly" flag "${value}"`;
+  }
+  if (!DECLARE_FLAG_PATTERN.test(value)) return `Unsupported "${builtinName}" flag "${value}"`;
+  if (value.includes("n")) return "Declaration nameref attribute is not supported";
+  if (/[uli]/.test(value)) return "Value-transforming declaration attribute is not supported";
+  return null;
+}
+
 function consumeDeclaration(
   builtinName: string,
   tokens: readonly ShellToken[],
@@ -158,11 +173,10 @@ function consumeDeclaration(
     else if (
       !token.hadDynamicExpansion &&
       parsingFlags &&
-      DECLARATION_FLAG_PATTERN.test(token.value)
+      (token.value.startsWith("-") || token.value.startsWith("+"))
     ) {
-      if (token.value.includes("n")) return "Declaration nameref attribute is not supported";
-      if (token.value.startsWith("-") && /[uli]/.test(token.value))
-        return "Value-transforming declaration attribute is not supported";
+      const error = validateDeclarationFlag(builtinName, token.value);
+      if (error) return error;
     } else if (!token.hadDynamicExpansion && BARE_IDENTIFIER_PATTERN.test(token.value)) continue;
     else return `Unsupported "${builtinName}" argument "${token.value}"`;
   }

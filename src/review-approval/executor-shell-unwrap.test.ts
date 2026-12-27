@@ -119,21 +119,57 @@ describe("executor-shell-unwrap assignments and declaration builtins", () => {
     assert.equal(declared?.unsupportedReason, null);
     assert.deepEqual(declared?.tokens, []);
 
-    assert.match(
-      unwrapSource("declare -n ALIAS=TARGET")[0]?.unsupportedReason ?? "",
-      /nameref attribute/,
-    );
-    assert.match(unwrapSource("declare +n ALIAS")[0]?.unsupportedReason ?? "", /nameref attribute/);
+    const [unexportName] = unwrapSource("export -n MODE");
+    assert.equal(unexportName?.unsupportedReason, null);
+    assert.deepEqual(unexportName?.assignments, []);
+    assert.deepEqual(unexportName?.tokens, []);
+
+    const [unexportAssign] = unwrapSource("export -n MODE=node");
+    assert.equal(unexportAssign?.unsupportedReason, null);
+    assert.deepEqual(unexportAssign?.assignments, [
+      { name: "MODE", value: "node", hadDynamicExpansion: false, isAppend: false },
+    ]);
+    assert.deepEqual(unexportAssign?.tokens, []);
+
+    assert.match(unwrapSource("export +x")[0]?.unsupportedReason ?? "", /Unsupported "export"/);
+
+    const [readonlyValue] = unwrapSource("readonly VALUE=node");
+    assert.equal(readonlyValue?.unsupportedReason, null);
+    assert.deepEqual(readonlyValue?.assignments, [
+      { name: "VALUE", value: "node", hadDynamicExpansion: false, isAppend: false },
+    ]);
+
+    const [readonlyArray] = unwrapSource("readonly -a ITEMS=(one two)");
+    assert.equal(readonlyArray?.unsupportedReason, null);
+    assert.deepEqual(readonlyArray?.assignments, [
+      { name: "ITEMS", value: "(...)", hadDynamicExpansion: false, isAppend: false },
+    ]);
+    assert.match(unwrapSource("readonly -n")[0]?.unsupportedReason ?? "", /Unsupported "readonly"/);
+    assert.match(unwrapSource("readonly +a")[0]?.unsupportedReason ?? "", /Unsupported "readonly"/);
+
+    for (const nameref of [
+      "declare -n ALIAS=TARGET",
+      "local -n ALIAS=TARGET",
+      "declare +n ALIAS",
+    ]) {
+      assert.match(unwrapSource(nameref)[0]?.unsupportedReason ?? "", /nameref attribute/);
+    }
     for (const transforming of [
       "declare -u UPPER=value",
+      "typeset -u UPPER=val",
       "declare -l LOWER=VALUE",
       "declare -i COUNT=1+2",
+      "declare +i COUNT=1",
     ]) {
       assert.match(
         unwrapSource(transforming)[0]?.unsupportedReason ?? "",
         /Value-transforming declaration attribute/,
       );
     }
+    assert.match(
+      unwrapSource("local -I COUNT=1")[0]?.unsupportedReason ?? "",
+      /Unsupported "local"/,
+    );
 
     const [slashedExport] = unwrapSource("./mutable/export FOO=1");
     assert.equal(slashedExport?.unsupportedReason, null);
