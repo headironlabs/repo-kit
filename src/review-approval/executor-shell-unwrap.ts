@@ -157,10 +157,13 @@ function consumeDeclaration(
     else if (parsingFlags && isDoubleDash(token)) parsingFlags = false;
     else if (
       !token.hadDynamicExpansion &&
-      ((parsingFlags && DECLARATION_FLAG_PATTERN.test(token.value)) ||
-        BARE_IDENTIFIER_PATTERN.test(token.value))
-    )
-      continue;
+      parsingFlags &&
+      DECLARATION_FLAG_PATTERN.test(token.value)
+    ) {
+      if (token.value.includes("n")) return "Declaration nameref attribute is not supported";
+      if (token.value.startsWith("-") && /[uli]/.test(token.value))
+        return "Value-transforming declaration attribute is not supported";
+    } else if (!token.hadDynamicExpansion && BARE_IDENTIFIER_PATTERN.test(token.value)) continue;
     else return `Unsupported "${builtinName}" argument "${token.value}"`;
   }
   return null;
@@ -226,6 +229,7 @@ function consumeEnvironment(
     else {
       const parsedAssignment = parseAssignment(token, "environment");
       if (!parsedAssignment) return { nextIndex: cursor };
+      parsingFlags = false;
       assignments.push(parsedAssignment);
       cursor += 1;
     }

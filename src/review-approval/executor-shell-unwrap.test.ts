@@ -119,6 +119,22 @@ describe("executor-shell-unwrap assignments and declaration builtins", () => {
     assert.equal(declared?.unsupportedReason, null);
     assert.deepEqual(declared?.tokens, []);
 
+    assert.match(
+      unwrapSource("declare -n ALIAS=TARGET")[0]?.unsupportedReason ?? "",
+      /nameref attribute/,
+    );
+    assert.match(unwrapSource("declare +n ALIAS")[0]?.unsupportedReason ?? "", /nameref attribute/);
+    for (const transforming of [
+      "declare -u UPPER=value",
+      "declare -l LOWER=VALUE",
+      "declare -i COUNT=1+2",
+    ]) {
+      assert.match(
+        unwrapSource(transforming)[0]?.unsupportedReason ?? "",
+        /Value-transforming declaration attribute/,
+      );
+    }
+
     const [slashedExport] = unwrapSource("./mutable/export FOO=1");
     assert.equal(slashedExport?.unsupportedReason, null);
     assert.equal(slashedExport?.tokens[0]?.value, "./mutable/export");
@@ -166,6 +182,21 @@ describe("executor-shell-unwrap wrapper commands", () => {
     );
     assert.deepEqual(tokenValues(unwrapSource("env -iu FOO node")[0]), ["node"]);
     assert.deepEqual(tokenValues(unwrapSource("env -ui FOO node")[0]), ["FOO", "node"]);
+
+    const [flagAfterAssignment] = unwrapSource("env MODE=test -u MODE node check.mjs");
+    assert.equal(flagAfterAssignment?.unsupportedReason, null);
+    assert.deepEqual(flagAfterAssignment?.assignments, [
+      { name: "MODE", value: "test", hadDynamicExpansion: false, isAppend: false },
+    ]);
+    assert.deepEqual(tokenValues(flagAfterAssignment), ["-u", "MODE", "node", "check.mjs"]);
+
+    const [multiAssignments] = unwrapSource("env -i FIRST=1 SECOND=2 node check.mjs");
+    assert.equal(multiAssignments?.unsupportedReason, null);
+    assert.deepEqual(multiAssignments?.assignments, [
+      { name: "FIRST", value: "1", hadDynamicExpansion: false, isAppend: false },
+      { name: "SECOND", value: "2", hadDynamicExpansion: false, isAppend: false },
+    ]);
+    assert.deepEqual(tokenValues(multiAssignments), ["node", "check.mjs"]);
 
     const [unsetLetterC] = unwrapSource("env -uC node script.mjs");
     assert.equal(unsetLetterC?.unsupportedReason, null);
