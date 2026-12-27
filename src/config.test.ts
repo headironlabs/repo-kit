@@ -401,3 +401,91 @@ test("defineRepoKitConfig validates SQL, OpenAPI, and reviewApproval constraints
     /exceeds max count 64/,
   );
 });
+
+test("defineRepoKitConfig validates displayName and extended directory-lock fields", () => {
+  const config = defineRepoKitConfig({
+    identity: {
+      repository: "acme/ledger",
+      repositoryId: 1001,
+      organizationId: 2002,
+      operatorActorIds: [3003],
+      app: {
+        id: 4004,
+        slug: "gatekeeper",
+        displayName: "Gatekeeper",
+        botLogin: "gatekeeper[bot]",
+      },
+    },
+    guardrails: { limits: { mode: "zero-debt" } },
+    reviewApproval: {
+      targetBranches: [{ base: "dev", allowedHeads: { kind: "non-protected" } }],
+      reviewProviders: { accepted: ["codex"] },
+      ciVerification: {
+        kind: "ruleset-workflow",
+        trustedWorkflows: [{ path: ".github/workflows/ci.yml" }],
+      },
+      executorFreeze: {
+        mode: "directory-lock",
+        exactFiles: ["pnpm-lock.yaml"],
+        prefixes: [".github/"],
+        allowedBareImports: [],
+        frozenPackageJsonScripts: ["check:preflight"],
+        allowedRootFiles: ["README.md", "package.json"],
+        allowedSubdirectoryRoots: ["src", "docs"],
+        allowedDocsExtensions: [".md", ".svg"],
+      },
+    },
+  });
+  assert.equal(config.identity.app?.displayName, "Gatekeeper");
+  assert.deepEqual(config.reviewApproval?.executorFreeze.allowedDocsExtensions, [".md", ".svg"]);
+
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        identity: {
+          repository: "acme/ledger",
+          repositoryId: 1001,
+          organizationId: 2002,
+          operatorActorIds: [3003],
+          app: {
+            id: 4004,
+            slug: "gatekeeper",
+            displayName: "Bad\nName",
+            botLogin: "gatekeeper[bot]",
+          },
+        },
+        guardrails: { limits: { mode: "zero-debt" } },
+      }),
+    /control characters/,
+  );
+
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        identity: {
+          repository: "acme/ledger",
+          repositoryId: 1001,
+          organizationId: 2002,
+          operatorActorIds: [3003],
+        },
+        guardrails: { limits: { mode: "zero-debt" } },
+        reviewApproval: {
+          targetBranches: [{ base: "dev", allowedHeads: { kind: "non-protected" } }],
+          reviewProviders: { accepted: ["codex"] },
+          ciVerification: {
+            kind: "ruleset-workflow",
+            trustedWorkflows: [{ path: ".github/workflows/ci.yml" }],
+          },
+          executorFreeze: {
+            mode: "directory-lock",
+            exactFiles: ["pnpm-lock.yaml"],
+            prefixes: [".github/"],
+            allowedBareImports: [],
+            frozenPackageJsonScripts: ["check:preflight"],
+            allowedDocsExtensions: ["md"],
+          },
+        },
+      }),
+    /start with '\.'/,
+  );
+});
