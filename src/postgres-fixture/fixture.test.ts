@@ -160,6 +160,13 @@ describe("postgres fixture lifecycle and stale cleanup", () => {
         () => startPostgresFixture({ binDir, baseDir: temp, mode: "tcp" as "socket" }),
         /Invalid PostgreSQL fixture mode/,
       );
+      const groupWritableBase = join(temp, "writable-base");
+      mkdirSync(groupWritableBase);
+      chmodSync(groupWritableBase, 0o775);
+      await assert.rejects(
+        () => startPostgresFixture({ binDir, baseDir: groupWritableBase, mode: "loopback" }),
+        /without group\/world write/,
+      );
       fixture.stop();
       fixture.stop();
       assert.equal(existsSync(rootDir), false);

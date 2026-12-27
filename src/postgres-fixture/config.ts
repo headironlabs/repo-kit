@@ -299,10 +299,11 @@ export function isTrustedPosixOwnershipAndMode(
   return allowStickyRootAncestor && stat.uid === 0 && (stat.mode & 0o1000) !== 0;
 }
 
-function assertTrustedDirectoryChain(
+export function assertTrustedDirectoryChain(
   canonicalDir: string,
   currentUid: number,
   label: string,
+  allowStickyRootLeaf = false,
 ): void {
   let cursor = canonicalDir;
   while (true) {
@@ -310,8 +311,8 @@ function assertTrustedDirectoryChain(
     if (info.isSymbolicLink() || !info.isDirectory()) {
       throw new Error(`${label} chain contains non-directory or symlink: "${cursor}"`);
     }
-    const isAncestor = cursor !== canonicalDir;
-    if (!isTrustedPosixOwnershipAndMode(info, currentUid, isAncestor)) {
+    const allowStickyRoot = allowStickyRootLeaf || cursor !== canonicalDir;
+    if (!isTrustedPosixOwnershipAndMode(info, currentUid, allowStickyRoot)) {
       throw new Error(
         `${label} must be owned by root or current uid without group/world write: "${cursor}"`,
       );

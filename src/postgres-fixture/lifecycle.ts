@@ -12,7 +12,6 @@ import {
   readSync,
   realpathSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import net from "node:net";
@@ -20,6 +19,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { isProcessAlive, readPostmasterPidState } from "./cleanup.ts";
 import {
+  assertTrustedDirectoryChain,
   buildInitdbArgs,
   buildPgHbaConf,
   buildPostgresConf,
@@ -453,9 +453,7 @@ export async function startPostgresFixture(
     throw new Error(`Fixture baseDir must be a safe absolute path: "${baseCandidate}"`);
   }
   const resolvedBase = realpathSync(baseCandidate);
-  if (!statSync(resolvedBase).isDirectory()) {
-    throw new Error(`Fixture baseDir is not a directory: "${resolvedBase}"`);
-  }
+  assertTrustedDirectoryChain(resolvedBase, userId, "Fixture baseDir", true);
   const maxAttempts = mode === "loopback" ? LOOPBACK_START_ATTEMPTS : 1;
   let lastError: Error | null = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {

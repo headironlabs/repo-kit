@@ -12,6 +12,7 @@ export {
   MAX_SOCKET_PATH_BYTES,
   POSTGRES_MAJOR_VERSION,
   REQUIRED_POSTGRES_PROGRAMS,
+  assertTrustedDirectoryChain,
   buildInitdbArgs,
   buildPgHbaConf,
   buildPostgresConf,
