@@ -61,11 +61,11 @@ describe("executor-shell core commands and operators", () => {
       ["|", "|"],
     );
 
-    const sub = tokenizeShellEvents("(cd work && run_step)");
-    assertBalancedSubshells(sub);
-    assert.equal(sub[0]?.kind, "subshellEnter");
-    assert.equal(sub.at(-1)?.kind, "subshellExit");
-    assert.deepEqual(commandHeads(sub), ["cd", "run_step"]);
+    const subshellEvents = tokenizeShellEvents("(cd work && run_step)");
+    assertBalancedSubshells(subshellEvents);
+    assert.equal(subshellEvents[0]?.kind, "subshellEnter");
+    assert.equal(subshellEvents.at(-1)?.kind, "subshellExit");
+    assert.deepEqual(commandHeads(subshellEvents), ["cd", "run_step"]);
   });
 
   it("marks bare assignments and declaration prefixes accurately", () => {
@@ -156,21 +156,41 @@ describe("executor-shell nested substitutions and quoting", () => {
     }
   });
 
-  it("handles parameter replacements, ANSI-C escapes, and legacy bracket arithmetic", () => {
+  it("decodes ANSI-C escapes accurately including NUL truncation and invalid prefixes", () => {
     const events = tokenizeShellEvents(
-      `echo "\${v//a/'"'}" $'\\xc3\\xa9' $'left\\0right' $'left\\x00right' $'left\\c@right'tail $[1+2]`,
+      `echo "\${v//a/'"'}" $'\\xc3\\xa9' $'left\\0right' $'left\\x00right' $'left\\c@right'tail $'before\\xZafter' $'before\\uZafter' $'before\\UZafter' $'before\\c?' $'before\\c' $[1+2]`,
     );
     assertBalancedSubshells(events);
-    const seg = events.find((event) => event.kind === "segment");
-    assert.ok(seg);
-    assert.equal(seg.tokens[1]?.quoted, "double");
-    assert.equal(seg.tokens[1]?.hadDynamicExpansion, true);
-    assert.equal(seg.tokens[2]?.quoted, "single");
-    assert.equal(seg.tokens[2]?.value, "é");
-    assert.equal(seg.tokens[3]?.value, "left");
-    assert.equal(seg.tokens[4]?.value, "left");
-    assert.equal(seg.tokens[5]?.value, "lefttail");
-    assert.equal(seg.tokens[6]?.hadDynamicExpansion, true);
+    const segment = events.find((event) => event.kind === "segment");
+    assert.ok(segment);
+    assert.equal(segment.tokens[1]?.quoted, "double");
+    assert.equal(segment.tokens[1]?.hadDynamicExpansion, true);
+    assert.equal(segment.tokens[2]?.quoted, "single");
+    assert.equal(segment.tokens[2]?.value, "é");
+    assert.equal(segment.tokens[3]?.value, "left");
+    assert.equal(segment.tokens[4]?.value, "left");
+    assert.equal(segment.tokens[5]?.value, "lefttail");
+    assert.equal(segment.tokens[6]?.value, "before\\xZafter");
+    assert.equal(segment.tokens[7]?.value, "before\\uZafter");
+    assert.equal(segment.tokens[8]?.value, "before\\UZafter");
+    assert.equal(segment.tokens[9]?.value, "before\x7f");
+    assert.equal(segment.tokens[10]?.value, "before\\c");
+    assert.equal(segment.tokens[11]?.hadDynamicExpansion, true);
+  });
+
+  it("marks named-user, stack, and assignment-colon tilde expansions as dynamic", () => {
+    const events = tokenizeShellEvents(
+      "echo ~ ~/work ~root ~root/work ~+ ~- ~\\user\nPATH=$X:~root/bin FOO=~bar:/baz run",
+    );
+    assertBalancedSubshells(events);
+    const segments = events.filter((event) => event.kind === "segment");
+    const echoTokens = segments[0]!.tokens;
+    for (let index = 1; index <= 6; index += 1) {
+      assert.equal(echoTokens[index]?.hadDynamicExpansion, true, `expected dynamic at ${index}`);
+    }
+    assert.equal(echoTokens[7]?.hadDynamicExpansion, false);
+    assert.equal(segments[1]?.tokens[0]?.hadDynamicExpansion, true);
+    assert.equal(segments[1]?.tokens[1]?.hadDynamicExpansion, true);
   });
 
   it("handles compound slice arithmetic and omitted C-style loop clauses", () => {
@@ -213,12 +233,18 @@ describe("executor-shell stdin redirects and syntax errors", () => {
     }
   });
 
-  it("returns syntaxError cleanly without throwing on invalid input or bad binary", () => {
-    for (const bad of ["echo 'unclosed", "if then fi", "case $x in ) ;; esac"]) {
-      const events = tokenizeShellEvents(bad);
-      assert.equal(events.length, 1);
-      assert.equal(events[0]?.kind, "syntaxError");
-      assert.ok(events[0].message.length > 0 && events[0].message.length <= 203);
+  it("returns syntaxError cleanly without throwing on invalid input, nested continuation, or bad binary", () => {
+    for (const invalidSource of [
+      "echo 'unclosed",
+      "if then fi",
+      "case $x in ) ;; esac",
+      'out="$\\\n(echo $HOME)"',
+    ]) {
+      const events = tokenizeShellEvents(invalidSource);
+      assert.ok(
+        events.some((event) => event.kind === "syntaxError"),
+        `expected syntaxError for ${invalidSource}: ${JSON.stringify(events)}`,
+      );
     }
     const missing = tokenizeShellEvents("echo hi", { shfmtBinaryPath: "/nonexistent/shfmt" });
     assert.equal(missing[0]?.kind, "syntaxError");

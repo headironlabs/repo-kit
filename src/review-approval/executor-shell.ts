@@ -6,109 +6,63 @@ import {
   ensureTool,
   resolveToolSpec,
 } from "../deps/index.ts";
+import {
+  ARITHMETIC_WORD_FLAGS,
+  ASSIGNMENT_WORD_FLAGS,
+  PLAIN_WORD_FLAGS,
+  asString,
+  bareToken,
+  collectNodes,
+  isRecord,
+  literalValue,
+  recordSyntaxError,
+  sanitizeErrorMessage,
+  walkWordParts,
+  type ShellEvent,
+  type ShellOperator,
+  type ShellToken,
+  type SyntaxNode,
+  type TokenizeShellOptions,
+  type WalkContext,
+  type WordAccumulator,
+  type WordFlags,
+  type WordWalkCallbacks,
+} from "./executor-shell-words.ts";
 
-export interface ShellToken {
-  readonly value: string;
-  readonly quoted: "none" | "single" | "double";
-  readonly hadDynamicExpansion: boolean;
-  readonly hadEscape?: boolean;
-  readonly hasBareAssignmentPrefix?: boolean;
-}
-
-export type ShellOperator = ";" | "&&" | "||" | "|" | "\n";
-export type ShellEvent =
-  | {
-      readonly kind: "segment";
-      readonly tokens: readonly ShellToken[];
-      readonly stdinRedirect: boolean;
-    }
-  | { readonly kind: "operator"; readonly operator: ShellOperator }
-  | { readonly kind: "subshellEnter" }
-  | { readonly kind: "subshellExit" }
-  | { readonly kind: "syntaxError"; readonly message: string };
-export interface TokenizeShellOptions {
-  readonly shfmtBinaryPath?: string;
-  readonly installDir?: string;
-  readonly workspaceRoot?: string;
-}
-
+export type { ShellEvent, ShellOperator, ShellToken, TokenizeShellOptions };
 export const CONTROL_FLOW_PREFIX_KEYWORDS = new Set(
   "!,if,then,elif,else,while,until,do,{".split(","),
 );
-export const isBareToken = (t: ShellToken): boolean =>
-  t.quoted === "none" && !t.hadDynamicExpansion && !t.hadEscape && !t.hasBareAssignmentPrefix;
+export const isBareToken = (token: ShellToken): boolean =>
+  token.quoted === "none" &&
+  !token.hadDynamicExpansion &&
+  !token.hadEscape &&
+  !token.hasBareAssignmentPrefix;
 
-type AstNode = Record<string, unknown>;
-type WalkCtx = {
-  readonly events: ShellEvent[];
-  readonly binaryPath: string;
-  readonly depth: number;
-};
-type WordFlags = { readonly arith: boolean; readonly dbl: boolean; readonly param: boolean };
-type WordAcc = { value: string; dynamic: boolean; escaped: boolean };
+const STDIN_OPERATORS = new Set(["<", "<>", "<&", "<<<", "<<", "<<-"]);
+const binaryCache = new Map<string, string>();
+const MAX_NESTED_DEPTH = 16;
 
-const PLAIN: WordFlags = { arith: false, dbl: false, param: false };
-const ARITH: WordFlags = { arith: true, dbl: false, param: false };
-const STDIN_OPS = new Set(["<", "<>", "<&", "<<<", "<<", "<<-"]);
-const EMBED_RE = /\$\(|\$\{|`/;
-const PROC_RE = /[<>]\(/;
-const BRACE_RE = /\{(?:[^{}]*,[^{}]*|[^{}]*\.\.[^{}]*)\}/;
-const DOLLAR_END_RE = /(?:^|[^\\])(?:\\\\)*\$$/;
-const ANSI_RE = /\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}|c.|.)/g;
-const ANSI_MAP: Readonly<Record<string, number>> = {
-  a: 7,
-  b: 8,
-  e: 27,
-  E: 27,
-  f: 12,
-  n: 10,
-  r: 13,
-  t: 9,
-  v: 11,
-  "\\": 92,
-  "'": 39,
-  '"': 34,
-  "?": 63,
-};
-const enc = new TextEncoder();
-const dec = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
-const binCache = new Map<string, string>();
-const isObj = (v: unknown): v is AstNode =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
-const nodes = (v: unknown): AstNode[] => (Array.isArray(v) ? v.filter(isObj) : []);
-const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
-const lit = (v: unknown): string | undefined => (isObj(v) ? str(v.Value) : undefined);
-const bare = (value: string): ShellToken => ({ value, quoted: "none", hadDynamicExpansion: false });
-const pushUtf8 = (dst: number[], s: string): void => {
-  dst.push(...enc.encode(s));
-};
-const sanitize = (raw: string, fallback: string): string => {
-  const s = raw
-    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, " ")
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .find(Boolean);
-  return !s ? fallback : s.length > 200 ? `${s.slice(0, 200)}...` : s;
-};
-const err = (ctx: WalkCtx, msg: string): void => {
-  ctx.events.push({ kind: "syntaxError", message: sanitize(msg, "Unsupported shell syntax") });
-};
-
-function resolveBinary(options?: TokenizeShellOptions): { path: string; key: string | null } {
-  if (options?.shfmtBinaryPath) return { path: options.shfmtBinaryPath, key: null };
-  const spec = resolveToolSpec("shfmt");
+function resolveShfmtBinary(options?: TokenizeShellOptions): {
+  readonly path: string;
+  readonly cacheKey: string | null;
+} {
+  if (options?.shfmtBinaryPath) return { path: options.shfmtBinaryPath, cacheKey: null };
+  const specification = resolveToolSpec("shfmt");
   const workspaceRoot = defaultWorkspaceRoot(options?.workspaceRoot);
-  const installDir = resolve(options?.installDir ?? defaultInstallDir(spec, workspaceRoot));
-  const hit = binCache.get(installDir);
-  if (hit) return { path: hit, key: installDir };
-  const path = ensureTool(spec, { installDir, workspaceRoot });
-  binCache.set(installDir, path);
-  return { path, key: installDir };
+  const installDirectory = resolve(
+    options?.installDirectory ?? defaultInstallDir(specification, workspaceRoot),
+  );
+  const cachedPath = binaryCache.get(installDirectory);
+  if (cachedPath) return { path: cachedPath, cacheKey: installDirectory };
+  const binaryPath = ensureTool(specification, { installDir: installDirectory, workspaceRoot });
+  binaryCache.set(installDirectory, binaryPath);
+  return { path: binaryPath, cacheKey: installDirectory };
 }
 
-function parseShfmt(source: string, binaryPath: string): AstNode | string {
+function parseWithShfmt(source: string, binaryPath: string): SyntaxNode | string {
   try {
-    const out = execFileSync(binaryPath, ["-ln", "bash", "-tojson"], {
+    const stdout = execFileSync(binaryPath, ["-ln", "bash", "-tojson"], {
       input: source,
       encoding: "utf8",
       stdio: ["pipe", "pipe", "pipe"],
@@ -116,359 +70,341 @@ function parseShfmt(source: string, binaryPath: string): AstNode | string {
       maxBuffer: 16 * 1024 * 1024,
       windowsHide: true,
     });
-    const p: unknown = JSON.parse(out);
-    return isObj(p) && p.Type === "File" ? p : "shfmt returned an unexpected AST root";
-  } catch (e: unknown) {
-    const r = isObj(e) ? e : {};
+    const parsed: unknown = JSON.parse(stdout);
+    return isRecord(parsed) && parsed.Type === "File"
+      ? parsed
+      : "shfmt returned an unexpected AST root";
+  } catch (error: unknown) {
+    const record = isRecord(error) ? error : {};
     const stderr =
-      typeof r.stderr === "string"
-        ? r.stderr
-        : Buffer.isBuffer(r.stderr)
-          ? r.stderr.toString("utf8")
+      typeof record.stderr === "string"
+        ? record.stderr
+        : Buffer.isBuffer(record.stderr)
+          ? record.stderr.toString("utf8")
           : "";
-    return sanitize(stderr || str(r.message) || "", "shfmt failed to parse shell source");
+    return sanitizeErrorMessage(
+      stderr || asString(record.message) || "",
+      "shfmt failed to parse shell source",
+    );
   }
 }
 
-function decodeAnsiC(raw: string): string {
-  const bytes: number[] = [];
-  let cursor = 0;
-  for (const m of raw.matchAll(ANSI_RE)) {
-    const i = m.index ?? 0;
-    if (i > cursor) pushUtf8(bytes, raw.slice(cursor, i));
-    const esc = m[1]!;
-    if (Object.hasOwn(ANSI_MAP, esc)) bytes.push(ANSI_MAP[esc]!);
-    else if (esc[0] === "x") bytes.push(Number.parseInt(esc.slice(1), 16));
-    else if (esc[0] === "u" || esc[0] === "U") {
-      const cp = Number.parseInt(esc.slice(1), 16);
-      pushUtf8(bytes, cp <= 0x10ffff ? String.fromCodePoint(cp) : "\uFFFD");
-    } else if (esc[0]! >= "0" && esc[0]! <= "7") bytes.push(Number.parseInt(esc, 8) & 0xff);
-    else if (esc[0] === "c") bytes.push(esc.charCodeAt(1) & 0x1f);
-    else pushUtf8(bytes, `\\${esc}`);
-    cursor = i + m[0].length;
-  }
-  if (cursor < raw.length) pushUtf8(bytes, raw.slice(cursor));
-  const nulIndex = bytes.indexOf(0);
-  return dec.decode(Uint8Array.from(nulIndex >= 0 ? bytes.slice(0, nulIndex) : bytes));
+function parseEmbeddedFragment(
+  fragment: string,
+  allowProcessSubstitution: boolean,
+  context: WalkContext,
+): void {
+  if (context.depth >= MAX_NESTED_DEPTH)
+    return recordSyntaxError(context, "Exceeded maximum nested shell parsing depth");
+  let delimiter = "__REPO_KIT_EMBED__";
+  while (!allowProcessSubstitution && fragment.includes(delimiter)) delimiter += "X";
+  const wrappedSource = allowProcessSubstitution
+    ? `: ${fragment}\n`
+    : `cat <<${delimiter}\n${fragment}\n${delimiter}\n`;
+  const parsedRoot = parseWithShfmt(wrappedSource, context.binaryPath);
+  if (typeof parsedRoot === "string") return recordSyntaxError(context, parsedRoot);
+  const nestedContext: WalkContext = { ...context, depth: context.depth + 1 };
+  const firstStatement = collectNodes(parsedRoot.Stmts)[0];
+  const targetWords = allowProcessSubstitution
+    ? firstStatement && isRecord(firstStatement.Cmd)
+      ? collectNodes(firstStatement.Cmd.Args).slice(1)
+      : []
+    : [collectNodes(firstStatement?.Redirs)[0]?.Hdoc].filter(isRecord);
+  for (const word of targetWords)
+    walkWordParts(collectNodes(word.Parts), nestedContext, PLAIN_WORD_FLAGS, callbacks);
 }
 
-function scanLit(raw: string, dbl: boolean, acc: WordAcc): void {
-  if (!dbl && !acc.value && /^~(?:$|\/|:)/.test(raw)) acc.dynamic = true;
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i]!;
-    const next = raw[i + 1];
-    if (ch === "\\" && next && (!dbl || '\\"$`'.includes(next))) {
-      acc.value += next;
-      acc.escaped = true;
-      i += 1;
-      continue;
-    }
-    if (!dbl && "*?[".includes(ch)) acc.dynamic = true;
-    acc.value += ch;
-  }
-  if (!dbl && BRACE_RE.test(raw.replace(/\\./g, ""))) acc.dynamic = true;
+const isStdinRedirect = (redirection: SyntaxNode): boolean => {
+  const fileDescriptor = literalValue(redirection.N);
+  return fileDescriptor !== undefined
+    ? /^0+$/.test(fileDescriptor)
+    : STDIN_OPERATORS.has(asString(redirection.Op) ?? "");
+};
+
+function walkSubshellStatements(statements: readonly SyntaxNode[], context: WalkContext): void {
+  context.events.push({ kind: "subshellEnter" });
+  walkStatementList(statements, context);
+  context.events.push({ kind: "subshellExit" });
 }
 
-function parseEmbedded(fragment: string, procSubst: boolean, ctx: WalkCtx): void {
-  if (ctx.depth >= 16) return err(ctx, "Exceeded maximum nested shell parsing depth");
-  let delim = "__REPO_KIT_EMBED__";
-  while (!procSubst && fragment.includes(delim)) delim += "X";
-  const ast = parseShfmt(
-    procSubst ? `: ${fragment}\n` : `cat <<${delim}\n${fragment}\n${delim}\n`,
-    ctx.binaryPath,
-  );
-  if (typeof ast === "string") return err(ctx, ast);
-  const sub: WalkCtx = { ...ctx, depth: ctx.depth + 1 };
-  const first = nodes(ast.Stmts)[0];
-  if (procSubst) {
-    for (const a of first && isObj(first.Cmd) ? nodes(first.Cmd.Args).slice(1) : [])
-      walkParts(nodes(a.Parts), sub, PLAIN);
-  } else {
-    const hdoc = nodes(first?.Redirs)[0]?.Hdoc;
-    if (isObj(hdoc)) walkParts(nodes(hdoc.Parts), sub, PLAIN);
+function walkExpression(
+  expression: SyntaxNode,
+  context: WalkContext,
+  kind: "Arithm" | "Test",
+): void {
+  const expressionType = asString(expression.Type);
+  if (expressionType === "Word") {
+    return walkWordParts(
+      collectNodes(expression.Parts),
+      context,
+      kind === "Arithm" ? ARITHMETIC_WORD_FLAGS : PLAIN_WORD_FLAGS,
+      callbacks,
+    );
   }
-}
-
-function continuationSubsts(parts: readonly AstNode[]): string[] {
-  const out: string[] = [];
-  for (let i = 0; i + 1 < parts.length; i += 1) {
-    if (parts[i]!.Type !== "Lit" || parts[i + 1]!.Type !== "Lit") continue;
-    const next = str(parts[i + 1]!.Value) ?? "";
-    if (!DOLLAR_END_RE.test(str(parts[i]!.Value) ?? "") || !/^[({]/.test(next)) continue;
-    let merged = `$${next}`;
-    for (let j = i + 2; j < parts.length && parts[j]?.Type === "Lit"; j += 1)
-      merged += str(parts[j]!.Value) ?? "";
-    out.push(merged);
-  }
-  return out;
-}
-
-function walkParts(parts: readonly AstNode[], ctx: WalkCtx, f: WordFlags, acc?: WordAcc): void {
-  for (const frag of continuationSubsts(parts)) {
-    if (acc) acc.dynamic = true;
-    parseEmbedded(frag, false, ctx);
-  }
-  for (const p of parts) {
-    const t = str(p.Type);
-    if (t === "Lit") {
-      const raw = str(p.Value) ?? "";
-      if (acc) scanLit(raw, f.dbl, acc);
-      if (f.param && !f.dbl && PROC_RE.test(raw)) parseEmbedded(raw, true, ctx);
-    } else if (t === "SglQuoted") {
-      const s = p.Dollar === true ? decodeAnsiC(str(p.Value) ?? "") : (str(p.Value) ?? "");
-      if (acc) acc.value += s;
-      if ((f.arith || (f.dbl && f.param)) && EMBED_RE.test(s)) parseEmbedded(s, false, ctx);
-    } else if (t === "DblQuoted") walkParts(nodes(p.Parts), ctx, { ...f, dbl: true }, acc);
-    else if (t === "CmdSubst" || t === "ProcSubst") {
-      if (acc) acc.dynamic = true;
-      walkSubshell(nodes(p.Stmts), ctx);
-    } else if (t === "ParamExp") {
-      if (acc) acc.dynamic = true;
-      const pf: WordFlags = { arith: false, dbl: f.dbl, param: true };
-      if (isObj(p.Index)) walkExpr(p.Index, ctx, "Arithm");
-      if (isObj(p.Slice)) {
-        for (const expr of [p.Slice.Offset, p.Slice.Length]) {
-          if (isObj(expr)) walkExpr(expr, ctx, "Arithm");
-        }
-      }
-      const sub = [p.Repl, p.Exp].filter(isObj).flatMap((o) => [o.Orig, o.With, o.Word]);
-      for (const w of sub) if (isObj(w)) walkParts(nodes(w.Parts), ctx, pf);
-    } else if (t === "ArithmExp") {
-      if (acc) acc.dynamic = true;
-      if (isObj(p.X)) walkExpr(p.X, ctx, "Arithm");
-    } else if (t === "ExtGlob") {
-      if (acc) acc.dynamic = true;
-      const pat = lit(p.Pattern) ?? "";
-      if (EMBED_RE.test(pat)) parseEmbedded(pat, false, ctx);
-    } else if (t === "BraceExp") {
-      if (acc) acc.dynamic = true;
-      for (const el of nodes(p.Elems)) walkParts(nodes(el.Parts), ctx, f);
-    } else err(ctx, `Unsupported shfmt word part type: ${t ?? "unknown"}`);
-  }
-}
-
-function readWord(word: AstNode, ctx: WalkCtx, deferred: ShellEvent[]): ShellToken {
-  const parts = nodes(word.Parts);
-  const only = parts.length === 1 ? parts[0]?.Type : undefined;
-  const quoted = only === "SglQuoted" ? "single" : only === "DblQuoted" ? "double" : "none";
-  const acc: WordAcc = {
-    value: "",
-    dynamic: false,
-    escaped:
-      parts.length > 1 && parts.some((p) => p.Type === "SglQuoted" || p.Type === "DblQuoted"),
-  };
-  walkParts(parts, { ...ctx, events: deferred }, PLAIN, acc);
-  return {
-    value: acc.value,
-    quoted,
-    hadDynamicExpansion: acc.dynamic,
-    ...(acc.escaped ? { hadEscape: true } : {}),
-  };
-}
-
-function walkExpr(expr: AstNode, ctx: WalkCtx, kind: "Arithm" | "Test"): void {
-  const t = str(expr.Type);
-  if (t === "Word") return walkParts(nodes(expr.Parts), ctx, kind === "Arithm" ? ARITH : PLAIN);
-  if (t === `Binary${kind}` || t === `Unary${kind}` || t === `Paren${kind}`) {
-    if (isObj(expr.X)) walkExpr(expr.X, ctx, kind);
-    if (t === `Binary${kind}` && isObj(expr.Y)) walkExpr(expr.Y, ctx, kind);
+  if (
+    expressionType === `Binary${kind}` ||
+    expressionType === `Unary${kind}` ||
+    expressionType === `Paren${kind}`
+  ) {
+    if (isRecord(expression.X)) walkExpression(expression.X, context, kind);
+    if (expressionType === `Binary${kind}` && isRecord(expression.Y))
+      walkExpression(expression.Y, context, kind);
     return;
   }
-  err(ctx, `Unsupported shfmt ${kind.toLowerCase()} node type: ${t ?? "unknown"}`);
+  recordSyntaxError(
+    context,
+    `Unsupported shfmt ${kind.toLowerCase()} node type: ${expressionType ?? "unknown"}`,
+  );
 }
 
-function readAssign(a: AstNode, ctx: WalkCtx, deferred: ShellEvent[]): ShellToken {
-  const sub: WalkCtx = { ...ctx, events: deferred };
-  if (isObj(a.Index)) walkExpr(a.Index, sub, "Arithm");
-  const name = lit(a.Name);
-  if (!name) return isObj(a.Value) ? readWord(a.Value, ctx, deferred) : bare("");
-  if (a.Naked === true) return bare(name);
-  const op = a.Append === true ? "+=" : "=";
-  if (isObj(a.Array)) {
-    let dynamic = false;
-    for (const el of nodes(a.Array.Elems)) {
-      if (isObj(el.Index)) walkExpr(el.Index, sub, "Arithm");
-      if (isObj(el.Value) && readWord(el.Value, ctx, deferred).hadDynamicExpansion) dynamic = true;
+const callbacks: WordWalkCallbacks = {
+  parseEmbedded: parseEmbeddedFragment,
+  walkSubshell: walkSubshellStatements,
+  walkExpression,
+};
+
+function readWord(
+  word: SyntaxNode,
+  context: WalkContext,
+  deferredEvents: ShellEvent[],
+  flags: WordFlags = PLAIN_WORD_FLAGS,
+): ShellToken {
+  const parts = collectNodes(word.Parts);
+  const singlePartType = parts.length === 1 ? parts[0]?.Type : undefined;
+  const quoted =
+    singlePartType === "SglQuoted" ? "single" : singlePartType === "DblQuoted" ? "double" : "none";
+  const accumulator: WordAccumulator = {
+    value: "",
+    hadDynamicExpansion: false,
+    hadEscape:
+      parts.length > 1 &&
+      parts.some((part) => part.Type === "SglQuoted" || part.Type === "DblQuoted"),
+  };
+  walkWordParts(parts, { ...context, events: deferredEvents }, flags, callbacks, accumulator);
+  return {
+    value: accumulator.value,
+    quoted,
+    hadDynamicExpansion: accumulator.hadDynamicExpansion,
+    ...(accumulator.hadEscape ? { hadEscape: true } : {}),
+  };
+}
+
+function readAssignment(
+  assignment: SyntaxNode,
+  context: WalkContext,
+  deferredEvents: ShellEvent[],
+): ShellToken {
+  const nestedContext: WalkContext = { ...context, events: deferredEvents };
+  if (isRecord(assignment.Index)) walkExpression(assignment.Index, nestedContext, "Arithm");
+  const name = literalValue(assignment.Name);
+  if (!name)
+    return isRecord(assignment.Value)
+      ? readWord(assignment.Value, context, deferredEvents)
+      : bareToken("");
+  if (assignment.Naked === true) return bareToken(name);
+  const operator = assignment.Append === true ? "+=" : "=";
+  const readValue = (node: unknown): ShellToken =>
+    isRecord(node) ? readWord(node, context, deferredEvents, ASSIGNMENT_WORD_FLAGS) : bareToken("");
+  if (isRecord(assignment.Array)) {
+    let hadDynamicExpansion = false;
+    for (const element of collectNodes(assignment.Array.Elems)) {
+      if (isRecord(element.Index)) walkExpression(element.Index, nestedContext, "Arithm");
+      if (readValue(element.Value).hadDynamicExpansion) hadDynamicExpansion = true;
     }
     return {
-      value: `${name}${op}(...)`,
+      value: `${name}${operator}(...)`,
       quoted: "none",
-      hadDynamicExpansion: dynamic,
+      hadDynamicExpansion,
       hasBareAssignmentPrefix: true,
     };
   }
-  const v = isObj(a.Value) ? readWord(a.Value, ctx, deferred) : bare("");
+  const valueToken = readValue(assignment.Value);
   return {
-    value: `${name}${op}${v.value}`,
+    value: `${name}${operator}${valueToken.value}`,
     quoted: "none",
-    hadDynamicExpansion: v.hadDynamicExpansion,
+    hadDynamicExpansion: valueToken.hadDynamicExpansion,
     hasBareAssignmentPrefix: true,
   };
 }
 
-const isStdin = (r: AstNode): boolean =>
-  lit(r.N) !== undefined ? /^0+$/.test(lit(r.N)!) : STDIN_OPS.has(str(r.Op) ?? "");
-const walkSubshell = (stmts: readonly AstNode[], ctx: WalkCtx): void => {
-  ctx.events.push({ kind: "subshellEnter" });
-  walkStmtList(stmts, ctx);
-  ctx.events.push({ kind: "subshellExit" });
-};
-
-function collectPipe(n: AstNode, out: AstNode[]): void {
-  const c = isObj(n.Cmd) ? n.Cmd : undefined;
-  if (c?.Type === "BinaryCmd" && (c.Op === "|" || c.Op === "|&") && !nodes(n.Redirs).length) {
-    if (isObj(c.X)) collectPipe(c.X, out);
-    if (isObj(c.Y)) collectPipe(c.Y, out);
-  } else out.push(n);
+function collectPipelineStages(statement: SyntaxNode, stages: SyntaxNode[]): void {
+  const command = isRecord(statement.Cmd) ? statement.Cmd : undefined;
+  const flatten =
+    command?.Type === "BinaryCmd" &&
+    (command.Op === "|" || command.Op === "|&") &&
+    collectNodes(statement.Redirs).length === 0 &&
+    statement.Negated !== true &&
+    statement.Background !== true;
+  if (flatten) {
+    if (isRecord(command.X)) collectPipelineStages(command.X, stages);
+    if (isRecord(command.Y)) collectPipelineStages(command.Y, stages);
+  } else stages.push(statement);
 }
 
-function walkBinary(cmd: AstNode, ctx: WalkCtx): void {
-  const op = str(cmd.Op);
-  if (op === "&&" || op === "||") {
-    if (isObj(cmd.X)) walkStmt(cmd.X, ctx);
-    ctx.events.push({ kind: "operator", operator: op });
-    if (isObj(cmd.Y)) walkStmt(cmd.Y, ctx);
+function walkBinaryCommand(command: SyntaxNode, context: WalkContext): void {
+  const operator = asString(command.Op);
+  if (operator === "&&" || operator === "||") {
+    if (isRecord(command.X)) walkStatement(command.X, context);
+    context.events.push({ kind: "operator", operator });
+    if (isRecord(command.Y)) walkStatement(command.Y, context);
     return;
   }
-  if (op !== "|" && op !== "|&")
-    return err(ctx, `Unsupported shfmt binary operator: ${op ?? "unknown"}`);
-  const stages: AstNode[] = [];
-  if (isObj(cmd.X)) collectPipe(cmd.X, stages);
-  if (isObj(cmd.Y)) collectPipe(cmd.Y, stages);
-  stages.forEach((s, i) => {
-    if (i > 0) ctx.events.push({ kind: "operator", operator: "|" });
-    walkSubshell([s], ctx);
+  if (operator !== "|" && operator !== "|&")
+    return recordSyntaxError(
+      context,
+      `Unsupported shfmt binary operator: ${operator ?? "unknown"}`,
+    );
+  const stages: SyntaxNode[] = [];
+  if (isRecord(command.X)) collectPipelineStages(command.X, stages);
+  if (isRecord(command.Y)) collectPipelineStages(command.Y, stages);
+  stages.forEach((stage, index) => {
+    if (index > 0) context.events.push({ kind: "operator", operator: "|" });
+    walkSubshellStatements([stage], context);
   });
 }
 
-function walkIf(n: AstNode, ctx: WalkCtx): void {
-  const cond = nodes(n.Cond);
-  if (cond.length) {
-    walkStmtList(cond, ctx);
-    ctx.events.push({ kind: "operator", operator: ";" });
+function walkIfClause(node: SyntaxNode, context: WalkContext): void {
+  const conditions = collectNodes(node.Cond);
+  if (conditions.length > 0) {
+    walkStatementList(conditions, context);
+    context.events.push({ kind: "operator", operator: ";" });
   }
-  walkStmtList(nodes(n.Then), ctx);
-  if (isObj(n.Else)) {
-    ctx.events.push({ kind: "operator", operator: ";" });
-    walkIf(n.Else, ctx);
+  walkStatementList(collectNodes(node.Then), context);
+  if (isRecord(node.Else)) {
+    context.events.push({ kind: "operator", operator: ";" });
+    walkIfClause(node.Else, context);
   }
 }
 
-function walkCompound(cmd: AstNode, type: string, ctx: WalkCtx): void {
-  if (type === "Subshell") return walkSubshell(nodes(cmd.Stmts), ctx);
-  if (type === "Block") return walkStmtList(nodes(cmd.Stmts), ctx);
-  if (type === "BinaryCmd") return walkBinary(cmd, ctx);
-  if (type === "IfClause") return walkIf(cmd, ctx);
-  if (type === "WhileClause") {
-    walkStmtList(nodes(cmd.Cond), ctx);
-    ctx.events.push({ kind: "operator", operator: ";" });
-    return walkStmtList(nodes(cmd.Do), ctx);
+function walkPlainWord(word: unknown, context: WalkContext): void {
+  if (isRecord(word)) walkWordParts(collectNodes(word.Parts), context, PLAIN_WORD_FLAGS, callbacks);
+}
+
+function walkCompoundCommand(command: SyntaxNode, commandType: string, context: WalkContext): void {
+  if (commandType === "Subshell")
+    return walkSubshellStatements(collectNodes(command.Stmts), context);
+  if (commandType === "Block") return walkStatementList(collectNodes(command.Stmts), context);
+  if (commandType === "BinaryCmd") return walkBinaryCommand(command, context);
+  if (commandType === "IfClause") return walkIfClause(command, context);
+  if (commandType === "WhileClause") {
+    walkStatementList(collectNodes(command.Cond), context);
+    context.events.push({ kind: "operator", operator: ";" });
+    return walkStatementList(collectNodes(command.Do), context);
   }
-  if (type === "ForClause") {
-    const loop = isObj(cmd.Loop) ? cmd.Loop : undefined;
-    const lt = loop ? str(loop.Type) : undefined;
-    if (lt === "WordIter") {
-      for (const w of nodes(loop!.Items)) walkParts(nodes(w.Parts), ctx, PLAIN);
-    } else if (lt === "CStyleLoop") {
-      for (const p of [loop!.Init, loop!.Cond, loop!.Post]) {
-        if (isObj(p)) walkExpr(p, ctx, "Arithm");
-      }
-    } else if (loop) {
-      err(ctx, `Unsupported shfmt loop type: ${lt ?? "unknown"}`);
-    }
-    return walkStmtList(nodes(cmd.Do), ctx);
+  if (commandType === "ForClause") {
+    const loop = isRecord(command.Loop) ? command.Loop : undefined;
+    const loopType = loop ? asString(loop.Type) : undefined;
+    if (loopType === "WordIter")
+      collectNodes(loop!.Items).forEach((word) => walkPlainWord(word, context));
+    else if (loopType === "CStyleLoop")
+      [loop!.Init, loop!.Cond, loop!.Post].forEach(
+        (expression) => isRecord(expression) && walkExpression(expression, context, "Arithm"),
+      );
+    else if (loop)
+      recordSyntaxError(context, `Unsupported shfmt loop type: ${loopType ?? "unknown"}`);
+    return walkStatementList(collectNodes(command.Do), context);
   }
-  if (type === "CaseClause") {
-    if (isObj(cmd.Word)) walkParts(nodes(cmd.Word.Parts), ctx, PLAIN);
-    for (const item of nodes(cmd.Items)) {
-      for (const p of nodes(item.Patterns)) walkParts(nodes(p.Parts), ctx, PLAIN);
-      walkStmtList(nodes(item.Stmts), ctx);
+  if (commandType === "CaseClause") {
+    walkPlainWord(command.Word, context);
+    for (const item of collectNodes(command.Items)) {
+      collectNodes(item.Patterns).forEach((pattern) => walkPlainWord(pattern, context));
+      walkStatementList(collectNodes(item.Stmts), context);
     }
     return;
   }
-  if (type === "TestClause" || type === "ArithmCmd")
-    return isObj(cmd.X)
-      ? walkExpr(cmd.X, ctx, type === "TestClause" ? "Test" : "Arithm")
-      : undefined;
-  if (type === "LetClause") {
-    for (const e of nodes(cmd.Exprs)) walkExpr(e, ctx, "Arithm");
-    return;
-  }
-  if (type === "TimeClause") return isObj(cmd.Stmt) ? walkStmt(cmd.Stmt, ctx) : undefined;
-  if (type === "CoprocClause") {
-    if (isObj(cmd.Name)) walkParts(nodes(cmd.Name.Parts), ctx, PLAIN);
-    return isObj(cmd.Stmt) ? walkSubshell([cmd.Stmt], ctx) : undefined;
-  }
-  if (type === "FuncDecl") {
-    ctx.events.push(
+  if (commandType === "TestClause" || commandType === "ArithmCmd") {
+    if (isRecord(command.X))
+      walkExpression(command.X, context, commandType === "TestClause" ? "Test" : "Arithm");
+  } else if (commandType === "LetClause")
+    collectNodes(command.Exprs).forEach((expression) =>
+      walkExpression(expression, context, "Arithm"),
+    );
+  else if (commandType === "TimeClause")
+    isRecord(command.Stmt) && walkStatement(command.Stmt, context);
+  else if (commandType === "CoprocClause") {
+    walkPlainWord(command.Name, context);
+    if (isRecord(command.Stmt)) walkSubshellStatements([command.Stmt], context);
+  } else if (commandType === "FuncDecl") {
+    context.events.push(
       {
         kind: "segment",
-        tokens: [bare("function"), bare(lit(cmd.Name) ?? "")],
+        tokens: [bareToken("function"), bareToken(literalValue(command.Name) ?? "")],
         stdinRedirect: false,
       },
       { kind: "operator", operator: ";" },
     );
-    return isObj(cmd.Body) ? walkStmt(cmd.Body, ctx) : undefined;
-  }
-  err(ctx, `Unsupported shfmt command type: ${type}`);
+    if (isRecord(command.Body)) walkStatement(command.Body, context);
+  } else recordSyntaxError(context, `Unsupported shfmt command type: ${commandType}`);
 }
 
-function walkStmt(stmt: AstNode, ctx: WalkCtx): void {
-  const redirs = nodes(stmt.Redirs);
-  const stdinRedirect = redirs.some(isStdin);
-  const cmd = isObj(stmt.Cmd) ? stmt.Cmd : undefined;
-  if (stmt.Background === true) ctx.events.push({ kind: "subshellEnter" });
-  const type = cmd ? (str(cmd.Type) ?? "unknown") : "";
-  if (type === "CallExpr" || type === "DeclClause") {
-    const isDecl = type === "DeclClause";
-    const tokens: ShellToken[] = stmt.Negated === true ? [bare("!")] : [];
-    const deferred: ShellEvent[] = [];
-    if (isDecl && lit(cmd!.Variant)) tokens.push(bare(lit(cmd!.Variant)!));
-    else for (const a of nodes(cmd!.Assigns)) tokens.push(readAssign(a, ctx, deferred));
-    for (const a of nodes(cmd!.Args))
-      tokens.push(isDecl ? readAssign(a, ctx, deferred) : readWord(a, ctx, deferred));
-    if (isDecl || tokens.length || stdinRedirect)
-      ctx.events.push({ kind: "segment", tokens, stdinRedirect });
-    ctx.events.push(...deferred);
+function walkStatement(statement: SyntaxNode, context: WalkContext): void {
+  const redirections = collectNodes(statement.Redirs);
+  const stdinRedirect = redirections.some(isStdinRedirect);
+  const command = isRecord(statement.Cmd) ? statement.Cmd : undefined;
+  if (statement.Background === true) context.events.push({ kind: "subshellEnter" });
+  const commandType = command ? (asString(command.Type) ?? "unknown") : "";
+  if (commandType === "CallExpr" || commandType === "DeclClause") {
+    const isDeclaration = commandType === "DeclClause";
+    const tokens: ShellToken[] = statement.Negated === true ? [bareToken("!")] : [];
+    const deferredEvents: ShellEvent[] = [];
+    const variant = literalValue(command!.Variant);
+    if (isDeclaration) {
+      if (variant) tokens.push(bareToken(variant));
+    } else
+      collectNodes(command!.Assigns).forEach((assignment) =>
+        tokens.push(readAssignment(assignment, context, deferredEvents)),
+      );
+    collectNodes(command!.Args).forEach((commandArgument) =>
+      tokens.push(
+        isDeclaration
+          ? readAssignment(commandArgument, context, deferredEvents)
+          : readWord(commandArgument, context, deferredEvents),
+      ),
+    );
+    if (isDeclaration || tokens.length > 0 || stdinRedirect)
+      context.events.push({ kind: "segment", tokens, stdinRedirect });
+    context.events.push(...deferredEvents);
   } else {
-    if (cmd && stmt.Negated === true)
-      ctx.events.push({ kind: "segment", tokens: [bare("!")], stdinRedirect: false });
-    if (cmd) walkCompound(cmd, type, ctx);
-    if (stdinRedirect) ctx.events.push({ kind: "segment", tokens: [], stdinRedirect: true });
+    if (command && statement.Negated === true)
+      context.events.push({ kind: "segment", tokens: [bareToken("!")], stdinRedirect: false });
+    if (command) walkCompoundCommand(command, commandType, context);
+    if (stdinRedirect) context.events.push({ kind: "segment", tokens: [], stdinRedirect: true });
   }
-  for (const w of redirs.flatMap((r) => [r.Word, r.Hdoc].filter(isObj)))
-    walkParts(nodes(w.Parts), ctx, PLAIN);
-  if (stmt.Background === true) ctx.events.push({ kind: "subshellExit" });
+  redirections.forEach((redirection) => {
+    walkPlainWord(redirection.Word, context);
+    walkPlainWord(redirection.Hdoc, context);
+  });
+  if (statement.Background === true) context.events.push({ kind: "subshellExit" });
 }
 
-const walkStmtList = (stmts: readonly AstNode[], ctx: WalkCtx): void => {
-  stmts.forEach((s, i) => {
-    if (i > 0) ctx.events.push({ kind: "operator", operator: ";" });
-    walkStmt(s, ctx);
+function walkStatementList(statements: readonly SyntaxNode[], context: WalkContext): void {
+  statements.forEach((statement, index) => {
+    if (index > 0) context.events.push({ kind: "operator", operator: ";" });
+    walkStatement(statement, context);
   });
-};
+}
 
 export function tokenizeShellEvents(source: string, options?: TokenizeShellOptions): ShellEvent[] {
-  let bin: { path: string; key: string | null };
+  let resolvedBinary: { readonly path: string; readonly cacheKey: string | null };
   try {
-    bin = resolveBinary(options);
-  } catch (e: unknown) {
+    resolvedBinary = resolveShfmtBinary(options);
+  } catch (error: unknown) {
     return [
       {
         kind: "syntaxError",
-        message: sanitize(
-          e instanceof Error ? e.message : String(e),
+        message: sanitizeErrorMessage(
+          error instanceof Error ? error.message : String(error),
           "Unable to locate shfmt binary",
         ),
       },
     ];
   }
-  const ast = parseShfmt(source, bin.path);
-  if (typeof ast === "string") {
-    if (bin.key) binCache.delete(bin.key);
-    return [{ kind: "syntaxError", message: ast }];
+  const parsedRoot = parseWithShfmt(source, resolvedBinary.path);
+  if (typeof parsedRoot === "string") {
+    if (resolvedBinary.cacheKey) binaryCache.delete(resolvedBinary.cacheKey);
+    return [{ kind: "syntaxError", message: parsedRoot }];
   }
-  const ctx: WalkCtx = { events: [], binaryPath: bin.path, depth: 0 };
-  walkStmtList(nodes(ast.Stmts), ctx);
-  return ctx.events;
+  const context: WalkContext = { events: [], binaryPath: resolvedBinary.path, depth: 0 };
+  walkStatementList(collectNodes(parsedRoot.Stmts), context);
+  return context.events;
 }
