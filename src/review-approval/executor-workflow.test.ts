@@ -8,6 +8,7 @@ import {
   checkManifestFile,
   extractNodeScriptInvocations,
   extractScriptDelegations,
+  extractScriptFileReferences,
   validateShellCommand,
 } from "./executor-commands.ts";
 import {
@@ -46,11 +47,12 @@ function writeTextFile(canonicalRoot: string, relativePath: string, content = ""
 }
 
 describe("shell command delegation and Node invocation parsing", () => {
-  it("extracts node --run=, line continuations, and package manager run scripts", () => {
+  it("extracts node --run=, line continuations, and package manager run scripts with options", () => {
     const command = [
       "node --no-warnings --run=check:preflight",
       'node \\\n  --no-warnings \\\n  --run "check:docs" && ./scripts/pnpm.sh run build',
-      'pnpm run "lint:all"',
+      'npm run --if-present --workspace packages/core "lint:all"',
+      'pnpm run --silent "check:docs"',
       "node tools/cli.ts --run not-a-delegation",
     ].join("\n");
     assert.deepEqual(extractScriptDelegations(command), [
@@ -58,7 +60,13 @@ describe("shell command delegation and Node invocation parsing", () => {
       "check:docs",
       "build",
       "lint:all",
+      "check:docs",
     ]);
+  });
+
+  it("ignores shell comments when extracting script references", () => {
+    const command = "# tools/removed.ts\necho done # tools/also-removed.ts\nnode tools/active.ts\n";
+    assert.deepEqual(extractScriptFileReferences(command), ["tools/active.ts"]);
   });
 
   it("extracts direct Node script invocations and loader targets without inline code", () => {
@@ -143,6 +151,29 @@ describe("manifest and working-directory script validation", () => {
       assert.ok(
         problems.some((item) => item.includes('non-frozen manifest "packages/app/package.json"')),
       );
+    });
+  });
+
+  it("tracks cd directory changes and ignores commented paths in validateShellCommand", () => {
+    withTempRepository((root) => {
+      const config = createConfig({
+        prefixes: [".github/", "tools/"],
+        frozenPackageJsonScripts: ["check:preflight"],
+      });
+      writeTextFile(root, "tools/check.ts", "export const ok = true;\n");
+      const problems: string[] = [];
+      const entrypoints = new Set<string>();
+      validateShellCommand(
+        "# tools/removed.ts\ncd tools && node check.ts\n",
+        root,
+        root,
+        "Step",
+        config,
+        entrypoints,
+        problems,
+      );
+      assert.deepEqual(problems, []);
+      assert.ok(entrypoints.has("tools/check.ts"));
     });
   });
 });

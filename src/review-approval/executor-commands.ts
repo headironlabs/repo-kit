@@ -9,12 +9,13 @@ import {
 import {
   SOURCE_FILE_PATTERN,
   toPosixRelative,
+  verifyCanonicalFrozenDirectory,
   verifyCanonicalFrozenFile,
   verifyCanonicalRegularFile,
 } from "./executor-validator.ts";
 
 const SCRIPT_FILE_TOKEN_PATTERN =
-  /(?:^|[\s"'`=;&|()])((?:\.\.?\/)?[A-Za-z0-9._/-]+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|sh|bash|zsh|py|rb))(?=$|[\s"'`=;&|()])/g;
+  /^(?:\.\.?\/)?[A-Za-z0-9._/-]+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|sh|bash|zsh|py|rb)$/;
 const ASSIGNMENT_PREFIX_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const PACKAGE_MANAGER_NAMES = new Set(["npm", "pnpm", "pnpm.sh", "yarn", "bun"]);
 const COMMAND_WRAPPERS = new Set(["env", "exec", "command", "time"]);
@@ -41,6 +42,20 @@ const NODE_VALUE_FLAGS = new Set([
   "--inspect-port",
 ]);
 const NODE_INLINE_CODE_FLAGS = new Set(["--eval", "-e", "--print", "-p"]);
+const RUN_VALUE_FLAGS = new Set([
+  "-C",
+  "--dir",
+  "--prefix",
+  "-F",
+  "--filter",
+  "-w",
+  "--workspace",
+  "--config",
+  "--loglevel",
+  "--script-shell",
+  "--cwd",
+  "--mode",
+]);
 const UNSAFE_DYNAMIC_PATTERN = /[$*?[\]]/;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -156,24 +171,75 @@ function parseNodeSegment(segment: readonly string[]): {
   return { delegation: null, invocations };
 }
 
+function parsePackageManagerSegment(segment: readonly string[]): string | null {
+  let runIndex = -1;
+  for (let index = 1; index < segment.length; index += 1) {
+    const token = segment[index]!;
+    if (token === "--") return null;
+    if (token === "run" || token === "run-script") {
+      runIndex = index + 1;
+      break;
+    }
+    if (RUN_VALUE_FLAGS.has(token)) index += 1;
+    else if (!token.startsWith("-")) return null;
+  }
+  if (runIndex === -1) return null;
+  let afterDoubleDash = false;
+  for (let index = runIndex; index < segment.length; index += 1) {
+    const token = segment[index]!;
+    if (!afterDoubleDash && token === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && token.startsWith("-")) {
+      if (RUN_VALUE_FLAGS.has(token)) index += 1;
+      continue;
+    }
+    return token;
+  }
+  return "";
+}
+
+function extractSegmentDelegation(segment: readonly string[]): string | null {
+  const executable = segment[0] ?? "";
+  const baseName = executable.slice(executable.lastIndexOf("/") + 1);
+  if (baseName === "node") return parseNodeSegment(segment).delegation;
+  if (PACKAGE_MANAGER_NAMES.has(baseName)) return parsePackageManagerSegment(segment);
+  return null;
+}
+
+function extractSegmentNodeInvocations(segment: readonly string[]): string[] {
+  const executable = segment[0] ?? "";
+  if (executable === "node" || executable.endsWith("/node")) {
+    return parseNodeSegment(segment).invocations;
+  }
+  return [];
+}
+
+function extractSegmentScriptReferences(segment: readonly string[]): string[] {
+  const references: string[] = [];
+  for (const token of segment) {
+    const candidates = token.includes("=") ? token.split("=") : [token];
+    for (const part of candidates) {
+      if (
+        part &&
+        !part.includes("://") &&
+        !part.startsWith("/") &&
+        !part.includes("$") &&
+        SCRIPT_FILE_TOKEN_PATTERN.test(part)
+      ) {
+        references.push(path.posix.normalize(part));
+      }
+    }
+  }
+  return references;
+}
+
 export function extractScriptDelegations(command: string): string[] {
   const scripts: string[] = [];
   for (const rawSegment of tokenizeShellSegments(command)) {
-    const segment = stripCommandWrappers(rawSegment);
-    const executable = segment[0] ?? "";
-    const baseName = executable.slice(executable.lastIndexOf("/") + 1);
-    if (baseName === "node") {
-      const { delegation } = parseNodeSegment(segment);
-      if (delegation !== null) scripts.push(delegation);
-    } else if (PACKAGE_MANAGER_NAMES.has(baseName)) {
-      for (let index = 1; index < segment.length; index += 1) {
-        if (segment[index] === "run") {
-          scripts.push(segment[index + 1] ?? "");
-          break;
-        }
-        if (!segment[index]!.startsWith("-")) break;
-      }
-    }
+    const delegation = extractSegmentDelegation(stripCommandWrappers(rawSegment));
+    if (delegation !== null) scripts.push(delegation);
   }
   return scripts;
 }
@@ -181,27 +247,32 @@ export function extractScriptDelegations(command: string): string[] {
 export function extractNodeScriptInvocations(command: string): string[] {
   const invocations: string[] = [];
   for (const rawSegment of tokenizeShellSegments(command)) {
-    const segment = stripCommandWrappers(rawSegment);
-    if (
-      (segment[0] ?? "").endsWith("node") &&
-      (segment[0] === "node" || segment[0]!.endsWith("/node"))
-    ) {
-      invocations.push(...parseNodeSegment(segment).invocations);
-    }
+    invocations.push(...extractSegmentNodeInvocations(stripCommandWrappers(rawSegment)));
   }
   return invocations;
 }
 
 export function extractScriptFileReferences(command: string): string[] {
-  const normalized = command.replace(/\\\r?\n/g, " ");
   const references: string[] = [];
-  for (const match of normalized.matchAll(SCRIPT_FILE_TOKEN_PATTERN)) {
-    const token = match[1]!;
-    if (!token.includes("://") && !token.startsWith("/") && !token.includes("$")) {
-      references.push(path.posix.normalize(token));
-    }
+  for (const rawSegment of tokenizeShellSegments(command)) {
+    references.push(...extractSegmentScriptReferences(rawSegment));
   }
   return references;
+}
+
+function resolveCdTarget(
+  segment: readonly string[],
+  canonicalRoot: string,
+  currentDirectory: string,
+  label: string,
+  problems: string[],
+): string | null {
+  const target = segment[1] === "--" ? segment[2] : segment[1];
+  if (!target || target === "-" || target.startsWith("-") || target.includes("$")) {
+    problems.push(`${label} uses dynamic or unsupported cd target`);
+    return null;
+  }
+  return verifyCanonicalFrozenDirectory(canonicalRoot, currentDirectory, target, label, problems);
 }
 
 export function validateShellCommand(
@@ -213,32 +284,16 @@ export function validateShellCommand(
   explicitEntrypoints: Set<string>,
   problems: string[],
 ): void {
-  const relativeDirectory = toPosixRelative(canonicalRoot, workingDirectory);
-  for (const scriptName of extractScriptDelegations(command)) {
-    if (!scriptName || scriptName.includes("$")) {
-      problems.push(`${label} invokes a dynamic or unparseable package script`);
-      continue;
-    }
-    if (relativeDirectory && relativeDirectory !== ".") {
-      const subManifest = `${relativeDirectory}/package.json`;
-      if (!config.frozenWorkspaceManifests?.includes(subManifest)) {
-        problems.push(
-          `${label} runs script "${scriptName}" in non-frozen manifest "${subManifest}"`,
-        );
-      }
-    }
-    if (!config.frozenPackageJsonScripts.includes(scriptName)) {
-      problems.push(`${label} runs non-frozen script "${scriptName}"`);
-    }
-  }
+  let currentDirectory = workingDirectory;
   const checked = new Set<string>();
   const verifyRef = (reference: string, requireSourceExtension: boolean): void => {
+    const relativeDirectory = toPosixRelative(canonicalRoot, currentDirectory);
     const key = path.posix.normalize(path.posix.join(relativeDirectory || ".", reference));
     if (checked.has(key)) return;
     checked.add(key);
     const verified = verifyCanonicalFrozenFile(
       canonicalRoot,
-      workingDirectory,
+      currentDirectory,
       reference,
       label,
       config,
@@ -252,8 +307,41 @@ export function validateShellCommand(
       explicitEntrypoints.add(toPosixRelative(canonicalRoot, verified));
     }
   };
-  for (const invocation of extractNodeScriptInvocations(command)) verifyRef(invocation, false);
-  for (const reference of extractScriptFileReferences(command)) verifyRef(reference, true);
+  for (const rawSegment of tokenizeShellSegments(command)) {
+    const segment = stripCommandWrappers(rawSegment);
+    if (segment[0] === "cd") {
+      const nextDirectory = resolveCdTarget(
+        segment,
+        canonicalRoot,
+        currentDirectory,
+        label,
+        problems,
+      );
+      if (nextDirectory) currentDirectory = nextDirectory;
+      continue;
+    }
+    const delegation = extractSegmentDelegation(segment);
+    if (delegation !== null) {
+      if (!delegation || delegation.includes("$")) {
+        problems.push(`${label} invokes a dynamic or unparseable package script`);
+      } else {
+        const relativeDirectory = toPosixRelative(canonicalRoot, currentDirectory);
+        if (relativeDirectory && relativeDirectory !== ".") {
+          const subManifest = `${relativeDirectory}/package.json`;
+          if (!config.frozenWorkspaceManifests?.includes(subManifest)) {
+            problems.push(
+              `${label} runs script "${delegation}" in non-frozen manifest "${subManifest}"`,
+            );
+          }
+        }
+        if (!config.frozenPackageJsonScripts.includes(delegation)) {
+          problems.push(`${label} runs non-frozen script "${delegation}"`);
+        }
+      }
+    }
+    for (const invocation of extractSegmentNodeInvocations(segment)) verifyRef(invocation, false);
+    for (const reference of extractSegmentScriptReferences(rawSegment)) verifyRef(reference, true);
+  }
 }
 
 export function checkManifestFile(
