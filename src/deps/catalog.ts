@@ -1,5 +1,5 @@
 export type ManagedToolName =
-  "pnpm" | "gitleaks" | "actionlint" | "zizmor" | "shellcheck" | "lychee";
+  "pnpm" | "gitleaks" | "actionlint" | "zizmor" | "shellcheck" | "shfmt" | "lychee";
 export type HostTarget = "linux-x64" | "linux-arm64" | "darwin-arm64" | "darwin-x64";
 
 export type ReleaseSpec = {
@@ -11,6 +11,7 @@ export type ManagedToolSpec = {
   readonly name: ManagedToolName;
   readonly binaryName: string;
   readonly version: string;
+  readonly archiveFormat?: "tar.gz" | "raw";
   readonly versionArgs: readonly string[];
   readonly matchVersion: (output: string, expectedVersion: string) => boolean;
   readonly releases: Readonly<Record<HostTarget, ReleaseSpec>>;
@@ -167,6 +168,37 @@ export const MANAGED_TOOLS: Readonly<Record<ManagedToolName, ManagedToolSpec>> =
         "koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.darwin.x86_64.tar.gz",
         "5d7d970bb3b1f4bbc085bb832931732628969873df9e13678cd0204ab540fc65",
         "9db3d4aed426b000700145de91045c77ec277696074f83a7489709c8397d0c4b",
+      ),
+    },
+  },
+  shfmt: {
+    name: "shfmt",
+    binaryName: "shfmt",
+    version: "3.15.0",
+    archiveFormat: "raw",
+    versionArgs: ["--version"],
+    matchVersion: (output, expectedVersion) =>
+      new RegExp(`^v${esc(expectedVersion)}$`).test(output.trim()),
+    releases: {
+      "linux-x64": rel(
+        "mvdan/sh/releases/download/v3.15.0/shfmt_v3.15.0_linux_amd64",
+        "f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41",
+        "f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41",
+      ),
+      "linux-arm64": rel(
+        "mvdan/sh/releases/download/v3.15.0/shfmt_v3.15.0_linux_arm64",
+        "80d76b688845a088c186a33842ab92678de473535e8c4a52a8777d0c69bd435a",
+        "80d76b688845a088c186a33842ab92678de473535e8c4a52a8777d0c69bd435a",
+      ),
+      "darwin-arm64": rel(
+        "mvdan/sh/releases/download/v3.15.0/shfmt_v3.15.0_darwin_arm64",
+        "f47c095e05b61181986ae2043ff5025b6b7232ac194a75f519ab3f8e364653a9",
+        "f47c095e05b61181986ae2043ff5025b6b7232ac194a75f519ab3f8e364653a9",
+      ),
+      "darwin-x64": rel(
+        "mvdan/sh/releases/download/v3.15.0/shfmt_v3.15.0_darwin_amd64",
+        "443074cbeda9421d3733e33f2600f918f92a0e3386dfd012379a7c933f06e89d",
+        "443074cbeda9421d3733e33f2600f918f92a0e3386dfd012379a7c933f06e89d",
       ),
     },
   },
