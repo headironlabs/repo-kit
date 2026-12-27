@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -211,6 +212,14 @@ describe("postgres fixture configuration and validation", () => {
 
       const groupWritableExecBin = createFakeVersionBinDir(join(temp, "gexec"), "18.4");
       chmodSync(join(groupWritableExecBin, "psql"), 0o775);
+
+      const fifoBin = createFakeVersionBinDir(join(temp, "fifo"), "18.4");
+      const fifoExecPath = join(fifoBin, "psql");
+      rmSync(fifoExecPath);
+      const mkfifoResult = spawnSync("mkfifo", [fifoExecPath], { stdio: "ignore", timeout: 5_000 });
+      if (mkfifoResult.status === 0) {
+        assert.throws(() => resolvePostgresBinaries(fifoBin), /trusted regular file/);
+      }
 
       assert.throws(() => resolvePostgresBinaries("   "));
       assert.throws(() => resolvePostgresBinaries("relative/bin"));

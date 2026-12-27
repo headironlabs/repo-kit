@@ -354,7 +354,10 @@ function assertTrustedLibDir(resolvedLib: string, currentUid: number): void {
 function resolveExecutable(binDir: string, program: PostgresProgram, currentUid: number): string {
   const realPath = realpathSync(join(binDir, program));
   assertTrustedDirectoryChain(dirname(realPath), currentUid, `PostgreSQL ${program} directory`);
-  const fd = openSync(realPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  const fd = openSync(
+    realPath,
+    constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0),
+  );
   try {
     const info = fstatSync(fd);
     if (!info.isFile() || !isTrustedPosixOwnershipAndMode(info, currentUid, false)) {

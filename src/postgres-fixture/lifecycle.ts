@@ -106,7 +106,10 @@ function registerFixtureCleanup(cleanup: () => void): () => void {
 function readTrailingLog(logPath: string, secret: string): string {
   let fd: number;
   try {
-    fd = openSync(logPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    fd = openSync(
+      logPath,
+      constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0),
+    );
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
     throw error;
