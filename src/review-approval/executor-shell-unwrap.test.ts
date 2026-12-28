@@ -107,6 +107,11 @@ describe("executor-shell-unwrap assignments and declaration builtins", () => {
     assert.equal(exported?.tokens.length, 0);
     assert.equal(exported?.assignments[0]?.name, "PATH");
     assert.equal(exported?.assignments[0]?.hadDynamicExpansion, true);
+    assert.equal(exported?.assignments[0]?.pathSafeValue, "/opt/bin:$PATH");
+    assert.equal(exported?.assignments[0]?.hasNonPathDynamicExpansion, undefined);
+
+    const [unsafeExport] = unwrapSource('export PATH="$PWD:/opt/bin"');
+    assert.equal(unsafeExport?.assignments[0]?.hasNonPathDynamicExpansion, true);
 
     const [quotedExport] = unwrapSource('export "MODE=test" "PATH+=/opt/bin"');
     assert.equal(quotedExport?.unsupportedReason, null);

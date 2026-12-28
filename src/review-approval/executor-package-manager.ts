@@ -4,6 +4,7 @@ import type { ShellToken } from "./executor-shell.ts";
 export interface ParsedPackageManagerInvocation {
   readonly packageManager: string;
   readonly directoryOverride: string | null;
+  readonly directoryOverrideHadDynamicExpansion: boolean;
   readonly workspaceSelector: string | null;
   readonly delegatedScript: string | null;
   readonly delegatedScriptHadDynamicExpansion: boolean;
@@ -84,6 +85,9 @@ function readUniqueSelector(
   const parsed = readFlagValue(tokens, index, flagName);
   if ("error" in parsed) return rejectFlag(result, parsed.error);
   result[field] = parsed.token.value;
+  if (field === "directoryOverride") {
+    result.directoryOverrideHadDynamicExpansion = parsed.token.hadDynamicExpansion;
+  }
   return parsed.nextIndex;
 }
 
@@ -220,6 +224,7 @@ export function parsePackageManagerInvocation(
   const result: MutableInvocation = {
     packageManager,
     directoryOverride: null,
+    directoryOverrideHadDynamicExpansion: false,
     workspaceSelector: null,
     delegatedScript: null,
     delegatedScriptHadDynamicExpansion: false,

@@ -4,6 +4,8 @@ export interface EnvironmentAssignment {
   readonly name: string;
   readonly value: string;
   readonly hadDynamicExpansion: boolean;
+  readonly hasNonPathDynamicExpansion?: boolean;
+  readonly pathSafeValue?: string;
   readonly isAppend: boolean;
 }
 
@@ -116,10 +118,19 @@ function parseAssignment(
   if (!match) return null;
   const isAppend = mode !== "environment" && match[2] === "+=";
   const value = mode !== "environment" ? match[3]! : match[2]!;
+  const pathSafeMatch =
+    token.pathSafeValue !== undefined ? pattern.exec(token.pathSafeValue) : null;
+  const pathSafeValue = pathSafeMatch
+    ? mode !== "environment"
+      ? pathSafeMatch[3]!
+      : pathSafeMatch[2]!
+    : undefined;
   return {
     name: match[1]!,
     value,
     hadDynamicExpansion: token.hadDynamicExpansion || isAppend,
+    ...(token.hasNonPathDynamicExpansion ? { hasNonPathDynamicExpansion: true } : {}),
+    ...(pathSafeValue !== undefined && pathSafeValue !== value ? { pathSafeValue } : {}),
     isAppend,
   };
 }
