@@ -99,6 +99,14 @@ describe("executor-shell-unwrap assignments and declaration builtins", () => {
     assert.equal(quoted?.unsupportedReason, null);
     assert.deepEqual(quoted?.assignments, []);
     assert.deepEqual(tokenValues(quoted), ["FOO=1", "argument"]);
+
+    const [wrappedShell] = unwrapSource('./src/env ./src/bash -c "echo ok"');
+    assert.deepEqual(
+      wrappedShell?.consumedExecutableTokens.map((token) => token.value),
+      ["./src/env", "./src/bash"],
+    );
+    const [slashedBuiltin] = unwrapSource("./src/export FOO=1");
+    assert.deepEqual(tokenValues(slashedBuiltin), ["./src/export", "FOO=1"]);
   });
 
   it("handles export/declare/local flags and rejects slashed builtin masquerading", () => {

@@ -315,8 +315,9 @@ describe("executor-shell stdin redirects and syntax errors", () => {
       "while a; do b; done",
       "for item in 1 2; do b; done",
       "case $item in a) b;; c) d;; esac",
+      "false && { echo ok; cd tools; }",
     ];
-    const expectedCounts = [5, 2, 1, 2];
+    const expectedCounts = [5, 2, 1, 2, 1];
     for (let index = 0; index < scripts.length; index += 1) {
       const events = tokenizeShellEvents(scripts[index]!);
       assertBalancedSubshells(events);

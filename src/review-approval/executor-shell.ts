@@ -196,11 +196,15 @@ function readWord(
       parts.some((part) => part.Type === "SglQuoted" || part.Type === "DblQuoted"),
   };
   walkWordParts(parts, { ...context, events: deferredEvents }, flags, callbacks, accumulator);
+  const isLiteralBracket =
+    parts.length === 1 && singlePartType === "Lit" && accumulator.value === "[";
   return {
     value: accumulator.value,
     quoted,
-    hadDynamicExpansion: accumulator.hadDynamicExpansion,
-    ...(accumulator.hasNonPathDynamicExpansion ? { hasNonPathDynamicExpansion: true } : {}),
+    hadDynamicExpansion: isLiteralBracket ? false : accumulator.hadDynamicExpansion,
+    ...(!isLiteralBracket && accumulator.hasNonPathDynamicExpansion
+      ? { hasNonPathDynamicExpansion: true }
+      : {}),
     ...(accumulator.pathSafeValue !== accumulator.value
       ? { pathSafeValue: accumulator.pathSafeValue }
       : {}),
@@ -312,7 +316,7 @@ function walkPlainWord(word: unknown, context: WalkContext): void {
 function walkCompoundCommand(command: SyntaxNode, commandType: string, context: WalkContext): void {
   if (commandType === "Subshell")
     return walkSubshellStatements(collectNodes(command.Stmts), context);
-  if (commandType === "Block") return walkStatementList(collectNodes(command.Stmts), context);
+  if (commandType === "Block") return walkBranchStatements(collectNodes(command.Stmts), context);
   if (commandType === "BinaryCmd") return walkBinaryCommand(command, context);
   if (commandType === "IfClause") return walkIfClause(command, context);
   if (commandType === "WhileClause") {
