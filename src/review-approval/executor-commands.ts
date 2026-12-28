@@ -1,4 +1,9 @@
-import path from "node:path";
+/**
+ * Closed-world default-deny shell command validator for frozen CI/governance reachability.
+ * Threat model: unprivileged `pull_request` workflows run under this policy while privileged
+ * approval workflows execute solely from `refs/heads/<controlBranch>` without PR head secrets.
+ * Only allowlisted bare commands, frozen repo-local paths, and canonical Node/POSIX shebangs pass.
+ */
 import type { ExecutorFreezeConfig } from "../config.ts";
 import {
   isPackageManagerBinary,
@@ -7,12 +12,14 @@ import {
   type ParsedPackageManagerInvocation,
 } from "./executor-cli-parser.ts";
 import {
+  ALLOWED_EXTERNAL_SYSTEM_PATHS,
+  classifyLocalExecutable,
   createScope,
   handleDirectoryBuiltin,
   hasForwardedArguments,
-  hasPosixShellShebang,
   isConditionalScope,
-  isUnsupportedSourceInterpreter,
+  isLocalOrAbsoluteExecutablePath,
+  validateAllowlistedBareCommand,
   type DirectoryScope,
 } from "./executor-commands-directory.ts";
 import {
@@ -28,10 +35,10 @@ import {
   verifyFrozenReference,
   type CommandValidationState,
 } from "./executor-node-commands.ts";
-import { baseNameOf, unwrapCommandSegment } from "./executor-shell-unwrap.ts";
+import { unwrapCommandSegment } from "./executor-shell-unwrap.ts";
 import { tokenizeShellEvents, type ShellToken } from "./executor-shell.ts";
 import {
-  isInsideCanonicalRoot,
+  SOURCE_FILE_PATTERN,
   toPosixRelative,
   verifyCanonicalFrozenDirectory,
 } from "./executor-validator.ts";
@@ -61,45 +68,45 @@ function validateDelegatedScript(
   label: string,
   depth: number,
 ): void {
+  const { canonicalRoot, config, problems } = state;
   if (hadDynamicExpansion || !scriptName || scriptName.includes("$")) {
-    return addProblem(state.problems, label, "delegates to dynamic or empty script");
+    return addProblem(problems, label, "delegates to dynamic or empty script");
   }
   if (depth >= MAX_RECURSION_DEPTH) {
-    return addProblem(state.problems, label, "exceeded maximum command recursion depth");
+    return addProblem(problems, label, "exceeded maximum command recursion depth");
   }
-  const relativeDirectory = toPosixRelative(state.canonicalRoot, directory);
+  const relativeDirectory = toPosixRelative(canonicalRoot, directory);
   const manifestPath = relativeDirectory ? `${relativeDirectory}/package.json` : "package.json";
   const scriptKey = `${manifestPath}#${scriptName}`;
   if (state.activeScripts.has(scriptKey)) {
-    return addProblem(state.problems, label, `contains cyclic script delegation "${scriptKey}"`);
+    return addProblem(problems, label, `contains cyclic script delegation "${scriptKey}"`);
   }
   if (state.validatedScripts.has(scriptKey)) return;
   const loaded = readManifestScripts(
-    state.canonicalRoot,
+    canonicalRoot,
     manifestPath,
-    state.config,
+    config,
     manifestPath === "package.json",
-    state.problems,
+    problems,
   );
   if (!loaded) return;
   for (const prefix of ["pre", "post"] as const) {
     if (Object.hasOwn(loaded.scripts, `${prefix}${scriptName}`)) {
       return addProblem(
-        state.problems,
+        problems,
         label,
         `script "${scriptName}" has hook "${prefix}${scriptName}"`,
       );
     }
   }
-  if (!state.config.frozenPackageJsonScripts.includes(scriptName)) {
-    return addProblem(state.problems, label, `runs non-frozen script "${scriptName}"`);
+  if (!config.frozenPackageJsonScripts.includes(scriptName)) {
+    return addProblem(problems, label, `runs non-frozen script "${scriptName}"`);
   }
-  if (!Object.hasOwn(loaded.scripts, scriptName)) {
-    return addProblem(state.problems, label, `delegates to missing script "${scriptName}"`);
-  }
-  const scriptBody = loaded.scripts[scriptName];
+  const scriptBody = Object.hasOwn(loaded.scripts, scriptName)
+    ? loaded.scripts[scriptName]
+    : undefined;
   if (typeof scriptBody !== "string") {
-    return addProblem(state.problems, label, `delegates to non-string script "${scriptName}"`);
+    return addProblem(problems, label, `delegates to missing or non-string script "${scriptName}"`);
   }
   state.activeScripts.add(scriptKey);
   try {
@@ -166,33 +173,17 @@ function handleSourceBuiltin(
   const sourceScope = conditional ? createScope(scope.currentDirectory, 1) : scope;
   const savedOperator = scope.lastOperator;
   if (!conditional) scope.lastOperator = null;
-  const relative = toPosixRelative(state.canonicalRoot, verified);
   try {
-    validateShellFile(verified, sourceScope, state, `Sourced "${relative}"`, depth);
+    validateShellFile(
+      verified,
+      sourceScope,
+      state,
+      `Sourced "${toPosixRelative(state.canonicalRoot, verified)}"`,
+      depth,
+    );
   } finally {
     if (!conditional) scope.lastOperator = savedOperator;
   }
-}
-
-function verifyExecutablePathIfLocal(
-  token: ShellToken,
-  scope: DirectoryScope,
-  state: CommandValidationState,
-  label: string,
-): string | null {
-  const absoluteInRoot =
-    token.value.startsWith("/") &&
-    isInsideCanonicalRoot(state.canonicalRoot, path.resolve(token.value));
-  if (absoluteInRoot || (!token.value.startsWith("/") && token.value.includes("/"))) {
-    return verifyFrozenReference(
-      state,
-      scope.currentDirectory,
-      token.value,
-      label,
-      "source-or-shebang",
-    );
-  }
-  return null;
 }
 
 function handlePackageManager(
@@ -203,43 +194,36 @@ function handlePackageManager(
   label: string,
   depth: number,
 ): void {
-  validateLocalShellExecutable(tokens[0]!, scope, state, label, depth);
+  validateLocalExecutable(tokens[0]!, scope, state, label, depth);
+  const { problems } = state;
   if (manager.unsupportedReason !== null) {
     return addProblem(
-      state.problems,
+      problems,
       label,
       `unsupported package manager (${manager.unsupportedReason})`,
     );
   }
   if (manager.directoryOverrideHadDynamicExpansion) {
-    return addProblem(state.problems, label, "dynamic package-manager directory override");
+    return addProblem(problems, label, "dynamic package-manager directory override");
   }
   let targetDirectory = scope.currentDirectory;
   if (manager.directoryOverride !== null) {
     const override = manager.directoryOverride;
     if (!override || override.startsWith("~") || override.includes("$")) {
-      return addProblem(
-        state.problems,
-        label,
-        `unsupported package-manager directory "${override}"`,
-      );
+      return addProblem(problems, label, `unsupported package-manager directory "${override}"`);
     }
     const resolved = verifyCanonicalFrozenDirectory(
       state.canonicalRoot,
       scope.currentDirectory,
       override,
       label,
-      state.problems,
+      problems,
     );
     if (!resolved) return;
     targetDirectory = resolved;
   }
   if (manager.workspaceSelector !== null) {
-    return addProblem(
-      state.problems,
-      label,
-      `unsupported workspace "${manager.workspaceSelector}"`,
-    );
+    return addProblem(problems, label, `unsupported workspace "${manager.workspaceSelector}"`);
   }
   if (manager.unwrappedExecTokens !== null) {
     return validateSegmentTokens(
@@ -268,30 +252,55 @@ function handlePackageManager(
   );
 }
 
-function validateLocalShellExecutable(
+function validateLocalExecutable(
   token: ShellToken,
   scope: DirectoryScope,
   state: CommandValidationState,
   label: string,
   depth: number,
-  allowBracket = false,
-): void {
-  if (token.hadDynamicExpansion && !allowBracket) {
-    return addProblem(state.problems, label, `uses dynamic executable "${token.value}"`);
+  options: { readonly allowBracket?: boolean; readonly allowSystemPath?: boolean } = {},
+): boolean {
+  if (token.hadDynamicExpansion && !options.allowBracket) {
+    addProblem(state.problems, label, `uses dynamic executable "${token.value}"`);
+    return true;
   }
-  const verified = verifyExecutablePathIfLocal(token, scope, state, label);
-  if (!verified) return;
-  const relative = toPosixRelative(state.canonicalRoot, verified);
-  if (TRUSTED_PNPM_WRAPPER_PATHS.has(relative)) return;
-  if (hasPosixShellShebang(verified) || verified.toLowerCase().endsWith(".sh")) {
-    validateShellFile(
-      verified,
-      createScope(scope.currentDirectory),
-      state,
-      `Shell "${relative}"`,
-      depth,
+  if (!token.value.includes("/")) return false;
+  const isLocal = isLocalOrAbsoluteExecutablePath(state.canonicalRoot, token.value);
+  if (options.allowSystemPath && ALLOWED_EXTERNAL_SYSTEM_PATHS.has(token.value)) return true;
+  if (token.value.startsWith("/") && !isLocal) {
+    return (
+      addProblem(
+        state.problems,
+        label,
+        `uses non-allowlisted external executable "${token.value}"`,
+      ),
+      true
     );
   }
+  const verified = isLocal
+    ? verifyFrozenReference(state, scope.currentDirectory, token.value, label, "none")
+    : null;
+  if (!verified) return true;
+  const relative = toPosixRelative(state.canonicalRoot, verified);
+  const kind = classifyLocalExecutable(verified, SOURCE_FILE_PATTERN.test(verified));
+  if (kind === "node") state.explicitEntrypoints.add(relative);
+  else if (kind === "shell") {
+    if (!TRUSTED_PNPM_WRAPPER_PATHS.has(relative)) {
+      validateShellFile(
+        verified,
+        createScope(scope.currentDirectory),
+        state,
+        `Shell "${relative}"`,
+        depth,
+      );
+    }
+  } else
+    addProblem(
+      state.problems,
+      label,
+      `uses ${kind === "unsupported-shebang" ? "unsupported shebang in local executable" : "local executable without supported shebang"} "${relative}"`,
+    );
+  return true;
 }
 
 function validateSegmentTokens(
@@ -307,7 +316,7 @@ function validateSegmentTokens(
   const unwrapped = unwrapCommandSegment(rawTokens);
   validateEnvironmentAssignments(unwrapped.assignments, state.canonicalRoot, label, state.problems);
   for (const consumedToken of unwrapped.consumedExecutableTokens) {
-    validateLocalShellExecutable(consumedToken, scope, state, label, depth);
+    validateLocalExecutable(consumedToken, scope, state, label, depth, { allowSystemPath: true });
   }
   if (unwrapped.unsupportedReason !== null) {
     return addProblem(
@@ -354,7 +363,8 @@ function validateSegmentTokens(
   }
   if (unwrapped.tokens.length === 0) return;
   const firstToken = unwrapped.tokens[0]!;
-  if (firstToken.hadDynamicExpansion && !isBracketTestCommand(unwrapped.tokens)) {
+  const allowBracket = isBracketTestCommand(unwrapped.tokens);
+  if (firstToken.hadDynamicExpansion && !allowBracket) {
     return addProblem(state.problems, label, `uses dynamic command "${firstToken.value}"`);
   }
   if (!unwrapped.externalExecution) {
@@ -371,7 +381,7 @@ function validateSegmentTokens(
   }
   const parsedNode = parseNodeInvocation(unwrapped.tokens);
   if (parsedNode !== null) {
-    validateLocalShellExecutable(firstToken, scope, state, label, depth);
+    validateLocalExecutable(firstToken, scope, state, label, depth);
     return validateNodeInvocation(
       state,
       scope.currentDirectory,
@@ -385,22 +395,15 @@ function validateSegmentTokens(
       },
     );
   }
-  validateLocalShellExecutable(
-    firstToken,
+  if (validateLocalExecutable(firstToken, scope, state, label, depth, { allowBracket })) return;
+  validateAllowlistedBareCommand(
+    firstToken.value,
+    unwrapped.tokens,
+    unwrapped.externalExecution,
     scope,
     state,
     label,
-    depth,
-    isBracketTestCommand(unwrapped.tokens),
   );
-  const executableName = baseNameOf(firstToken.value);
-  if (isUnsupportedSourceInterpreter(executableName)) {
-    return addProblem(
-      state.problems,
-      label,
-      `uses unsupported source interpreter "${executableName}"`,
-    );
-  }
 }
 
 function validateCommandWithState(
@@ -424,9 +427,8 @@ function validateCommandWithState(
       scope.lastOperator = null;
       scope.branchDepth = 0;
     } else if (event.kind === "subshellExit") {
-      if (scope.branchDepth !== 0) {
+      if (scope.branchDepth !== 0)
         return addProblem(state.problems, label, "unbalanced branch inside subshell");
-      }
       const restored = scopeStack.pop();
       if (!restored) return addProblem(state.problems, label, "unbalanced subshell exit");
       Object.assign(scope, restored);
@@ -434,8 +436,7 @@ function validateCommandWithState(
       scope.branchDepth += 1;
       scope.lastOperator = null;
     } else if (event.kind === "branchExit") {
-      const minimumBranchDepth = scopeStack.length > 0 ? 0 : initialBranchDepth;
-      if (scope.branchDepth <= minimumBranchDepth) {
+      if (scope.branchDepth <= (scopeStack.length > 0 ? 0 : initialBranchDepth)) {
         return addProblem(state.problems, label, "unbalanced branch exit");
       }
       scope.branchDepth -= 1;

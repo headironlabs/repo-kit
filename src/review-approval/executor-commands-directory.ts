@@ -1,10 +1,14 @@
-import { readSync } from "node:fs";
+import { lstatSync, readSync } from "node:fs";
 import path from "node:path";
 import { readRegularNoFollow } from "./executor-manifest.ts";
 import type { CommandValidationState } from "./executor-node-commands.ts";
 import { baseNameOf, splitFlag } from "./executor-shell-unwrap.ts";
 import type { ShellOperator, ShellToken } from "./executor-shell.ts";
-import { verifyCanonicalFrozenDirectory } from "./executor-validator.ts";
+import {
+  isInsideCanonicalRoot,
+  verifyCanonicalFrozenDirectory,
+  verifyCanonicalFrozenFile,
+} from "./executor-validator.ts";
 
 export interface DirectoryScope {
   currentDirectory: string;
@@ -19,6 +23,30 @@ const SAFE_TRAILING_NPM_FLAGS = new Set(
 );
 const DIRECTORY_SELECTOR_FLAGS = new Set(["--dir", "-C", "--prefix"]);
 const RUN_SUBCOMMANDS = new Set(["run", "run-script", "rum", "urn"]);
+
+export const ALLOWED_EXTERNAL_SYSTEM_PATHS = new Set(
+  "/usr/bin/env,/bin/env,/bin/sh,/usr/bin/sh,/bin/bash,/usr/bin/bash,/bin/dash,/usr/bin/dash,/bin/zsh,/usr/bin/zsh,/bin/ash,/bin/ksh,/usr/bin/time".split(
+    ",",
+  ),
+);
+
+export const DEFAULT_ALLOWED_BARE_COMMANDS = new Set(
+  "true,false,:,exit,return,break,continue,shift,pwd,echo,[,test,printf,set,rm,cat,mkdir,cp,mv,chmod,touch,head,tail,wc,uniq,tr,cut,tee,uname,date,mktemp,shasum,sha256sum,tsc,prettier,markdownlint-cli2,cargo,rustc,rustfmt,rustup".split(
+    ",",
+  ),
+);
+const ALLOWED_CARGO_SUBCOMMANDS = new Set(["fmt", "clippy", "test"]);
+const SHORT_Z_FLAG_PATTERN = /^-[a-zA-Z]*Z/;
+
+const CANONICAL_NODE_SHEBANG_PATTERN =
+  /^#!\s*(?:\/usr\/local\/bin\/node|\/usr\/bin\/node|\/bin\/node|(?:\/usr\/bin\/env|\/bin\/env)\s+(?:-i\s+)?(?:--?\s+)?node)(?:\s*)$/;
+const CANONICAL_POSIX_SHELL_SHEBANG_PATTERN =
+  /^#!\s*(?:\/(?:usr\/)?bin\/(?:sh|bash|dash|zsh|ash|ksh)|(?:\/usr\/bin\/env|\/bin\/env)\s+(?:-i\s+)?(?:sh|bash|dash|zsh|ash|ksh))(?:\s+-[efux]+)*(?:\s*)$/;
+const SAFE_SET_FLAGS_PATTERN = /^[-+][efuoxvCBHPT]+$/;
+const SAFE_SET_NAMED_OPTION_FLAG_PATTERN = /^[-+][efuoxvCBHPT]*o$/;
+const LOWERCASE_OPTION_NAME_PATTERN = /^[a-z]+$/;
+
+export type LocalExecutableKind = "node" | "shell" | "unsupported-shebang" | "unsupported-file";
 
 export function hasForwardedArguments(tokens: readonly ShellToken[], isNode: boolean): boolean {
   if (isNode) {
@@ -51,160 +79,196 @@ export function hasForwardedArguments(tokens: readonly ShellToken[], isNode: boo
   if (!isNpm) return true;
   return tokens.slice(cursor + 1).some((token) => !SAFE_TRAILING_NPM_FLAGS.has(token.value));
 }
-const POSIX_SHELL_NAMES = new Set(["sh", "bash", "dash", "ash", "ksh", "zsh"]);
-const UNSUPPORTED_SOURCE_INTERPRETER_NAMES = new Set([
-  "irb",
-  "luajit",
-  "tsx",
-  "ts-node",
-  "jiti",
-  "esrun",
-  "deno",
-  "pwsh",
-  "powershell",
-  "fish",
-  "csh",
-  "tcsh",
-  "rscript",
-  "julia",
-  "tclsh",
-  "wish",
-  "osascript",
-  "expect",
-  "awk",
-  "gawk",
-  "mawk",
-  "nawk",
-  "make",
-  "gmake",
-]);
-const UNSUPPORTED_SOURCE_INTERPRETER_PATTERNS = [
-  /^python(?:\d+(?:\.\d+)*)?$/,
-  /^pypy(?:\d+(?:\.\d+)*)?$/,
-  /^perl(?:\d+(?:\.\d+)*)?$/,
-  /^ruby(?:\d+(?:\.\d+)*)?$/,
-  /^php(?:\d+(?:\.\d+)*)?$/,
-  /^lua(?:\d+(?:\.\d+)*)?$/,
-];
 
-export function isUnsupportedSourceInterpreter(executableBaseName: string): boolean {
-  const normalized = executableBaseName.toLowerCase();
-  return (
-    UNSUPPORTED_SOURCE_INTERPRETER_NAMES.has(normalized) ||
-    UNSUPPORTED_SOURCE_INTERPRETER_PATTERNS.some((pattern) => pattern.test(normalized))
-  );
-}
-const ENV_VALUE_OPTIONS = new Set(["-u", "--unset", "-C", "--chdir"]);
-const ASSIGNMENT_PREFIX_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
-
-function splitShebangWords(text: string): string[] | null {
-  const words: string[] = [];
-  let current = "";
-  let inWord = false;
-  let quote: "'" | '"' | null = null;
-  for (let index = 0; index < text.length; index += 1) {
-    const character = text[index]!;
-    if (quote === "'") {
-      if (character === "'") quote = null;
-      else current += character;
-    } else if (quote === '"') {
-      if (character === '"') quote = null;
-      else if (character === "\\" && index + 1 < text.length) current += text[(index += 1)]!;
-      else if (character === "\\") return null;
-      else current += character;
-    } else if (character === "'" || character === '"') {
-      quote = character;
-      inWord = true;
-    } else if (character === "\\") {
-      if (index + 1 >= text.length) return null;
-      current += text[(index += 1)]!;
-      inWord = true;
-    } else if (/\s/.test(character)) {
-      if (inWord) words.push(current);
-      current = "";
-      inWord = false;
-    } else {
-      current += character;
-      inWord = true;
-    }
+export function classifyLocalExecutableLine(
+  firstLine: string,
+  filePath: string,
+  isSourceFile: boolean,
+): LocalExecutableKind {
+  if (firstLine.includes("\0")) return "unsupported-shebang";
+  if (firstLine.startsWith("#!")) {
+    if (CANONICAL_NODE_SHEBANG_PATTERN.test(firstLine)) return "node";
+    if (CANONICAL_POSIX_SHELL_SHEBANG_PATTERN.test(firstLine)) return "shell";
+    return "unsupported-shebang";
   }
-  if (quote !== null) return null;
-  if (inWord) words.push(current);
-  return words;
+  if (filePath.toLowerCase().endsWith(".sh")) return "shell";
+  if (isSourceFile) return "node";
+  return "unsupported-file";
 }
 
-function parseEnvRemainder(tokens: readonly string[]): boolean {
-  let afterSeparator = false;
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index]!;
-    if (!afterSeparator && token === "--") {
-      afterSeparator = true;
-      continue;
-    }
-    if (!afterSeparator && ENV_VALUE_OPTIONS.has(token)) {
-      index += 1;
-      continue;
-    }
-    if (
-      !afterSeparator &&
-      (token === "-S" ||
-        token === "--split-string" ||
-        token.startsWith("--split-string=") ||
-        (token.startsWith("-S") && token.length > 2))
-    ) {
-      return true;
-    }
-    if (!afterSeparator && (token.startsWith("-") || ASSIGNMENT_PREFIX_PATTERN.test(token))) {
-      continue;
-    }
-    return POSIX_SHELL_NAMES.has(path.posix.basename(token));
-  }
-  return false;
-}
-
-export function isPosixShellShebangLine(firstLine: string): boolean {
-  if (!firstLine.startsWith("#!") || firstLine.includes("\0")) return false;
-  const trimmed = firstLine.slice(2).trim();
-  const splitMatch = /\s(?:-S|--split-string=?)/.exec(trimmed);
-  const firstSpace = trimmed.search(/\s/);
-  const executable = firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace);
-  if (!executable.startsWith("/")) return false;
-  const executableName = path.posix.basename(executable);
-  if (POSIX_SHELL_NAMES.has(executableName)) return true;
-  if (executableName !== "env") return false;
-  if (splitMatch && splitMatch.index >= firstSpace) {
-    const rawSplitArgument = trimmed.slice(splitMatch.index + splitMatch[0].length).trim();
-    if (!rawSplitArgument) return true;
-    const outerWords = splitShebangWords(rawSplitArgument);
-    if (!outerWords || outerWords.length === 0) return true;
-    const effectiveWords =
-      outerWords.length === 1 && /\s/.test(outerWords[0]!)
-        ? splitShebangWords(outerWords[0]!)
-        : outerWords;
-    if (!effectiveWords || effectiveWords.length === 0) return true;
-    return parseEnvRemainder(effectiveWords);
-  }
-  const tokens = splitShebangWords(trimmed);
-  if (!tokens) return true;
-  return parseEnvRemainder(tokens.slice(1));
-}
-
-export function hasPosixShellShebang(filePath: string): boolean {
+export function classifyLocalExecutable(
+  filePath: string,
+  isSourceFile: boolean,
+): LocalExecutableKind {
   return (
     readRegularNoFollow(filePath, (descriptor) => {
       const buffer = Buffer.alloc(512);
-      const header = buffer
-        .subarray(0, readSync(descriptor, buffer, 0, buffer.length, 0))
-        .toString("utf8");
+      const bytesRead = readSync(descriptor, buffer, 0, buffer.length, 0);
+      const header = buffer.subarray(0, bytesRead).toString("utf8");
       const newlineIndex = header.search(/[\r\n]/);
-      return isPosixShellShebangLine(newlineIndex === -1 ? header : header.slice(0, newlineIndex));
-    }) ?? false
+      if (header.startsWith("#!") && bytesRead === buffer.length && newlineIndex === -1) {
+        return "unsupported-shebang";
+      }
+      const firstLine = newlineIndex === -1 ? header : header.slice(0, newlineIndex);
+      return classifyLocalExecutableLine(firstLine, filePath, isSourceFile);
+    }) ?? "unsupported-file"
   );
 }
 
 const addProblem = (problems: string[], label: string, detail: string): void => {
   problems.push(`${label} ${detail}`);
 };
+
+function validateSetBuiltin(
+  tokens: readonly ShellToken[],
+  externalExecution: boolean,
+  label: string,
+  problems: string[],
+): void {
+  if (externalExecution || tokens.length < 2) {
+    return addProblem(problems, label, 'uses unsupported "set" invocation');
+  }
+  for (let index = 1; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (token.hadDynamicExpansion || !SAFE_SET_FLAGS_PATTERN.test(token.value)) {
+      return addProblem(problems, label, `uses unsupported "set" argument "${token.value}"`);
+    }
+    if (SAFE_SET_NAMED_OPTION_FLAG_PATTERN.test(token.value)) {
+      const option = tokens[(index += 1)];
+      if (
+        !option ||
+        option.hadDynamicExpansion ||
+        !LOWERCASE_OPTION_NAME_PATTERN.test(option.value)
+      ) {
+        return addProblem(problems, label, 'uses unsupported "set -o" option');
+      }
+    }
+  }
+}
+
+const isStaticToken = (token: ShellToken | undefined, expected: string): boolean =>
+  token?.value === expected && !token.hadDynamicExpansion;
+
+function validateTscProjectFlag(
+  tokens: readonly ShellToken[],
+  scope: DirectoryScope,
+  state: CommandValidationState,
+  label: string,
+): void {
+  const { canonicalRoot, config, problems } = state;
+  const verify = (base: string, file: string) =>
+    verifyCanonicalFrozenFile(canonicalRoot, base, file, label, config, problems);
+  for (let index = 1; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (token.value === "--") return;
+    if (token.hadDynamicExpansion && token.value.startsWith("-")) {
+      return addProblem(problems, label, `uses dynamic "tsc" flag "${token.value}"`);
+    }
+    if (token.value === "-b" || token.value === "--build" || token.value === "--init") {
+      return addProblem(problems, label, `uses unsupported "tsc" flag "${token.value}"`);
+    }
+    const target =
+      token.value === "-p" || token.value === "--project"
+        ? tokens[(index += 1)]
+        : token.value.startsWith("--project=")
+          ? { value: token.value.slice(10), hadDynamicExpansion: token.hadDynamicExpansion }
+          : token.value.startsWith("-p") && token.value.length > 2
+            ? { value: token.value.slice(2), hadDynamicExpansion: token.hadDynamicExpansion }
+            : undefined;
+    if (target === undefined) {
+      if (token.value === "-p" || token.value === "--project") {
+        return addProblem(problems, label, 'missing "tsc" project target');
+      }
+      continue;
+    }
+    if (!target.value || target.hadDynamicExpansion) {
+      return addProblem(problems, label, 'uses dynamic or empty "tsc" project target');
+    }
+    let isDirectory = false;
+    try {
+      isDirectory = lstatSync(path.resolve(scope.currentDirectory, target.value)).isDirectory();
+    } catch {
+      isDirectory = false;
+    }
+    if (!isDirectory) verify(scope.currentDirectory, target.value);
+    else {
+      const directory = verifyCanonicalFrozenDirectory(
+        canonicalRoot,
+        scope.currentDirectory,
+        target.value,
+        label,
+        problems,
+      );
+      if (directory) verify(directory, "tsconfig.json");
+    }
+  }
+}
+
+export function validateAllowlistedBareCommand(
+  commandName: string,
+  tokens: readonly ShellToken[],
+  externalExecution: boolean,
+  scope: DirectoryScope,
+  state: CommandValidationState,
+  label: string,
+): void {
+  const { problems } = state;
+  if (!DEFAULT_ALLOWED_BARE_COMMANDS.has(commandName)) {
+    return addProblem(problems, label, `uses non-allowlisted command "${commandName}"`);
+  }
+  if (commandName === "set") return validateSetBuiltin(tokens, externalExecution, label, problems);
+  if (commandName === "tsc") return validateTscProjectFlag(tokens, scope, state, label);
+  if (commandName === "rustc" || commandName === "rustfmt") {
+    if (tokens.length !== 2 || !isStaticToken(tokens[1], "--version")) {
+      return addProblem(problems, label, `uses unsupported "${commandName}" invocation`);
+    }
+    return;
+  }
+  if (commandName === "rustup") {
+    if (!isStaticToken(tokens[1], "toolchain") || !isStaticToken(tokens[2], "install")) {
+      return addProblem(problems, label, 'uses unsupported "rustup" subcommand');
+    }
+    return;
+  }
+  if (commandName === "cargo") {
+    if (tokens.length === 2 && isStaticToken(tokens[1], "--version")) return;
+    if (
+      !tokens[1] ||
+      tokens[1].hadDynamicExpansion ||
+      !ALLOWED_CARGO_SUBCOMMANDS.has(tokens[1].value)
+    ) {
+      return addProblem(problems, label, 'uses unsupported "cargo" subcommand');
+    }
+  }
+  for (let index = commandName === "cargo" ? 2 : 1; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (token.value === "--") return;
+    if (!token.value.startsWith("-")) continue;
+    if (token.hadDynamicExpansion)
+      return addProblem(problems, label, `uses dynamic "${commandName}" flag`);
+    const { name } = splitFlag(token.value);
+    const shortFlag = !name.startsWith("--");
+    const forbidden =
+      (commandName === "printf" && (name === "-v" || (shortFlag && name.includes("v")))) ||
+      (commandName === "prettier" &&
+        (name === "--config" || name === "--plugin" || (shortFlag && name.includes("c")))) ||
+      (commandName === "markdownlint-cli2" &&
+        (name === "--config" || name.toLowerCase() === "--configpointer")) ||
+      (commandName === "cargo" &&
+        (name === "--config" ||
+          name === "--manifest-path" ||
+          name === "-C" ||
+          (name.startsWith("-C") && name.length > 2) ||
+          SHORT_Z_FLAG_PATTERN.test(name)));
+    if (forbidden)
+      return addProblem(problems, label, `uses unsupported "${commandName}" flag "${name}"`);
+  }
+}
+
+export function isLocalOrAbsoluteExecutablePath(canonicalRoot: string, value: string): boolean {
+  if (!value.includes("/")) return false;
+  return !value.startsWith("/") || isInsideCanonicalRoot(canonicalRoot, path.resolve(value));
+}
 
 export const createScope = (workingDirectory: string, branchDepth = 0): DirectoryScope => ({
   currentDirectory: workingDirectory,
@@ -224,33 +288,32 @@ function parseDirectoryTarget(
 ): string | null {
   let parsingFlags = true;
   const targets: ShellToken[] = [];
-  for (let cursor = 1; cursor < tokens.length; cursor += 1) {
-    const token = tokens[cursor]!;
-    if (parsingFlags && token.value === "--" && !token.hadDynamicExpansion) parsingFlags = false;
+  for (const token of tokens.slice(1)) {
+    if (parsingFlags && isStaticToken(token, "--")) parsingFlags = false;
     else if (parsingFlags && token.value.startsWith("-")) {
       if (builtinName === "cd" && !token.hadDynamicExpansion && CD_FLAG_PATTERN.test(token.value)) {
         continue;
       }
-      addProblem(problems, label, `uses unsupported "${builtinName}" flag "${token.value}"`);
-      return null;
+      return (
+        addProblem(problems, label, `uses unsupported "${builtinName}" flag "${token.value}"`),
+        null
+      );
     } else if (builtinName === "pushd" && parsingFlags && token.value.startsWith("+")) {
-      addProblem(problems, label, `uses unsupported "pushd" selector "${token.value}"`);
-      return null;
+      return (
+        addProblem(problems, label, `uses unsupported "pushd" selector "${token.value}"`),
+        null
+      );
     } else targets.push(token);
   }
-  if (targets.length !== 1) {
-    addProblem(problems, label, `"${builtinName}" requires one static directory target`);
-    return null;
-  }
-  const target = targets[0]!;
-  const bad =
+  const target = targets.length === 1 ? targets[0]! : null;
+  if (
+    !target ||
     !target.value ||
     target.value === "-" ||
     target.value.startsWith("~") ||
-    target.hadDynamicExpansion;
-  if (bad) {
-    addProblem(problems, label, `uses unsupported "${builtinName}" target "${target.value}"`);
-    return null;
+    target.hadDynamicExpansion
+  ) {
+    return (addProblem(problems, label, `uses unsupported "${builtinName}" target`), null);
   }
   return target.value;
 }
@@ -262,13 +325,10 @@ export function handleDirectoryBuiltin(
   state: CommandValidationState,
   label: string,
 ): void {
-  if (isConditionalScope(scope)) {
+  if (isConditionalScope(scope))
     return addProblem(state.problems, label, `uses conditional "${builtinName}"`);
-  }
   if (builtinName === "popd") {
-    if (tokens.length > 1) {
-      return addProblem(state.problems, label, 'unsupported "popd" arguments');
-    }
+    if (tokens.length > 1) return addProblem(state.problems, label, 'unsupported "popd" arguments');
     const previous = scope.savedDirectoryStack.pop();
     if (!previous) return addProblem(state.problems, label, 'calls "popd" on empty stack');
     scope.currentDirectory = previous;

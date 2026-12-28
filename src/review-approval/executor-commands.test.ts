@@ -17,7 +17,7 @@ import {
   isDangerousWorkflowEnvironmentKey,
   validateShellCommand,
 } from "./executor-commands.ts";
-import { isPosixShellShebangLine } from "./executor-commands-directory.ts";
+import { classifyLocalExecutableLine } from "./executor-commands-directory.ts";
 import { checkManifestFile } from "./executor-manifest.ts";
 
 function createConfig(overrides: Partial<ExecutorFreezeConfig> = {}): ExecutorFreezeConfig {
@@ -95,9 +95,18 @@ describe("environment delegation and dynamic command guards", () => {
         );
       }
 
-      assert.deepEqual(runCommand(root, "env cd tools && node scripts/root.ts").problems, []);
-      assert.deepEqual(runCommand(root, "exec cd tools").problems, []);
-      assert.deepEqual(runCommand(root, "env source tools/lib.sh").problems, []);
+      for (const externalBuiltin of [
+        "env cd tools && node scripts/root.ts",
+        "exec cd tools",
+        "env source tools/lib.sh",
+      ]) {
+        assert.ok(
+          runCommand(root, externalBuiltin).problems.some((item) =>
+            item.includes("non-allowlisted command"),
+          ),
+          `expected closed-world failure for: ${externalBuiltin}`,
+        );
+      }
       assert.deepEqual(runCommand(root, '[ "a" = "a" ] && node scripts/root.ts').problems, []);
       assert.ok(runCommand(root, "[$X = a ]").problems.length > 0);
     });
@@ -174,7 +183,7 @@ describe("source, bash script recursion, hardlinks, and local executables", () =
         "#!/usr/bin/env -S bash -e\nnode src/helper.ts\n",
       );
       writeTextFile(root, "tools/child-cd.sh", "cd tools\nnode helper.ts\n");
-      writeTextFile(root, "tools/cli-shebang", "#!/usr/bin/env -S node\nconsole.log(1);\n");
+      writeTextFile(root, "tools/cli-shebang", "#!/usr/bin/env node\nconsole.log(1);\n");
       writeTextFile(root, "tools/plain-binary", "#!/bin/sh\necho ok\n");
       writeTextFile(root, "src/unfrozen.sh", "echo nope\n");
 
@@ -212,7 +221,7 @@ describe("source, bash script recursion, hardlinks, and local executables", () =
       );
       assert.ok(
         runCommand(root, "./tools/direct-env-bash.sh").problems.some((item) =>
-          item.includes("non-frozen"),
+          item.includes("unsupported shebang"),
         ),
       );
       const execChecks = runCommand(root, "./tools/cli-shebang && ./tools/plain-binary");
@@ -401,42 +410,26 @@ describe("external wrapper, disguised script, and env -S shebang guards", () => 
         '#!/usr/bin/env -S FOO="a b" sh',
         '#!/usr/bin/env -S "bash -e"',
         "#!/usr/bin/env -Ssh",
+        "#!/usr/bin/env -vSsh",
         "#!/usr/bin/env -S --split-string=sh",
         '#!/usr/bin/env -S "unclosed',
+        "#!/usr/bin/env -S node",
+        "#!/usr/bin/python3",
       ]) {
-        assert.equal(isPosixShellShebangLine(shebang), true, shebang);
-      }
-      assert.equal(isPosixShellShebangLine("#!/usr/bin/env -S node"), false);
-    });
-  });
-
-  it("rejects bare and path-qualified source-executing interpreters", () => {
-    withTempRepository((root) => {
-      for (const interpreterCommand of [
-        "python3 src/task.py",
-        "python3.12 src/task.py",
-        "/usr/bin/python3 src/task.py",
-        "tsx src/task.ts",
-        "ts-node src/task.ts",
-        "ruby src/task.rb",
-        "perl src/task.pl",
-        "deno run src/task.ts",
-        "php src/task.php",
-        "fish src/task.fish",
-        "awk '{ print $1 }'",
-        "awk -f src/script.awk",
-        "make check",
-        "env python3 src/task.py",
-      ]) {
-        assert.ok(
-          runCommand(root, interpreterCommand).problems.some((item) =>
-            item.includes("unsupported source interpreter"),
-          ),
-          `expected interpreter rejection for: ${interpreterCommand}`,
+        assert.equal(
+          classifyLocalExecutableLine(shebang, "tools/entry", false),
+          "unsupported-shebang",
+          shebang,
         );
       }
-      assert.deepEqual(runCommand(root, "command -v python3").problems, []);
-      assert.deepEqual(runCommand(root, "echo python3").problems, []);
+      assert.equal(
+        classifyLocalExecutableLine("#!/usr/bin/env node", "tools/entry", false),
+        "node",
+      );
+      assert.equal(
+        classifyLocalExecutableLine("#!/usr/bin/env bash -eu", "tools/entry", false),
+        "shell",
+      );
     });
   });
 
