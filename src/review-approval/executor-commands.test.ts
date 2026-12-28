@@ -410,6 +410,36 @@ describe("external wrapper, disguised script, and env -S shebang guards", () => 
     });
   });
 
+  it("rejects bare and path-qualified source-executing interpreters", () => {
+    withTempRepository((root) => {
+      for (const interpreterCommand of [
+        "python3 src/task.py",
+        "python3.12 src/task.py",
+        "/usr/bin/python3 src/task.py",
+        "tsx src/task.ts",
+        "ts-node src/task.ts",
+        "ruby src/task.rb",
+        "perl src/task.pl",
+        "deno run src/task.ts",
+        "php src/task.php",
+        "fish src/task.fish",
+        "awk '{ print $1 }'",
+        "awk -f src/script.awk",
+        "make check",
+        "env python3 src/task.py",
+      ]) {
+        assert.ok(
+          runCommand(root, interpreterCommand).problems.some((item) =>
+            item.includes("unsupported source interpreter"),
+          ),
+          `expected interpreter rejection for: ${interpreterCommand}`,
+        );
+      }
+      assert.deepEqual(runCommand(root, "command -v python3").problems, []);
+      assert.deepEqual(runCommand(root, "echo python3").problems, []);
+    });
+  });
+
   it("plugs directly into checkManifestFile as ShellCommandValidator", () => {
     withTempRepository((root) => {
       writeTextFile(root, "tools/check.ts", "export const ok = true;\n");

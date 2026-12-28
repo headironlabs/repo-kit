@@ -12,6 +12,7 @@ import {
   hasForwardedArguments,
   hasPosixShellShebang,
   isConditionalScope,
+  isUnsupportedSourceInterpreter,
   type DirectoryScope,
 } from "./executor-commands-directory.ts";
 import {
@@ -27,7 +28,7 @@ import {
   verifyFrozenReference,
   type CommandValidationState,
 } from "./executor-node-commands.ts";
-import { unwrapCommandSegment } from "./executor-shell-unwrap.ts";
+import { baseNameOf, unwrapCommandSegment } from "./executor-shell-unwrap.ts";
 import { tokenizeShellEvents, type ShellToken } from "./executor-shell.ts";
 import {
   isInsideCanonicalRoot,
@@ -392,6 +393,14 @@ function validateSegmentTokens(
     depth,
     isBracketTestCommand(unwrapped.tokens),
   );
+  const executableName = baseNameOf(firstToken.value);
+  if (isUnsupportedSourceInterpreter(executableName)) {
+    return addProblem(
+      state.problems,
+      label,
+      `uses unsupported source interpreter "${executableName}"`,
+    );
+  }
 }
 
 function validateCommandWithState(

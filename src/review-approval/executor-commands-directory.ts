@@ -52,6 +52,48 @@ export function hasForwardedArguments(tokens: readonly ShellToken[], isNode: boo
   return tokens.slice(cursor + 1).some((token) => !SAFE_TRAILING_NPM_FLAGS.has(token.value));
 }
 const POSIX_SHELL_NAMES = new Set(["sh", "bash", "dash", "ash", "ksh", "zsh"]);
+const UNSUPPORTED_SOURCE_INTERPRETER_NAMES = new Set([
+  "irb",
+  "luajit",
+  "tsx",
+  "ts-node",
+  "jiti",
+  "esrun",
+  "deno",
+  "pwsh",
+  "powershell",
+  "fish",
+  "csh",
+  "tcsh",
+  "rscript",
+  "julia",
+  "tclsh",
+  "wish",
+  "osascript",
+  "expect",
+  "awk",
+  "gawk",
+  "mawk",
+  "nawk",
+  "make",
+  "gmake",
+]);
+const UNSUPPORTED_SOURCE_INTERPRETER_PATTERNS = [
+  /^python(?:\d+(?:\.\d+)*)?$/,
+  /^pypy(?:\d+(?:\.\d+)*)?$/,
+  /^perl(?:\d+(?:\.\d+)*)?$/,
+  /^ruby(?:\d+(?:\.\d+)*)?$/,
+  /^php(?:\d+(?:\.\d+)*)?$/,
+  /^lua(?:\d+(?:\.\d+)*)?$/,
+];
+
+export function isUnsupportedSourceInterpreter(executableBaseName: string): boolean {
+  const normalized = executableBaseName.toLowerCase();
+  return (
+    UNSUPPORTED_SOURCE_INTERPRETER_NAMES.has(normalized) ||
+    UNSUPPORTED_SOURCE_INTERPRETER_PATTERNS.some((pattern) => pattern.test(normalized))
+  );
+}
 const ENV_VALUE_OPTIONS = new Set(["-u", "--unset", "-C", "--chdir"]);
 const ASSIGNMENT_PREFIX_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
