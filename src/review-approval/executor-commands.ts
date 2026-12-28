@@ -394,6 +394,7 @@ function validateCommandWithState(
   if (depth >= MAX_RECURSION_DEPTH) {
     return addProblem(state.problems, label, "exceeded maximum command recursion depth");
   }
+  const initialBranchDepth = scope.branchDepth;
   const scopeStack: DirectoryScope[] = [];
   for (const event of tokenizeShellEvents(command)) {
     if (event.kind === "syntaxError") {
@@ -404,6 +405,9 @@ function validateCommandWithState(
       scope.lastOperator = null;
       scope.branchDepth = 0;
     } else if (event.kind === "subshellExit") {
+      if (scope.branchDepth !== 0) {
+        return addProblem(state.problems, label, "unbalanced branch inside subshell");
+      }
       const restored = scopeStack.pop();
       if (!restored) return addProblem(state.problems, label, "unbalanced subshell exit");
       Object.assign(scope, restored);
@@ -411,8 +415,10 @@ function validateCommandWithState(
       scope.branchDepth += 1;
       scope.lastOperator = null;
     } else if (event.kind === "branchExit") {
-      if (scope.branchDepth <= 0)
+      const minimumBranchDepth = scopeStack.length > 0 ? 0 : initialBranchDepth;
+      if (scope.branchDepth <= minimumBranchDepth) {
         return addProblem(state.problems, label, "unbalanced branch exit");
+      }
       scope.branchDepth -= 1;
       scope.lastOperator = null;
     } else if (event.kind === "operator") scope.lastOperator = event.operator;
@@ -421,7 +427,7 @@ function validateCommandWithState(
       scope.lastOperator = null;
     }
   }
-  if (scopeStack.length !== 0 || scope.branchDepth !== 0) {
+  if (scopeStack.length !== 0 || scope.branchDepth !== initialBranchDepth) {
     addProblem(state.problems, label, "unbalanced subshell or branch markers");
   }
 }

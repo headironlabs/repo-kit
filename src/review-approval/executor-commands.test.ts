@@ -162,6 +162,7 @@ describe("source, bash script recursion, hardlinks, and local executables", () =
       writeTextFile(root, "tools/helper.ts", "export const ok = true;\n");
       writeTextFile(root, "src/helper.ts", "export const bad = true;\n");
       writeTextFile(root, "tools/good.sh", "node tools/helper.ts\n");
+      writeTextFile(root, "tools/subshell-branch.sh", "(if true; then echo ok; fi)\n");
       writeTextFile(root, "tools/cd-to-src.sh", "cd src\n");
       writeTextFile(root, "tools/evil.sh", "node src/helper.ts\n");
       writeTextFile(root, "tools/child-cd.sh", "cd tools\nnode helper.ts\n");
@@ -175,6 +176,14 @@ describe("source, bash script recursion, hardlinks, and local executables", () =
 
       const propagated = runCommand(root, "source tools/cd-to-src.sh && node helper.ts");
       assert.ok(propagated.problems.some((item) => item.includes("non-frozen")));
+
+      assert.deepEqual(runCommand(root, "false && source tools/good.sh").problems, []);
+      assert.deepEqual(runCommand(root, "false && source tools/subshell-branch.sh").problems, []);
+      assert.ok(
+        runCommand(root, "false && source tools/cd-to-src.sh").problems.some((item) =>
+          item.includes("conditional"),
+        ),
+      );
 
       const badBashFile = runCommand(root, "bash tools/evil.sh");
       assert.ok(badBashFile.problems.some((item) => item.includes("non-frozen")));
