@@ -250,8 +250,7 @@ export function validateAllowlistedBareCommand(
     const shortFlag = !name.startsWith("--");
     const forbidden =
       (commandName === "printf" && (name === "-v" || (shortFlag && name.includes("v")))) ||
-      (commandName === "prettier" &&
-        (name === "--config" || name === "--plugin" || (shortFlag && name.includes("c")))) ||
+      (commandName === "prettier" && (name === "--config" || name === "--plugin")) ||
       (commandName === "markdownlint-cli2" &&
         (name === "--config" || name.toLowerCase() === "--configpointer")) ||
       (commandName === "cargo" &&

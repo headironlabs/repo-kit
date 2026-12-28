@@ -108,6 +108,7 @@ describe("closed-world default-deny command validation", () => {
       assert.deepEqual(runCommand(root, "printf -- '-v\\n'"), []);
       assert.deepEqual(runCommand(root, "tsc -p tsconfig.json --noEmit"), []);
       assert.deepEqual(runCommand(root, "prettier --check README.md"), []);
+      assert.deepEqual(runCommand(root, "prettier -c README.md"), []);
       assert.deepEqual(runCommand(root, "markdownlint-cli2 README.md"), []);
       assert.deepEqual(runCommand(root, "cargo test --workspace --locked"), []);
       assert.deepEqual(runCommand(root, "rustc --version"), []);
@@ -129,7 +130,6 @@ describe("closed-world default-deny command validation", () => {
         "rustc @args.txt",
         "rustfmt --config-path src/rustfmt.toml",
         "prettier --config src/evil.mjs --check README.md",
-        "prettier -c src/evil.mjs --check README.md",
         "prettier --plugin evil --check README.md",
         "markdownlint-cli2 --config src/evil.json README.md",
         "markdownlint-cli2 --configPointer /x README.md",
