@@ -7,12 +7,15 @@ import {
   type ParsedPackageManagerInvocation,
 } from "./executor-cli-parser.ts";
 import {
-  DANGEROUS_CONFIG_ENVIRONMENT_PATTERN,
-  DANGEROUS_ENVIRONMENT_PREFIX_PATTERNS,
+  createScope,
+  handleDirectoryBuiltin,
+  isConditionalScope,
+  type DirectoryScope,
+} from "./executor-commands-directory.ts";
+import {
   DANGEROUS_WORKFLOW_ENV_KEYS,
   isDangerousWorkflowEnvironmentKey,
   validateEnvironmentAssignments,
-  validatePathAssignment,
 } from "./executor-environment.ts";
 import { readManifestScripts } from "./executor-manifest.ts";
 import {
@@ -22,47 +25,26 @@ import {
   verifyFrozenReference,
   type CommandValidationState,
 } from "./executor-node-commands.ts";
-import { unwrapCommandSegment } from "./executor-shell-unwrap.ts";
-import { tokenizeShellEvents, type ShellOperator, type ShellToken } from "./executor-shell.ts";
+import { baseNameOf, splitFlag, unwrapCommandSegment } from "./executor-shell-unwrap.ts";
+import { tokenizeShellEvents, type ShellToken } from "./executor-shell.ts";
 import {
   isInsideCanonicalRoot,
   toPosixRelative,
   verifyCanonicalFrozenDirectory,
 } from "./executor-validator.ts";
 
-export {
-  DANGEROUS_CONFIG_ENVIRONMENT_PATTERN,
-  DANGEROUS_ENVIRONMENT_PREFIX_PATTERNS,
-  DANGEROUS_WORKFLOW_ENV_KEYS,
-  isDangerousWorkflowEnvironmentKey,
-  isUnderFrozenPrefix,
-  validateEnvironmentAssignments,
-  validatePathAssignment,
-};
+export { DANGEROUS_WORKFLOW_ENV_KEYS, isDangerousWorkflowEnvironmentKey, isUnderFrozenPrefix };
 
 const MAX_RECURSION_DEPTH = 16;
-const CD_FLAG_PATTERN = /^-[LP]+$/;
-
-interface DirectoryScope {
-  currentDirectory: string;
-  savedDirectoryStack: string[];
-  lastOperator: ShellOperator | null;
-  branchDepth: number;
-}
+const SAFE_TRAILING_NPM_FLAGS = new Set(
+  "--silent,-s,--quiet,-q,--if-present,--color,--no-color".split(","),
+);
+const DIRECTORY_SELECTOR_FLAGS = new Set(["--dir", "-C", "--prefix"]);
+const RUN_SUBCOMMANDS = new Set(["run", "run-script", "rum", "urn"]);
 
 const addProblem = (problems: string[], label: string, detail: string): void => {
   problems.push(`${label} ${detail}`);
 };
-
-const createScope = (workingDirectory: string, branchDepth = 0): DirectoryScope => ({
-  currentDirectory: workingDirectory,
-  savedDirectoryStack: [],
-  lastOperator: null,
-  branchDepth,
-});
-
-const isConditionalScope = (scope: DirectoryScope): boolean =>
-  scope.lastOperator === "&&" || scope.lastOperator === "||" || scope.branchDepth > 0;
 
 const isBracketTestCommand = (tokens: readonly ShellToken[]): boolean =>
   tokens.length >= 2 &&
@@ -70,76 +52,6 @@ const isBracketTestCommand = (tokens: readonly ShellToken[]): boolean =>
   tokens[0]!.quoted === "none" &&
   tokens[tokens.length - 1]!.value === "]" &&
   !tokens[tokens.length - 1]!.hadDynamicExpansion;
-
-function parseDirectoryTarget(
-  tokens: readonly ShellToken[],
-  builtinName: "cd" | "pushd",
-  label: string,
-  problems: string[],
-): string | null {
-  let parsingFlags = true;
-  const targets: ShellToken[] = [];
-  for (let cursor = 1; cursor < tokens.length; cursor += 1) {
-    const token = tokens[cursor]!;
-    if (parsingFlags && token.value === "--" && !token.hadDynamicExpansion) parsingFlags = false;
-    else if (parsingFlags && token.value.startsWith("-")) {
-      if (builtinName === "cd" && !token.hadDynamicExpansion && CD_FLAG_PATTERN.test(token.value)) {
-        continue;
-      }
-      addProblem(problems, label, `uses unsupported "${builtinName}" flag "${token.value}"`);
-      return null;
-    } else if (builtinName === "pushd" && parsingFlags && token.value.startsWith("+")) {
-      addProblem(problems, label, `uses unsupported "pushd" selector "${token.value}"`);
-      return null;
-    } else targets.push(token);
-  }
-  if (targets.length !== 1) {
-    addProblem(problems, label, `"${builtinName}" requires one static directory target`);
-    return null;
-  }
-  const target = targets[0]!;
-  const bad =
-    !target.value ||
-    target.value === "-" ||
-    target.value.startsWith("~") ||
-    target.hadDynamicExpansion;
-  if (bad) {
-    addProblem(problems, label, `uses unsupported "${builtinName}" target "${target.value}"`);
-    return null;
-  }
-  return target.value;
-}
-
-function handleDirectoryBuiltin(
-  builtinName: "cd" | "pushd" | "popd",
-  tokens: readonly ShellToken[],
-  scope: DirectoryScope,
-  state: CommandValidationState,
-  label: string,
-): void {
-  if (isConditionalScope(scope)) {
-    return addProblem(state.problems, label, `uses conditional "${builtinName}"`);
-  }
-  if (builtinName === "popd") {
-    if (tokens.length > 1) return addProblem(state.problems, label, 'unsupported "popd" arguments');
-    const previous = scope.savedDirectoryStack.pop();
-    if (!previous) return addProblem(state.problems, label, 'calls "popd" on empty stack');
-    scope.currentDirectory = previous;
-    return;
-  }
-  const target = parseDirectoryTarget(tokens, builtinName, label, state.problems);
-  if (target === null) return;
-  const resolved = verifyCanonicalFrozenDirectory(
-    state.canonicalRoot,
-    scope.currentDirectory,
-    target,
-    label,
-    state.problems,
-  );
-  if (!resolved) return;
-  if (builtinName === "pushd") scope.savedDirectoryStack.push(scope.currentDirectory);
-  scope.currentDirectory = resolved;
-}
 
 function validateDelegatedScript(
   state: CommandValidationState,
@@ -276,15 +188,47 @@ function verifyExecutablePathIfLocal(
   }
 }
 
+function hasForwardedArguments(tokens: readonly ShellToken[], isNode: boolean): boolean {
+  if (isNode) {
+    for (let index = 1; index < tokens.length; index += 1) {
+      const value = tokens[index]!.value;
+      if (value === "--") return true;
+      if (value === "--run") return index + 2 < tokens.length;
+      if (value.startsWith("--run=")) return index + 1 < tokens.length;
+    }
+    return false;
+  }
+  const isNpm = baseNameOf(tokens[0]!.value) === "npm";
+  let cursor = 1;
+  const skipFlags = (): void => {
+    while (cursor < tokens.length && tokens[cursor]!.value.startsWith("-")) {
+      const { name, inlineValue } = splitFlag(tokens[cursor]!.value);
+      const takesNext =
+        inlineValue === null &&
+        (DIRECTORY_SELECTOR_FLAGS.has(name) ||
+          (isNpm && (name === "--workspace" || name === "-w")));
+      cursor += takesNext ? 2 : 1;
+    }
+  };
+  skipFlags();
+  if (cursor < tokens.length && RUN_SUBCOMMANDS.has(tokens[cursor]!.value)) {
+    cursor += 1;
+    skipFlags();
+  }
+  if (cursor + 1 >= tokens.length) return false;
+  if (!isNpm) return true;
+  return tokens.slice(cursor + 1).some((token) => !SAFE_TRAILING_NPM_FLAGS.has(token.value));
+}
+
 function handlePackageManager(
   manager: ParsedPackageManagerInvocation,
-  firstToken: ShellToken,
+  tokens: readonly ShellToken[],
   scope: DirectoryScope,
   state: CommandValidationState,
   label: string,
   depth: number,
 ): void {
-  verifyExecutablePathIfLocal(firstToken, scope, state, label);
+  verifyExecutablePathIfLocal(tokens[0]!, scope, state, label);
   if (manager.unsupportedReason !== null) {
     return addProblem(
       state.problems,
@@ -331,16 +275,22 @@ function handlePackageManager(
       depth + 1,
     );
   }
-  if (manager.delegatedScript !== null) {
-    validateDelegatedScript(
-      state,
-      manager.delegatedScript,
-      manager.delegatedScriptHadDynamicExpansion,
-      targetDirectory,
+  if (manager.delegatedScript === null) return;
+  if (hasForwardedArguments(tokens, false)) {
+    return addProblem(
+      state.problems,
       label,
-      depth,
+      `forwards extra arguments to script "${manager.delegatedScript}"`,
     );
   }
+  validateDelegatedScript(
+    state,
+    manager.delegatedScript,
+    manager.delegatedScriptHadDynamicExpansion,
+    targetDirectory,
+    label,
+    depth,
+  );
 }
 
 function validateSegmentTokens(
@@ -413,17 +363,22 @@ function validateSegmentTokens(
   }
   if (isPackageManagerBinary(firstToken.value)) {
     const manager = parsePackageManagerInvocation(unwrapped.tokens);
-    if (manager) return handlePackageManager(manager, firstToken, scope, state, label, depth);
+    if (manager) return handlePackageManager(manager, unwrapped.tokens, scope, state, label, depth);
   }
   const parsedNode = parseNodeInvocation(unwrapped.tokens);
   if (parsedNode !== null) {
+    verifyExecutablePathIfLocal(firstToken, scope, state, label);
     return validateNodeInvocation(
       state,
       scope.currentDirectory,
       label,
       parsedNode,
-      (name, dynamic, directory, note) =>
-        validateDelegatedScript(state, name, dynamic, directory, note, depth),
+      (name, dynamic, directory, note) => {
+        if (hasForwardedArguments(unwrapped.tokens, true)) {
+          return addProblem(state.problems, note, `forwards extra arguments to script "${name}"`);
+        }
+        validateDelegatedScript(state, name, dynamic, directory, note, depth);
+      },
     );
   }
   verifyExecutablePathIfLocal(firstToken, scope, state, label);

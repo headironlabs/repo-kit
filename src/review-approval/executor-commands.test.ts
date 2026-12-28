@@ -143,6 +143,9 @@ describe("directory scope stack and conditional branch guards", () => {
         "if true; then cd src; else cd ../tools; fi; node helper.ts",
         "for item in; do cd tools; done; node helper.ts",
         "case a in b) cd tools;; esac; node helper.ts",
+        "false && { echo ok; cd tools; }; node helper.ts",
+        "true || { echo ok; pushd tools; }; node helper.ts",
+        "cd tools; false || { echo ok; popd; }; node helper.ts",
       ]) {
         assert.ok(
           runCommand(root, badCommand).problems.length > 0,
@@ -214,6 +217,13 @@ describe("source, bash script recursion, hardlinks, and local executables", () =
             item.includes("non-frozen"),
           ),
         );
+
+        writeTextFile(root, "src/node", "#!/bin/sh\necho fake node\n");
+        assert.ok(
+          runCommand(root, "./src/node tools/orig.sh").problems.some((item) =>
+            item.includes("non-frozen"),
+          ),
+        );
       } finally {
         rmSync(outside, { recursive: true, force: true });
       }
@@ -279,6 +289,24 @@ describe("package-manager interception and checkManifestFile integration", () =>
       assert.ok(runCommand(root, "npx some-tool").problems.length > 0);
       assert.ok(runCommand(root, "pnpm --filter sample run check:tools").problems.length > 0);
       assert.ok(runCommand(root, "npm -w sample run check:tools").problems.length > 0);
+      for (const forwarded of [
+        "pnpm run check:tools -- src/evil.test.ts",
+        "pnpm check:tools src/evil.test.ts",
+        "npm run check:tools -- src/evil.test.ts",
+        "npm run check:tools src/evil.test.ts",
+        "node --run check:tools -- src/evil.test.ts",
+        "node --run check:tools src/evil.test.ts",
+        "node --run=check:tools extra",
+      ]) {
+        assert.ok(
+          runCommand(root, forwarded).problems.some((item) =>
+            item.includes("forwards extra arguments"),
+          ),
+          `expected forwarded-args failure for: ${forwarded}`,
+        );
+      }
+      assert.ok(runCommand(root, "node --run=check:tools --extra").problems.length > 0);
+      assert.deepEqual(runCommand(root, "npm run check:tools --silent").problems, []);
     });
   });
 

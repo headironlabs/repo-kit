@@ -312,7 +312,7 @@ function walkPlainWord(word: unknown, context: WalkContext): void {
 function walkCompoundCommand(command: SyntaxNode, commandType: string, context: WalkContext): void {
   if (commandType === "Subshell")
     return walkSubshellStatements(collectNodes(command.Stmts), context);
-  if (commandType === "Block") return walkStatementList(collectNodes(command.Stmts), context);
+  if (commandType === "Block") return walkBranchStatements(collectNodes(command.Stmts), context);
   if (commandType === "BinaryCmd") return walkBinaryCommand(command, context);
   if (commandType === "IfClause") return walkIfClause(command, context);
   if (commandType === "WhileClause") {
