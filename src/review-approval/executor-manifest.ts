@@ -77,18 +77,25 @@ const failNull = (problems: string[], message: string): null => {
   return null;
 };
 
-function readRegularNoFollow<Result>(
+export function readRegularNoFollow<Result>(
   filePath: string,
   reader: (descriptor: number) => Result,
 ): Result | null {
   let descriptor: number | null = null;
   try {
     const expectedMetadata = lstatSync(filePath);
-    if (expectedMetadata.isSymbolicLink() || !expectedMetadata.isFile()) return null;
+    if (
+      expectedMetadata.isSymbolicLink() ||
+      !expectedMetadata.isFile() ||
+      expectedMetadata.nlink > 1
+    ) {
+      return null;
+    }
     descriptor = openSync(filePath, OPEN_NO_FOLLOW_FLAGS);
     const openedMetadata = fstatSync(descriptor);
     const unchanged =
       openedMetadata.isFile() &&
+      openedMetadata.nlink === 1 &&
       openedMetadata.dev === expectedMetadata.dev &&
       openedMetadata.ino === expectedMetadata.ino;
     return unchanged ? reader(descriptor) : null;
@@ -99,7 +106,7 @@ function readRegularNoFollow<Result>(
   }
 }
 
-function isNodeShebangLine(firstLine: string): boolean {
+export function isNodeShebangLine(firstLine: string): boolean {
   if (!firstLine.startsWith("#!") || firstLine.includes("\0")) return false;
   const tokens = firstLine.slice(2).trim().split(/\s+/).filter(Boolean);
   const executable = tokens[0];
@@ -119,7 +126,7 @@ function isNodeShebangLine(firstLine: string): boolean {
   return false;
 }
 
-function hasNodeShebang(filePath: string): boolean {
+export function hasNodeShebang(filePath: string): boolean {
   return (
     readRegularNoFollow(filePath, (descriptor) => {
       const buffer = Buffer.alloc(512);
