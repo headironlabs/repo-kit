@@ -83,6 +83,9 @@ export function hasCanonicalRegularStat(
   if (kind === "file" ? !stat.isFile() : !stat.isDirectory()) {
     return { ok: false, reason: `not a regular ${kind}` };
   }
+  if (kind === "file" && stat.nlink > 1) {
+    return { ok: false, reason: "hardlinked file" };
+  }
   try {
     if (realpathSync(candidateAbsolute) !== candidateAbsolute) {
       return { ok: false, reason: "traverses a symbolic link" };

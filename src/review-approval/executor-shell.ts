@@ -188,7 +188,9 @@ function readWord(
     singlePartType === "SglQuoted" ? "single" : singlePartType === "DblQuoted" ? "double" : "none";
   const accumulator: WordAccumulator = {
     value: "",
+    pathSafeValue: "",
     hadDynamicExpansion: false,
+    hasNonPathDynamicExpansion: false,
     hadEscape:
       parts.length > 1 &&
       parts.some((part) => part.Type === "SglQuoted" || part.Type === "DblQuoted"),
@@ -198,6 +200,10 @@ function readWord(
     value: accumulator.value,
     quoted,
     hadDynamicExpansion: accumulator.hadDynamicExpansion,
+    ...(accumulator.hasNonPathDynamicExpansion ? { hasNonPathDynamicExpansion: true } : {}),
+    ...(accumulator.pathSafeValue !== accumulator.value
+      ? { pathSafeValue: accumulator.pathSafeValue }
+      : {}),
     ...(accumulator.hadEscape ? { hadEscape: true } : {}),
   };
 }
@@ -236,6 +242,10 @@ function readAssignment(
     value: `${name}${operator}${valueToken.value}`,
     quoted: "none",
     hadDynamicExpansion: valueToken.hadDynamicExpansion,
+    ...(valueToken.hasNonPathDynamicExpansion ? { hasNonPathDynamicExpansion: true } : {}),
+    ...(valueToken.pathSafeValue !== undefined
+      ? { pathSafeValue: `${name}${operator}${valueToken.pathSafeValue}` }
+      : {}),
     hasBareAssignmentPrefix: true,
   };
 }
@@ -276,13 +286,19 @@ function walkBinaryCommand(command: SyntaxNode, context: WalkContext): void {
   });
 }
 
+function walkBranchStatements(statements: readonly SyntaxNode[], context: WalkContext): void {
+  context.events.push({ kind: "branchEnter" });
+  walkStatementList(statements, context);
+  context.events.push({ kind: "branchExit" });
+}
+
 function walkIfClause(node: SyntaxNode, context: WalkContext): void {
   const conditions = collectNodes(node.Cond);
   if (conditions.length > 0) {
-    walkStatementList(conditions, context);
+    walkBranchStatements(conditions, context);
     context.events.push({ kind: "operator", operator: ";" });
   }
-  walkStatementList(collectNodes(node.Then), context);
+  walkBranchStatements(collectNodes(node.Then), context);
   if (isRecord(node.Else)) {
     context.events.push({ kind: "operator", operator: ";" });
     walkIfClause(node.Else, context);
@@ -300,9 +316,9 @@ function walkCompoundCommand(command: SyntaxNode, commandType: string, context: 
   if (commandType === "BinaryCmd") return walkBinaryCommand(command, context);
   if (commandType === "IfClause") return walkIfClause(command, context);
   if (commandType === "WhileClause") {
-    walkStatementList(collectNodes(command.Cond), context);
+    walkBranchStatements(collectNodes(command.Cond), context);
     context.events.push({ kind: "operator", operator: ";" });
-    return walkStatementList(collectNodes(command.Do), context);
+    return walkBranchStatements(collectNodes(command.Do), context);
   }
   if (commandType === "ForClause") {
     const loop = isRecord(command.Loop) ? command.Loop : undefined;
@@ -315,13 +331,13 @@ function walkCompoundCommand(command: SyntaxNode, commandType: string, context: 
       );
     else if (loop)
       recordSyntaxError(context, `Unsupported shfmt loop type: ${loopType ?? "unknown"}`);
-    return walkStatementList(collectNodes(command.Do), context);
+    return walkBranchStatements(collectNodes(command.Do), context);
   }
   if (commandType === "CaseClause") {
     walkPlainWord(command.Word, context);
     for (const item of collectNodes(command.Items)) {
       collectNodes(item.Patterns).forEach((pattern) => walkPlainWord(pattern, context));
-      walkStatementList(collectNodes(item.Stmts), context);
+      walkBranchStatements(collectNodes(item.Stmts), context);
     }
     return;
   }

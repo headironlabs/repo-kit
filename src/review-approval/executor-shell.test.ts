@@ -308,4 +308,44 @@ describe("executor-shell stdin redirects and syntax errors", () => {
       rmSync(temporaryRoot, { recursive: true, force: true });
     }
   });
+
+  it("emits balanced branchEnter/branchExit events for if/elif/else, while, for, and case", () => {
+    const scripts = [
+      "if a; then b; elif c; then d; else e; fi",
+      "while a; do b; done",
+      "for item in 1 2; do b; done",
+      "case $item in a) b;; c) d;; esac",
+    ];
+    const expectedCounts = [5, 2, 1, 2];
+    for (let index = 0; index < scripts.length; index += 1) {
+      const events = tokenizeShellEvents(scripts[index]!);
+      assertBalancedSubshells(events);
+      let depth = 0;
+      let enters = 0;
+      for (const event of events) {
+        if (event.kind === "branchEnter") {
+          depth += 1;
+          enters += 1;
+        } else if (event.kind === "branchExit") {
+          depth -= 1;
+          assert.ok(depth >= 0, `branchExit before branchEnter in ${scripts[index]}`);
+        }
+      }
+      assert.equal(depth, 0, `unbalanced branch markers in ${scripts[index]}`);
+      assert.equal(enters, expectedCounts[index], scripts[index]!);
+    }
+  });
+
+  it("preserves plain PATH expansion metadata through assignment tokenization", () => {
+    const safeEvents = tokenizeShellEvents('export PATH="/opt/cargo/bin:$PATH"');
+    const safeSegment = safeEvents.find((event) => event.kind === "segment");
+    assert.ok(safeSegment);
+    assert.equal(safeSegment.tokens[1]?.pathSafeValue, "PATH=/opt/cargo/bin:$PATH");
+    assert.equal(safeSegment.tokens[1]?.hasNonPathDynamicExpansion, undefined);
+
+    const unsafeEvents = tokenizeShellEvents('export PATH="$(echo /bin):$PATH"');
+    const unsafeSegment = unsafeEvents.find((event) => event.kind === "segment");
+    assert.ok(unsafeSegment);
+    assert.equal(unsafeSegment.tokens[1]?.hasNonPathDynamicExpansion, true);
+  });
 });

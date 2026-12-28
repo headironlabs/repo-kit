@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -124,6 +132,18 @@ describe("symlinks and deterministic directory traversal", () => {
         hasCanonicalRegularStat(root, path.join(toolsDir, "parent-link/a-first.ts"), "file"),
         { ok: false, reason: "traverses a symbolic link" },
       );
+      const hardlinkSource = writeTextFile(root, "tools/original.ts", "export const item = 3;\n");
+      const hardlinkCopy = path.join(toolsDir, "hardlink.ts");
+      linkSync(hardlinkSource, hardlinkCopy);
+      assert.deepEqual(hasCanonicalRegularStat(root, hardlinkSource, "file"), {
+        ok: false,
+        reason: "hardlinked file",
+      });
+      assert.deepEqual(hasCanonicalRegularStat(root, hardlinkCopy, "file"), {
+        ok: false,
+        reason: "hardlinked file",
+      });
+      rmSync(hardlinkCopy);
       const missingProblems: string[] = [];
       assert.deepEqual(
         collectRegularDirectoryFiles(root, path.join(toolsDir, "absent"), missingProblems),

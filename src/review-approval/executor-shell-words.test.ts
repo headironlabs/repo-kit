@@ -41,7 +41,13 @@ function createCallbacks(recorded: string[]): WordWalkCallbacks {
 function scanParts(parts: readonly SyntaxNode[], flags: WordFlags = PLAIN_WORD_FLAGS) {
   const context = createTestContext();
   const recorded: string[] = [];
-  const accumulator: WordAccumulator = { value: "", hadDynamicExpansion: false, hadEscape: false };
+  const accumulator: WordAccumulator = {
+    value: "",
+    pathSafeValue: "",
+    hadDynamicExpansion: false,
+    hasNonPathDynamicExpansion: false,
+    hadEscape: false,
+  };
   walkWordParts(parts, context, flags, createCallbacks(recorded), accumulator);
   return { accumulator, context, recorded };
 }
@@ -189,5 +195,49 @@ describe("executor-shell-words helper invariants", () => {
       quoted: "none",
       hadDynamicExpansion: false,
     });
+  });
+
+  it("tracks plain PATH parameter expansions separately from non-PATH dynamic parts", () => {
+    const plainShort = scanParts([
+      { Type: "Lit", Value: "/opt/bin:" },
+      { Type: "ParamExp", Short: true, Param: { Value: "PATH" } },
+    ]);
+    assert.equal(plainShort.accumulator.hadDynamicExpansion, true);
+    assert.equal(plainShort.accumulator.hasNonPathDynamicExpansion, false);
+    assert.equal(plainShort.accumulator.pathSafeValue, "/opt/bin:$PATH");
+    assert.equal(plainShort.accumulator.value, "/opt/bin:");
+
+    const plainBraced = scanParts([
+      { Type: "ParamExp", Rbrace: 6, Param: { Value: "PATH" } },
+      { Type: "Lit", Value: ":/usr/bin" },
+    ]);
+    assert.equal(plainBraced.accumulator.hasNonPathDynamicExpansion, false);
+    assert.equal(plainBraced.accumulator.pathSafeValue, "$PATH:/usr/bin");
+
+    for (const part of [
+      { Type: "ParamExp", Param: { Value: "PATH" }, Exp: { Op: ":-" } },
+      { Type: "ParamExp", Param: { Value: "PATH" }, Repl: { Orig: {} } },
+      { Type: "ParamExp", Param: { Value: "PATH" }, Length: true },
+      { Type: "ParamExp", Param: { Value: "PATH" }, Excl: true },
+      { Type: "ParamExp", Param: { Value: "PATH" }, Index: { Type: "Word" } },
+      { Type: "ParamExp", Short: true, Param: { Value: "PWD" } },
+      { Type: "CmdSubst", Stmts: [{}] },
+    ] as const) {
+      const outcome = scanParts([part]);
+      assert.equal(
+        outcome.accumulator.hasNonPathDynamicExpansion,
+        true,
+        `expected non-PATH dynamic for ${JSON.stringify(part)}`,
+      );
+    }
+
+    const literalDollarSplit = scanParts([
+      { Type: "DblQuoted", Parts: [{ Type: "Lit", Value: "\\$" }] },
+      { Type: "DblQuoted", Parts: [{ Type: "Lit", Value: "PATH" }] },
+    ]);
+    assert.equal(literalDollarSplit.accumulator.hasNonPathDynamicExpansion, true);
+
+    const singleQuotedDollar = scanParts([{ Type: "SglQuoted", Value: "$PATH:/usr/bin" }]);
+    assert.equal(singleQuotedDollar.accumulator.hasNonPathDynamicExpansion, true);
   });
 });

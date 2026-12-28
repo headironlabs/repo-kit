@@ -157,6 +157,35 @@ describe("parsePackageManagerInvocation closed-world npm and pnpm", () => {
   });
 });
 
+describe("parsePackageManagerInvocation dynamic directory selectors", () => {
+  it("propagates directoryOverrideHadDynamicExpansion for inline, attached, and separate flags", () => {
+    const separateDynamicCases = [
+      'pnpm --dir "packages/sample$X" run check:tools',
+      'npm --prefix "packages/$X" run check:tools',
+    ];
+    for (const command of separateDynamicCases) {
+      const parsed = parsePackageManagerInvocation(firstSegmentTokens(command));
+      assert.ok(parsed, command);
+      assert.equal(parsed.unsupportedReason, null, command);
+      assert.equal(parsed.directoryOverrideHadDynamicExpansion, true, command);
+    }
+    const inlineDynamicCases = [
+      'pnpm --dir="packages/$X" run check:tools',
+      'pnpm -C"$X" run check:tools',
+    ];
+    for (const command of inlineDynamicCases) {
+      const parsed = parsePackageManagerInvocation(firstSegmentTokens(command));
+      assert.ok(parsed, command);
+      assert.match(parsed.unsupportedReason ?? "", /Unsupported dynamic package manager flag/);
+    }
+    const staticParsed = parsePackageManagerInvocation(
+      firstSegmentTokens("pnpm --dir packages/sample run check:tools"),
+    );
+    assert.ok(staticParsed);
+    assert.equal(staticParsed.directoryOverrideHadDynamicExpansion, false);
+  });
+});
+
 describe("parsePackageManagerInvocation fail-closed rules", () => {
   it("rejects unsupported managers, runners, separators, forbidden subcommands, and dangerous flags", () => {
     const cases: ReadonlyArray<readonly [readonly string[], RegExp]> = [
