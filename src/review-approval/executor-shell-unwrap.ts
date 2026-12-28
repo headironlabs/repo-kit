@@ -21,6 +21,7 @@ export type ShellScriptInvocation =
 export interface UnwrappedCommandSegment {
   readonly assignments: readonly EnvironmentAssignment[];
   readonly tokens: readonly ShellToken[];
+  readonly consumedExecutableTokens: readonly ShellToken[];
   readonly shellInvocation: ShellScriptInvocation | null;
   readonly inertLookup: boolean;
   readonly externalExecution: boolean;
@@ -46,13 +47,18 @@ const BUILTIN_NAMES = new Set([
   "eval",
   "source",
 ]);
-const SHELL_EXECUTABLES = new Set(["sh", "bash", "zsh", "dash"]);
+const SHELL_EXECUTABLES = new Set(["sh", "bash", "zsh", "dash", "ash", "ksh"]);
+const UNSUPPORTED_EXTERNAL_WRAPPERS = new Set(
+  "nice,nohup,timeout,stdbuf,setsid,sudo,doas,chrt,ionice,taskset,flock,watch,xargs,strace,ltrace".split(
+    ",",
+  ),
+);
 const SHELL_ALLOWED_LONG_FLAGS = new Set(["--posix", "--norc", "--noprofile"]);
 const SHELL_SHORT_OPTIONS = "euoxlpf";
 const SHADOWABLE_COMMANDS = new Set([
   ...DECLARATION_BUILTINS,
   "builtin",
-  ..."node,npm,pnpm,yarn,bun,npx,pnpx,bunx,env,command,exec,time,cd,pushd,popd,sh,bash,zsh,dash,source,.,eval,pnpm.sh".split(
+  ..."node,npm,pnpm,yarn,bun,npx,pnpx,bunx,env,command,exec,time,cd,pushd,popd,sh,bash,zsh,dash,ash,ksh,source,.,eval,pnpm.sh".split(
     ",",
   ),
 ]);
@@ -64,6 +70,7 @@ const buildResult = (
 ): UnwrappedCommandSegment => ({
   assignments,
   tokens,
+  consumedExecutableTokens: overrides.consumedExecutableTokens ?? [],
   shellInvocation: overrides.shellInvocation ?? null,
   inertLookup: overrides.inertLookup ?? false,
   externalExecution: overrides.externalExecution ?? false,
@@ -288,9 +295,15 @@ function unwrapShell(
   start: number,
   assignments: readonly EnvironmentAssignment[],
   externalExecution: boolean,
+  consumedExecutableTokens: readonly ShellToken[],
 ): UnwrappedCommandSegment {
+  const consumed = [...consumedExecutableTokens, tokens[start]!];
   const fail = (unsupportedReason: string) =>
-    buildResult(assignments, tokens.slice(start), { externalExecution, unsupportedReason });
+    buildResult(assignments, tokens.slice(start), {
+      consumedExecutableTokens: consumed,
+      externalExecution,
+      unsupportedReason,
+    });
   let cursor = start + 1;
   let readInline = false;
   while (cursor < tokens.length) {
@@ -325,6 +338,7 @@ function unwrapShell(
   if (readInline) {
     return target
       ? buildResult(assignments, [], {
+          consumedExecutableTokens: consumed,
           externalExecution,
           shellInvocation: {
             kind: "inline",
@@ -340,6 +354,7 @@ function unwrapShell(
     assignments,
     baseNameOf(target.value) === "pnpm.sh" ? [target, ...argumentTokens] : [],
     {
+      consumedExecutableTokens: consumed,
       externalExecution,
       shellInvocation: {
         kind: "file",
@@ -353,6 +368,7 @@ function unwrapShell(
 
 export function unwrapCommandSegment(rawTokens: readonly ShellToken[]): UnwrappedCommandSegment {
   const assignments: EnvironmentAssignment[] = [];
+  const consumedExecutableTokens: ShellToken[] = [];
   let cursor = 0;
   let externalExecution = false;
   while (
@@ -364,15 +380,19 @@ export function unwrapCommandSegment(rawTokens: readonly ShellToken[]): Unwrappe
   while (cursor < rawTokens.length) {
     const head = rawTokens[cursor]!;
     const fail = (unsupportedReason: string) =>
-      buildResult(assignments, rawTokens.slice(cursor), { externalExecution, unsupportedReason });
+      buildResult(assignments, rawTokens.slice(cursor), {
+        consumedExecutableTokens,
+        externalExecution,
+        unsupportedReason,
+      });
     if (!externalExecution) {
       if (isBareToken(head) && INERT_CLOSING_KEYWORDS.has(head.value))
         return cursor + 1 < rawTokens.length
           ? fail(`Unexpected trailing tokens after shell keyword "${head.value}"`)
-          : buildResult(assignments, []);
+          : buildResult(assignments, [], { consumedExecutableTokens });
       if (isBareToken(head) && head.value === "function") {
         const error = validateFunctionDeclaration(rawTokens, cursor);
-        return error ? fail(error) : buildResult(assignments, []);
+        return error ? fail(error) : buildResult(assignments, [], { consumedExecutableTokens });
       }
       const parsedAssignment = parseAssignment(head, "bare");
       if (parsedAssignment) {
@@ -384,13 +404,27 @@ export function unwrapCommandSegment(rawTokens: readonly ShellToken[]): Unwrappe
     const builtinName = externalExecution ? null : matchBuiltinName(head);
     if (builtinName && DECLARATION_BUILTINS.has(builtinName)) {
       const error = consumeDeclaration(builtinName, rawTokens, cursor, assignments);
-      return error ? fail(error) : buildResult(assignments, []);
+      return error ? fail(error) : buildResult(assignments, [], { consumedExecutableTokens });
     }
     if (builtinName === "eval") return fail('Unsupported dynamic shell builtin "eval"');
     const baseName = head.hadDynamicExpansion ? "" : baseNameOf(head.value);
+    if (externalExecution && baseName === "command") {
+      consumedExecutableTokens.push(head);
+      return fail('Unsupported external wrapper "command"');
+    }
+    if (UNSUPPORTED_EXTERNAL_WRAPPERS.has(baseName)) {
+      consumedExecutableTokens.push(head);
+      return fail(`Unsupported external wrapper "${baseName}"`);
+    }
     if (SHELL_EXECUTABLES.has(baseName))
-      return unwrapShell(rawTokens, cursor, assignments, externalExecution);
-    const isExternalTime = baseName === "time" && (!externalExecution || head.value.includes("/"));
+      return unwrapShell(
+        rawTokens,
+        cursor,
+        assignments,
+        externalExecution,
+        consumedExecutableTokens,
+      );
+    const isExternalTime = baseName === "time";
     const outcome: CommandOutcome | null =
       builtinName === "builtin"
         ? consumeWrapperFlags("builtin", rawTokens, cursor, "", null)
@@ -404,15 +438,20 @@ export function unwrapCommandSegment(rawTokens: readonly ShellToken[]): Unwrappe
                 ? consumeWrapperFlags("time", rawTokens, cursor, "p", null)
                 : null;
     if (!outcome) break;
+    if (baseName === "env" || isExternalTime) consumedExecutableTokens.push(head);
     if ("error" in outcome) return fail(outcome.error);
-    if (outcome.inertLookup) return buildResult(assignments, [], { inertLookup: true });
+    if (outcome.inertLookup)
+      return buildResult(assignments, [], { consumedExecutableTokens, inertLookup: true });
     if (
       builtinName === "exec" ||
       baseName === "env" ||
-      (baseName === "time" && head.value.includes("/"))
+      (isExternalTime && head.value.includes("/"))
     )
       externalExecution = true;
     cursor = outcome.nextIndex;
   }
-  return buildResult(assignments, rawTokens.slice(cursor), { externalExecution });
+  return buildResult(assignments, rawTokens.slice(cursor), {
+    consumedExecutableTokens,
+    externalExecution,
+  });
 }

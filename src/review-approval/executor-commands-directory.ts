@@ -2,6 +2,7 @@ import { readSync } from "node:fs";
 import path from "node:path";
 import { readRegularNoFollow } from "./executor-manifest.ts";
 import type { CommandValidationState } from "./executor-node-commands.ts";
+import { baseNameOf, splitFlag } from "./executor-shell-unwrap.ts";
 import type { ShellOperator, ShellToken } from "./executor-shell.ts";
 import { verifyCanonicalFrozenDirectory } from "./executor-validator.ts";
 
@@ -13,28 +14,137 @@ export interface DirectoryScope {
 }
 
 const CD_FLAG_PATTERN = /^-[LP]+$/;
+const SAFE_TRAILING_NPM_FLAGS = new Set(
+  "--silent,-s,--quiet,-q,--if-present,--color,--no-color".split(","),
+);
+const DIRECTORY_SELECTOR_FLAGS = new Set(["--dir", "-C", "--prefix"]);
+const RUN_SUBCOMMANDS = new Set(["run", "run-script", "rum", "urn"]);
+
+export function hasForwardedArguments(tokens: readonly ShellToken[], isNode: boolean): boolean {
+  if (isNode) {
+    for (let index = 1; index < tokens.length; index += 1) {
+      const value = tokens[index]!.value;
+      if (value === "--") return true;
+      if (value === "--run") return index + 2 < tokens.length;
+      if (value.startsWith("--run=")) return index + 1 < tokens.length;
+    }
+    return false;
+  }
+  const isNpm = baseNameOf(tokens[0]!.value) === "npm";
+  let cursor = 1;
+  const skipFlags = (): void => {
+    while (cursor < tokens.length && tokens[cursor]!.value.startsWith("-")) {
+      const { name, inlineValue } = splitFlag(tokens[cursor]!.value);
+      const takesNext =
+        inlineValue === null &&
+        (DIRECTORY_SELECTOR_FLAGS.has(name) ||
+          (isNpm && (name === "--workspace" || name === "-w")));
+      cursor += takesNext ? 2 : 1;
+    }
+  };
+  skipFlags();
+  if (cursor < tokens.length && RUN_SUBCOMMANDS.has(tokens[cursor]!.value)) {
+    cursor += 1;
+    skipFlags();
+  }
+  if (cursor + 1 >= tokens.length) return false;
+  if (!isNpm) return true;
+  return tokens.slice(cursor + 1).some((token) => !SAFE_TRAILING_NPM_FLAGS.has(token.value));
+}
 const POSIX_SHELL_NAMES = new Set(["sh", "bash", "dash", "ash", "ksh", "zsh"]);
 const ENV_VALUE_OPTIONS = new Set(["-u", "--unset", "-C", "--chdir"]);
 const ASSIGNMENT_PREFIX_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
-function isPosixShellShebangLine(firstLine: string): boolean {
+function splitShebangWords(text: string): string[] | null {
+  const words: string[] = [];
+  let current = "";
+  let inWord = false;
+  let quote: "'" | '"' | null = null;
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index]!;
+    if (quote === "'") {
+      if (character === "'") quote = null;
+      else current += character;
+    } else if (quote === '"') {
+      if (character === '"') quote = null;
+      else if (character === "\\" && index + 1 < text.length) current += text[(index += 1)]!;
+      else if (character === "\\") return null;
+      else current += character;
+    } else if (character === "'" || character === '"') {
+      quote = character;
+      inWord = true;
+    } else if (character === "\\") {
+      if (index + 1 >= text.length) return null;
+      current += text[(index += 1)]!;
+      inWord = true;
+    } else if (/\s/.test(character)) {
+      if (inWord) words.push(current);
+      current = "";
+      inWord = false;
+    } else {
+      current += character;
+      inWord = true;
+    }
+  }
+  if (quote !== null) return null;
+  if (inWord) words.push(current);
+  return words;
+}
+
+function parseEnvRemainder(tokens: readonly string[]): boolean {
+  let afterSeparator = false;
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (!afterSeparator && token === "--") {
+      afterSeparator = true;
+      continue;
+    }
+    if (!afterSeparator && ENV_VALUE_OPTIONS.has(token)) {
+      index += 1;
+      continue;
+    }
+    if (
+      !afterSeparator &&
+      (token === "-S" ||
+        token === "--split-string" ||
+        token.startsWith("--split-string=") ||
+        (token.startsWith("-S") && token.length > 2))
+    ) {
+      return true;
+    }
+    if (!afterSeparator && (token.startsWith("-") || ASSIGNMENT_PREFIX_PATTERN.test(token))) {
+      continue;
+    }
+    return POSIX_SHELL_NAMES.has(path.posix.basename(token));
+  }
+  return false;
+}
+
+export function isPosixShellShebangLine(firstLine: string): boolean {
   if (!firstLine.startsWith("#!") || firstLine.includes("\0")) return false;
-  const tokens = firstLine.slice(2).trim().split(/\s+/).filter(Boolean);
-  const executable = tokens[0];
-  if (!executable?.startsWith("/")) return false;
+  const trimmed = firstLine.slice(2).trim();
+  const splitMatch = /\s(?:-S|--split-string=?)/.exec(trimmed);
+  const firstSpace = trimmed.search(/\s/);
+  const executable = firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace);
+  if (!executable.startsWith("/")) return false;
   const executableName = path.posix.basename(executable);
   if (POSIX_SHELL_NAMES.has(executableName)) return true;
   if (executableName !== "env") return false;
-  let afterSeparator = false;
-  for (let index = 1; index < tokens.length; index += 1) {
-    const token = tokens[index]!;
-    if (!afterSeparator && token === "--") afterSeparator = true;
-    else if (!afterSeparator && ENV_VALUE_OPTIONS.has(token)) index += 1;
-    else if (!afterSeparator && (token.startsWith("-") || ASSIGNMENT_PREFIX_PATTERN.test(token))) {
-      continue;
-    } else return POSIX_SHELL_NAMES.has(path.posix.basename(token));
+  if (splitMatch && splitMatch.index >= firstSpace) {
+    const rawSplitArgument = trimmed.slice(splitMatch.index + splitMatch[0].length).trim();
+    if (!rawSplitArgument) return true;
+    const outerWords = splitShebangWords(rawSplitArgument);
+    if (!outerWords || outerWords.length === 0) return true;
+    const effectiveWords =
+      outerWords.length === 1 && /\s/.test(outerWords[0]!)
+        ? splitShebangWords(outerWords[0]!)
+        : outerWords;
+    if (!effectiveWords || effectiveWords.length === 0) return true;
+    return parseEnvRemainder(effectiveWords);
   }
-  return false;
+  const tokens = splitShebangWords(trimmed);
+  if (!tokens) return true;
+  return parseEnvRemainder(tokens.slice(1));
 }
 
 export function hasPosixShellShebang(filePath: string): boolean {

@@ -9,6 +9,7 @@ import {
 import {
   createScope,
   handleDirectoryBuiltin,
+  hasForwardedArguments,
   hasPosixShellShebang,
   isConditionalScope,
   type DirectoryScope,
@@ -26,7 +27,7 @@ import {
   verifyFrozenReference,
   type CommandValidationState,
 } from "./executor-node-commands.ts";
-import { baseNameOf, splitFlag, unwrapCommandSegment } from "./executor-shell-unwrap.ts";
+import { unwrapCommandSegment } from "./executor-shell-unwrap.ts";
 import { tokenizeShellEvents, type ShellToken } from "./executor-shell.ts";
 import {
   isInsideCanonicalRoot,
@@ -37,11 +38,7 @@ import {
 export { DANGEROUS_WORKFLOW_ENV_KEYS, isDangerousWorkflowEnvironmentKey, isUnderFrozenPrefix };
 
 const MAX_RECURSION_DEPTH = 16;
-const SAFE_TRAILING_NPM_FLAGS = new Set(
-  "--silent,-s,--quiet,-q,--if-present,--color,--no-color".split(","),
-);
-const DIRECTORY_SELECTOR_FLAGS = new Set(["--dir", "-C", "--prefix"]);
-const RUN_SUBCOMMANDS = new Set(["run", "run-script", "rum", "urn"]);
+const TRUSTED_PNPM_WRAPPER_PATHS = new Set(["scripts/pnpm.sh", "tools/deps/pnpm.sh"]);
 
 const addProblem = (problems: string[], label: string, detail: string): void => {
   problems.push(`${label} ${detail}`);
@@ -51,6 +48,7 @@ const isBracketTestCommand = (tokens: readonly ShellToken[]): boolean =>
   tokens.length >= 2 &&
   tokens[0]!.value === "[" &&
   tokens[0]!.quoted === "none" &&
+  !tokens[0]!.hadDynamicExpansion &&
   tokens[tokens.length - 1]!.value === "]" &&
   !tokens[tokens.length - 1]!.hadDynamicExpansion;
 
@@ -196,38 +194,6 @@ function verifyExecutablePathIfLocal(
   return null;
 }
 
-function hasForwardedArguments(tokens: readonly ShellToken[], isNode: boolean): boolean {
-  if (isNode) {
-    for (let index = 1; index < tokens.length; index += 1) {
-      const value = tokens[index]!.value;
-      if (value === "--") return true;
-      if (value === "--run") return index + 2 < tokens.length;
-      if (value.startsWith("--run=")) return index + 1 < tokens.length;
-    }
-    return false;
-  }
-  const isNpm = baseNameOf(tokens[0]!.value) === "npm";
-  let cursor = 1;
-  const skipFlags = (): void => {
-    while (cursor < tokens.length && tokens[cursor]!.value.startsWith("-")) {
-      const { name, inlineValue } = splitFlag(tokens[cursor]!.value);
-      const takesNext =
-        inlineValue === null &&
-        (DIRECTORY_SELECTOR_FLAGS.has(name) ||
-          (isNpm && (name === "--workspace" || name === "-w")));
-      cursor += takesNext ? 2 : 1;
-    }
-  };
-  skipFlags();
-  if (cursor < tokens.length && RUN_SUBCOMMANDS.has(tokens[cursor]!.value)) {
-    cursor += 1;
-    skipFlags();
-  }
-  if (cursor + 1 >= tokens.length) return false;
-  if (!isNpm) return true;
-  return tokens.slice(cursor + 1).some((token) => !SAFE_TRAILING_NPM_FLAGS.has(token.value));
-}
-
 function handlePackageManager(
   manager: ParsedPackageManagerInvocation,
   tokens: readonly ShellToken[],
@@ -236,7 +202,7 @@ function handlePackageManager(
   label: string,
   depth: number,
 ): void {
-  verifyExecutablePathIfLocal(tokens[0]!, scope, state, label);
+  validateLocalShellExecutable(tokens[0]!, scope, state, label, depth);
   if (manager.unsupportedReason !== null) {
     return addProblem(
       state.problems,
@@ -301,6 +267,32 @@ function handlePackageManager(
   );
 }
 
+function validateLocalShellExecutable(
+  token: ShellToken,
+  scope: DirectoryScope,
+  state: CommandValidationState,
+  label: string,
+  depth: number,
+  allowBracket = false,
+): void {
+  if (token.hadDynamicExpansion && !allowBracket) {
+    return addProblem(state.problems, label, `uses dynamic executable "${token.value}"`);
+  }
+  const verified = verifyExecutablePathIfLocal(token, scope, state, label);
+  if (!verified) return;
+  const relative = toPosixRelative(state.canonicalRoot, verified);
+  if (TRUSTED_PNPM_WRAPPER_PATHS.has(relative)) return;
+  if (hasPosixShellShebang(verified) || verified.toLowerCase().endsWith(".sh")) {
+    validateShellFile(
+      verified,
+      createScope(scope.currentDirectory),
+      state,
+      `Shell "${relative}"`,
+      depth,
+    );
+  }
+}
+
 function validateSegmentTokens(
   rawTokens: readonly ShellToken[],
   scope: DirectoryScope,
@@ -313,6 +305,9 @@ function validateSegmentTokens(
   }
   const unwrapped = unwrapCommandSegment(rawTokens);
   validateEnvironmentAssignments(unwrapped.assignments, state.canonicalRoot, label, state.problems);
+  for (const consumedToken of unwrapped.consumedExecutableTokens) {
+    validateLocalShellExecutable(consumedToken, scope, state, label, depth);
+  }
   if (unwrapped.unsupportedReason !== null) {
     return addProblem(
       state.problems,
@@ -375,7 +370,7 @@ function validateSegmentTokens(
   }
   const parsedNode = parseNodeInvocation(unwrapped.tokens);
   if (parsedNode !== null) {
-    verifyExecutablePathIfLocal(firstToken, scope, state, label);
+    validateLocalShellExecutable(firstToken, scope, state, label, depth);
     return validateNodeInvocation(
       state,
       scope.currentDirectory,
@@ -389,21 +384,14 @@ function validateSegmentTokens(
       },
     );
   }
-  const verified = verifyExecutablePathIfLocal(firstToken, scope, state, label);
-  if (
-    verified &&
-    path.basename(verified) !== "pnpm.sh" &&
-    (hasPosixShellShebang(verified) || verified.toLowerCase().endsWith(".sh"))
-  ) {
-    const relative = toPosixRelative(state.canonicalRoot, verified);
-    validateShellFile(
-      verified,
-      createScope(scope.currentDirectory),
-      state,
-      `Shell "${relative}"`,
-      depth,
-    );
-  }
+  validateLocalShellExecutable(
+    firstToken,
+    scope,
+    state,
+    label,
+    depth,
+    isBracketTestCommand(unwrapped.tokens),
+  );
 }
 
 function validateCommandWithState(

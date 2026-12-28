@@ -196,11 +196,15 @@ function readWord(
       parts.some((part) => part.Type === "SglQuoted" || part.Type === "DblQuoted"),
   };
   walkWordParts(parts, { ...context, events: deferredEvents }, flags, callbacks, accumulator);
+  const isLiteralBracket =
+    parts.length === 1 && singlePartType === "Lit" && accumulator.value === "[";
   return {
     value: accumulator.value,
     quoted,
-    hadDynamicExpansion: accumulator.hadDynamicExpansion,
-    ...(accumulator.hasNonPathDynamicExpansion ? { hasNonPathDynamicExpansion: true } : {}),
+    hadDynamicExpansion: isLiteralBracket ? false : accumulator.hadDynamicExpansion,
+    ...(!isLiteralBracket && accumulator.hasNonPathDynamicExpansion
+      ? { hasNonPathDynamicExpansion: true }
+      : {}),
     ...(accumulator.pathSafeValue !== accumulator.value
       ? { pathSafeValue: accumulator.pathSafeValue }
       : {}),

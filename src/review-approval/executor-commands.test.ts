@@ -17,6 +17,7 @@ import {
   isDangerousWorkflowEnvironmentKey,
   validateShellCommand,
 } from "./executor-commands.ts";
+import { isPosixShellShebangLine } from "./executor-commands-directory.ts";
 import { checkManifestFile } from "./executor-manifest.ts";
 
 function createConfig(overrides: Partial<ExecutorFreezeConfig> = {}): ExecutorFreezeConfig {
@@ -98,6 +99,7 @@ describe("environment delegation and dynamic command guards", () => {
       assert.deepEqual(runCommand(root, "exec cd tools").problems, []);
       assert.deepEqual(runCommand(root, "env source tools/lib.sh").problems, []);
       assert.deepEqual(runCommand(root, '[ "a" = "a" ] && node scripts/root.ts').problems, []);
+      assert.ok(runCommand(root, "[$X = a ]").problems.length > 0);
     });
   });
 });
@@ -249,6 +251,33 @@ describe("source, bash script recursion, hardlinks, and local executables", () =
             item.includes("non-frozen"),
           ),
         );
+
+        writeTextFile(root, "src/helper.ts", "export const bad = true;\n");
+        writeTextFile(root, "src/env", "#!/bin/sh\necho fake env\n");
+        writeTextFile(root, "src/bash", "#!/bin/sh\necho fake bash\n");
+        writeTextFile(root, "src/time", "#!/bin/sh\necho fake time\n");
+        writeTextFile(root, "src/export", "#!/bin/sh\necho fake export\n");
+        writeTextFile(root, "src/command", "#!/bin/sh\necho fake command\n");
+        for (const wrappedBad of [
+          "./src/env node tools/orig.sh",
+          './src/bash -c "echo ok"',
+          "./src/time -p node tools/orig.sh",
+          'env ./src/bash -c "echo ok"',
+          "./src/export FOO=1",
+          "./src/command node tools/orig.sh",
+        ]) {
+          assert.ok(
+            runCommand(root, wrappedBad).problems.some((item) => item.includes("non-frozen")),
+            `expected non-frozen failure for: ${wrappedBad}`,
+          );
+        }
+
+        writeTextFile(root, "tools/env", "#!/bin/sh\nnode src/helper.ts\n");
+        assert.ok(
+          runCommand(root, "./tools/env node tools/orig.sh").problems.some((item) =>
+            item.includes("non-frozen"),
+          ),
+        );
       } finally {
         rmSync(outside, { recursive: true, force: true });
       }
@@ -332,6 +361,52 @@ describe("package-manager interception and checkManifestFile integration", () =>
       }
       assert.ok(runCommand(root, "node --run=check:tools --extra").problems.length > 0);
       assert.deepEqual(runCommand(root, "npm run check:tools --silent").problems, []);
+    });
+  });
+});
+
+describe("external wrapper, disguised script, and env -S shebang guards", () => {
+  it("blocks external wrappers, local disguised scripts, and env -S POSIX shebang variants", () => {
+    withTempRepository((root) => {
+      writeTextFile(root, "src/helper.ts", "export const bad = true;\n");
+      for (const wrapperCommand of [
+        "env time node src/helper.ts",
+        'exec time -p sh -c "node src/helper.ts"',
+        "env command node src/helper.ts",
+        "nice node src/helper.ts",
+        "nohup node src/helper.ts",
+        "timeout 10 node src/helper.ts",
+        "sudo node src/helper.ts",
+      ]) {
+        assert.ok(
+          runCommand(root, wrapperCommand).problems.length > 0,
+          `expected failure for: ${wrapperCommand}`,
+        );
+      }
+
+      for (const disguised of [
+        ["tools/node", "./tools/node --version"],
+        ["tools/npm", "./tools/npm ls"],
+        ["tools/pnpm", "./tools/pnpm ls"],
+        ["tools/pnpm.sh", "bash tools/pnpm.sh install --frozen-lockfile"],
+      ] as const) {
+        writeTextFile(root, disguised[0], "#!/bin/sh\nnode src/helper.ts\n");
+        assert.ok(
+          runCommand(root, disguised[1]).problems.some((item) => item.includes("non-frozen")),
+          `expected recursive rejection for: ${disguised[1]}`,
+        );
+      }
+
+      for (const shebang of [
+        '#!/usr/bin/env -S FOO="a b" sh',
+        '#!/usr/bin/env -S "bash -e"',
+        "#!/usr/bin/env -Ssh",
+        "#!/usr/bin/env -S --split-string=sh",
+        '#!/usr/bin/env -S "unclosed',
+      ]) {
+        assert.equal(isPosixShellShebangLine(shebang), true, shebang);
+      }
+      assert.equal(isPosixShellShebangLine("#!/usr/bin/env -S node"), false);
     });
   });
 
