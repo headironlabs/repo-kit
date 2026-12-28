@@ -165,6 +165,12 @@ describe("source, bash script recursion, hardlinks, and local executables", () =
       writeTextFile(root, "tools/subshell-branch.sh", "(if true; then echo ok; fi)\n");
       writeTextFile(root, "tools/cd-to-src.sh", "cd src\n");
       writeTextFile(root, "tools/evil.sh", "node src/helper.ts\n");
+      writeTextFile(root, "tools/direct-evil.sh", "#!/bin/sh\nnode src/helper.ts\n");
+      writeTextFile(
+        root,
+        "tools/direct-env-bash.sh",
+        "#!/usr/bin/env -S bash -e\nnode src/helper.ts\n",
+      );
       writeTextFile(root, "tools/child-cd.sh", "cd tools\nnode helper.ts\n");
       writeTextFile(root, "tools/cli-shebang", "#!/usr/bin/env -S node\nconsole.log(1);\n");
       writeTextFile(root, "tools/plain-binary", "#!/bin/sh\necho ok\n");
@@ -197,6 +203,16 @@ describe("source, bash script recursion, hardlinks, and local executables", () =
       const badInlineShell = runCommand(root, "sh -c 'node src/unfrozen.sh'");
       assert.ok(badInlineShell.problems.some((item) => item.includes("non-frozen")));
 
+      assert.ok(
+        runCommand(root, "./tools/direct-evil.sh").problems.some((item) =>
+          item.includes("non-frozen"),
+        ),
+      );
+      assert.ok(
+        runCommand(root, "./tools/direct-env-bash.sh").problems.some((item) =>
+          item.includes("non-frozen"),
+        ),
+      );
       const execChecks = runCommand(root, "./tools/cli-shebang && ./tools/plain-binary");
       assert.deepEqual(execChecks.problems, []);
       assert.ok(execChecks.entrypoints.has("tools/cli-shebang"));

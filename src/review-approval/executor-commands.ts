@@ -9,6 +9,7 @@ import {
 import {
   createScope,
   handleDirectoryBuiltin,
+  hasPosixShellShebang,
   isConditionalScope,
   type DirectoryScope,
 } from "./executor-commands-directory.ts";
@@ -179,13 +180,20 @@ function verifyExecutablePathIfLocal(
   scope: DirectoryScope,
   state: CommandValidationState,
   label: string,
-): void {
+): string | null {
   const absoluteInRoot =
     token.value.startsWith("/") &&
     isInsideCanonicalRoot(state.canonicalRoot, path.resolve(token.value));
   if (absoluteInRoot || (!token.value.startsWith("/") && token.value.includes("/"))) {
-    verifyFrozenReference(state, scope.currentDirectory, token.value, label, "source-or-shebang");
+    return verifyFrozenReference(
+      state,
+      scope.currentDirectory,
+      token.value,
+      label,
+      "source-or-shebang",
+    );
   }
+  return null;
 }
 
 function hasForwardedArguments(tokens: readonly ShellToken[], isNode: boolean): boolean {
@@ -381,7 +389,21 @@ function validateSegmentTokens(
       },
     );
   }
-  verifyExecutablePathIfLocal(firstToken, scope, state, label);
+  const verified = verifyExecutablePathIfLocal(firstToken, scope, state, label);
+  if (
+    verified &&
+    path.basename(verified) !== "pnpm.sh" &&
+    (hasPosixShellShebang(verified) || verified.toLowerCase().endsWith(".sh"))
+  ) {
+    const relative = toPosixRelative(state.canonicalRoot, verified);
+    validateShellFile(
+      verified,
+      createScope(scope.currentDirectory),
+      state,
+      `Shell "${relative}"`,
+      depth,
+    );
+  }
 }
 
 function validateCommandWithState(
