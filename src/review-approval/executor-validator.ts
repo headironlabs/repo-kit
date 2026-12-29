@@ -2,6 +2,7 @@ import { closeSync, openSync, readFileSync, readSync } from "node:fs";
 import path from "node:path";
 import type { ExecutorFreezeConfig } from "../config.ts";
 import { hasNodeShebang } from "./executor-manifest.ts";
+import { isFrozenExecutorPath } from "./executor-policy.ts";
 import {
   collectRegularDirectoryFiles,
   extractBarePackageName,
@@ -91,6 +92,16 @@ export function checkTransitiveClosure(
 ): void {
   if (!verifyCanonicalRoot(canonicalRoot, problems)) return;
   const allowedBareImports = new Set(config.allowedBareImports);
+  const allowedDynamicImportFiles = new Set<string>();
+  for (const allowedFile of config.allowedDynamicImportFiles ?? []) {
+    if (!isFrozenExecutorPath(allowedFile, config)) {
+      problems.push(
+        `allowedDynamicImportFiles entry "${allowedFile}" must reference a frozen executor path`,
+      );
+      continue;
+    }
+    allowedDynamicImportFiles.add(allowedFile);
+  }
   const queue: string[] = [];
   for (const rootFile of initialRoots) {
     const verified = verifyCanonicalFrozenFile(
@@ -121,7 +132,12 @@ export function checkTransitiveClosure(
       continue;
     }
     const extracted = extractModuleSpecifiers(currentFile, rawBuffer.toString("utf8"));
-    if (extracted.hasDynamicNonLiteralSpecifier) {
+    const dynamicImportAllowed =
+      allowedDynamicImportFiles.has(check.relativePath) && !extracted.hasUnsafeLoaderReference;
+    if (
+      extracted.hasUnsafeLoaderReference ||
+      (extracted.hasDynamicNonLiteralSpecifier && !dynamicImportAllowed)
+    ) {
       problems.push(
         `Frozen module "${check.relativePath}" contains a dynamic or non-literal loader reference`,
       );

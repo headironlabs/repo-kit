@@ -182,4 +182,46 @@ describe("explicit workflow entrypoints", () => {
       );
     });
   });
+
+  it("allows dynamic import only on frozen allowlisted files while still blocking unsafe loaders", () => {
+    withTempRepository((root) => {
+      const config = createConfig({
+        exactFiles: ["package.json", "tools/loader.ts", "tools/other.ts", "tools/eval-loader.ts"],
+        prefixes: [],
+        allowedDynamicImportFiles: ["tools/loader.ts", "tools/eval-loader.ts", "src/unfrozen.ts"],
+      });
+      writeTextFile(root, "package.json", "{}\n");
+      const loader = writeTextFile(
+        root,
+        "tools/loader.ts",
+        "export const load = (target: string) => import(target);\n",
+      );
+      const other = writeTextFile(
+        root,
+        "tools/other.ts",
+        "export const load = (target: string) => import(target);\n",
+      );
+      const evalLoader = writeTextFile(
+        root,
+        "tools/eval-loader.ts",
+        'export const load = (target: string) => { eval("1"); return import(target); };\n',
+      );
+      const problems: string[] = [];
+      checkTransitiveClosure(root, config, [loader, other, evalLoader], problems);
+      assert.ok(problems.some((item) => item.includes('src/unfrozen.ts" must reference a frozen')));
+      assert.ok(!problems.some((item) => item.includes('"tools/loader.ts"')));
+      assert.ok(
+        problems.some((item) =>
+          item.includes('"tools/other.ts" contains a dynamic or non-literal loader reference'),
+        ),
+      );
+      assert.ok(
+        problems.some((item) =>
+          item.includes(
+            '"tools/eval-loader.ts" contains a dynamic or non-literal loader reference',
+          ),
+        ),
+      );
+    });
+  });
 });
