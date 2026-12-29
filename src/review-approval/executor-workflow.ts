@@ -28,6 +28,7 @@ import {
   validateContainerImage,
   validateRemoteUsesPin,
 } from "./executor-workflow-expressions.ts";
+import { isDisallowedRemoteAction, validateActionInputs } from "./executor-workflow-inputs.ts";
 
 export { DANGEROUS_WORKFLOW_ENV_KEYS, parseStrictYamlObject, type WorkflowScanState };
 
@@ -180,10 +181,17 @@ function validateStepList(
     }
     checkEnvironmentMapping(rawStep.env, stepLabel, state.problems);
     validateShellSetting(rawStep.shell, stepLabel, state.problems);
+    let isRemoteStepUses = false;
     if (rawStep.uses !== undefined) {
       const parsedUses = validateUsesValue(rawStep.uses, stepLabel, state.problems);
       if (parsedUses?.kind === "remote") {
+        isRemoteStepUses = true;
         validateRemoteUsesPin(rawStep.uses as string, stepLabel, state.problems);
+        if (isDisallowedRemoteAction(rawStep.uses as string)) {
+          state.problems.push(
+            `${stepLabel} uses disallowed code-interpreting action "${rawStep.uses as string}"`,
+          );
+        }
       } else if (parsedUses?.kind === "local") {
         if (isLocalWorkflowUsesPath(parsedUses.relativePath)) {
           state.problems.push(
@@ -199,6 +207,7 @@ function validateStepList(
         }
       }
     }
+    validateActionInputs(rawStep.with, isRemoteStepUses, stepLabel, state.problems);
     if (rawStep.run === undefined) continue;
     if (actionContext !== undefined && rawStep.shell === undefined) {
       state.problems.push(`${stepLabel} composite run step must specify an explicit shell`);
@@ -285,13 +294,20 @@ function validateWorkflowJobs(
         }
       }
     }
+    let isRemoteJobUses = false;
     if (rawJob.uses !== undefined) {
       if (rawJob.steps !== undefined) {
         state.problems.push(`${jobLabel} must not combine uses with steps`);
       }
       const parsedUses = validateUsesValue(rawJob.uses, jobLabel, state.problems);
       if (parsedUses?.kind === "remote") {
+        isRemoteJobUses = true;
         validateRemoteUsesPin(rawJob.uses as string, jobLabel, state.problems);
+        if (isDisallowedRemoteAction(rawJob.uses as string)) {
+          state.problems.push(
+            `${jobLabel} uses disallowed code-interpreting action "${rawJob.uses as string}"`,
+          );
+        }
       } else if (parsedUses?.kind === "local") {
         if (!isLocalWorkflowUsesPath(parsedUses.relativePath)) {
           state.problems.push(
@@ -302,6 +318,7 @@ function validateWorkflowJobs(
         }
       }
     }
+    validateActionInputs(rawJob.with, isRemoteJobUses, jobLabel, state.problems);
     const jobDefaults = readDefaultsRun(rawJob, jobLabel, state.problems);
     validateShellSetting(jobDefaults?.shell, jobLabel, state.problems);
     const jobDirectory = resolveWorkingDirectory(
