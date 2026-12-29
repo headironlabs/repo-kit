@@ -234,3 +234,117 @@ describe("evaluateEligibility and submitAndRevalidateApproval", () => {
     assert.match(dismissedReason, /head changed/);
   });
 });
+
+function buildCheckRun(id: number, checkSuiteId: number, conclusion: string) {
+  return {
+    id,
+    name: "Foundation & Docs",
+    appId: GITHUB_ACTIONS_APP_ID,
+    checkSuiteId,
+    status: "COMPLETED",
+    conclusion,
+  };
+}
+
+describe("required Actions check workflow run reconciliation", () => {
+  it("passes when a draft SKIPPED run is followed by a ready SUCCESS run of the same workflow", () => {
+    const baseInput = baseEligibilityInput();
+    const outcome = evaluateEligibility(SAMPLE_CONFIG, {
+      ...baseInput,
+      checkRuns: [buildCheckRun(10, 90, "SKIPPED"), buildCheckRun(11, 91, "SUCCESS")],
+      workflowRuns: [
+        { ...baseInput.workflowRuns[0]!, id: 100, checkSuiteId: 90, conclusion: "SKIPPED" },
+        { ...baseInput.workflowRuns[0]!, id: 200, checkSuiteId: 91, conclusion: "SUCCESS" },
+      ],
+    });
+    assert.equal(outcome.eligible, true);
+    assert.deepEqual(outcome.reasons, []);
+  });
+
+  it("fails when a ready SUCCESS run is followed by a newer SKIPPED run", () => {
+    const baseInput = baseEligibilityInput();
+    const workflowRuns = [
+      { ...baseInput.workflowRuns[0]!, id: 100, checkSuiteId: 90, conclusion: "SUCCESS" },
+      { ...baseInput.workflowRuns[0]!, id: 200, checkSuiteId: 91, conclusion: "SKIPPED" },
+    ];
+    const outcome = evaluateEligibility(SAMPLE_CONFIG, {
+      ...baseInput,
+      checkRuns: [buildCheckRun(10, 90, "SUCCESS"), buildCheckRun(11, 91, "SKIPPED")],
+      workflowRuns,
+    });
+    assert.equal(outcome.eligible, false);
+    assert.match(outcome.reasons.join("; "), /latest run 11 is not passing/);
+
+    const invertedIdsOutcome = evaluateEligibility(SAMPLE_CONFIG, {
+      ...baseInput,
+      checkRuns: [buildCheckRun(11, 90, "SUCCESS"), buildCheckRun(10, 91, "SKIPPED")],
+      workflowRuns,
+    });
+    assert.equal(invertedIdsOutcome.eligible, false);
+    assert.match(invertedIdsOutcome.reasons.join("; "), /latest workflow run 200 is not passing/);
+  });
+
+  it("fails when different workflow IDs or paths collide on the same check name", () => {
+    const dualWorkflowConfig = defineRepoKitConfig({
+      ...SAMPLE_CONFIG,
+      reviewApproval: {
+        ...SAMPLE_CONFIG.reviewApproval!,
+        ciVerification: {
+          kind: "ruleset-workflow",
+          trustedWorkflows: [
+            { path: ".github/workflows/ci.yml", workflowId: 5001 },
+            { path: ".github/workflows/ci.yml", workflowId: 5002 },
+            { path: ".github/workflows/ci-alt.yml", workflowId: 5001 },
+          ],
+        },
+      },
+    });
+    const baseInput = baseEligibilityInput();
+    const sharedCheckRuns = [buildCheckRun(10, 90, "SKIPPED"), buildCheckRun(11, 91, "SUCCESS")];
+    const differentIdOutcome = evaluateEligibility(dualWorkflowConfig, {
+      ...baseInput,
+      checkRuns: sharedCheckRuns,
+      workflowRuns: [
+        {
+          ...baseInput.workflowRuns[0]!,
+          id: 100,
+          workflowId: 5002,
+          checkSuiteId: 90,
+          conclusion: "SKIPPED",
+        },
+        {
+          ...baseInput.workflowRuns[0]!,
+          id: 200,
+          workflowId: 5001,
+          checkSuiteId: 91,
+          conclusion: "SUCCESS",
+        },
+      ],
+    });
+    assert.equal(differentIdOutcome.eligible, false);
+    assert.match(differentIdOutcome.reasons.join("; "), /multiple workflow definitions/);
+
+    const differentPathOutcome = evaluateEligibility(dualWorkflowConfig, {
+      ...baseInput,
+      checkRuns: sharedCheckRuns,
+      workflowRuns: [
+        {
+          ...baseInput.workflowRuns[0]!,
+          id: 100,
+          path: ".github/workflows/ci-alt.yml",
+          checkSuiteId: 90,
+          conclusion: "SKIPPED",
+        },
+        {
+          ...baseInput.workflowRuns[0]!,
+          id: 200,
+          path: ".github/workflows/ci.yml",
+          checkSuiteId: 91,
+          conclusion: "SUCCESS",
+        },
+      ],
+    });
+    assert.equal(differentPathOutcome.eligible, false);
+    assert.match(differentPathOutcome.reasons.join("; "), /multiple workflow definitions/);
+  });
+});

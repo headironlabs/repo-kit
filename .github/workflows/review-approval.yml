@@ -1,5 +1,5 @@
 name: Review Approval
-run-name: Wardiron ${{ inputs.mode }} PR #${{ inputs.pull_request }} [${{ inputs.correlation_id }}]
+run-name: "Wardiron ${{ inputs.mode }} PR #${{ inputs.pull_request }} [${{ inputs.correlation_id }}]"
 
 on:
   workflow_dispatch:
