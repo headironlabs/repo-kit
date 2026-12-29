@@ -15,6 +15,7 @@ import {
   isLocalWorkflowUsesPath,
   isUnsafeRelativePath,
   resolveWorkingDirectory,
+  validateRemoteUsesPin,
   validateUsesValue,
   type LocalActionContext,
 } from "./executor-workflow-expressions.ts";
@@ -191,7 +192,9 @@ function validateDockerActionRuns(
   checkEnvironmentMapping(runs.env, actionLabel, state.problems);
   if (typeof runs.image !== "string" || !runs.image.trim() || runs.image.includes("${{")) {
     state.problems.push(`${actionLabel} docker image must be a static string`);
-  } else if (!runs.image.startsWith("docker://")) {
+  } else if (runs.image.toLowerCase().startsWith("docker://")) {
+    validateRemoteUsesPin(runs.image, actionLabel, state.problems);
+  } else {
     verifyActionEntryFile(state, directory, runs.image, `${actionLabel} image`, false);
   }
   if (runs.args !== undefined) {

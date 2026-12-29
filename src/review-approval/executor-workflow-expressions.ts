@@ -411,7 +411,7 @@ export function validateContainerImage(rawImage: unknown, label: string, problem
 }
 
 export function validateRemoteUsesPin(rawUses: string, label: string, problems: string[]): void {
-  if (rawUses.startsWith("docker://")) {
+  if (rawUses.toLowerCase().startsWith("docker://")) {
     const reference = rawUses.slice("docker://".length);
     const digestIndex = reference.indexOf("@sha256:");
     if (
