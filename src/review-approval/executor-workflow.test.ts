@@ -11,6 +11,9 @@ import {
   validateExecutorFreeze,
 } from "./executor-workflow.ts";
 
+const PINNED_SHA = "0123456789abcdef0123456789abcdef01234567";
+const PINNED_DIGEST = `sha256:${"a".repeat(64)}`;
+
 function createConfiguration(overrides: Partial<ExecutorFreezeConfig> = {}): ExecutorFreezeConfig {
   return {
     mode: "entrypoint-closure",
@@ -82,14 +85,14 @@ jobs:
     env:
       BASH_ENV: ./evil.sh
     container:
-      image: node:26
+      image: node:26@${PINNED_DIGEST}
       env:
         LD_PRELOAD: /tmp/evil.so
       volumes:
         - /host:/mnt
     services:
       cache:
-        image: redis:7
+        image: redis:7@${PINNED_DIGEST}
         env:
           DYLD_INSERT_LIBRARIES: /tmp/evil.dylib
         volumes:
@@ -123,25 +126,25 @@ jobs:
   allowed:
     runs-on: ubuntu-latest
     container:
-      image: node:26
+      image: node:26@${PINNED_DIGEST}
       options: --cpus=2 --memory=4g --read-only
     services:
       cache:
-        image: redis:7
+        image: redis:7@${PINNED_DIGEST}
         options: --cpus 1 --shm-size 256m --label role=cache
     steps:
       - run: echo ok
   disallowed:
     runs-on: ubuntu-latest
     container:
-      image: node:26
+      image: node:26@${PINNED_DIGEST}
       options: --privileged --network=host --user 0 --workdir=/tmp -e A=1 -v /:/mnt --health-cmd="sh -c id"
     services:
       broken:
-        image: redis:7
+        image: redis:7@${PINNED_DIGEST}
         options: --cpus \${{ inputs.cpus }}
       missing:
-        image: redis:7
+        image: redis:7@${PINNED_DIGEST}
         options: --label --privileged
     steps:
       - run: echo ok
@@ -278,6 +281,86 @@ jobs:
       expectProblems(problems, ["composite run step must specify an explicit shell"]);
       assert.ok(explicitEntrypoints.has(".github/actions/valid-composite/step.ts"));
       assert.ok(explicitEntrypoints.has(".github/actions/valid-node/main.js"));
+    });
+  });
+});
+
+describe("run expression and immutable remote executor pinning", () => {
+  it("rejects direct expressions in run blocks including comments while allowing env indirection", () => {
+    withTemporaryRepository((root) => {
+      writeTextFile(
+        root,
+        ".github/workflows/ci.yml",
+        `name: CI
+jobs:
+  unsafe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "\${{ github.event.pull_request.title }}"
+      - run: |
+          # \${{ github.event.pull_request.body }}
+          echo ok
+      - run: echo "\${{ github.action_path }}"
+  safe:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          PULL_REQUEST_TITLE: \${{ github.event.pull_request.title }}
+        run: echo "$PULL_REQUEST_TITLE"
+`,
+      );
+      const problems = validateWorkflowDirectory(root, createConfiguration());
+      assert.ok(!problems.some((item) => item.includes('job "safe"')));
+      expectProblems(problems, [
+        'must not interpolate GitHub Actions expression "github.event.pull_request.title" directly in run',
+        'must not interpolate GitHub Actions expression "github.event.pull_request.body" directly in run',
+        'must not interpolate GitHub Actions expression "github.action_path" directly in run',
+      ]);
+    });
+  });
+
+  it("requires 40-hex commit SHAs for remote uses and sha256 digests for container images", () => {
+    withTemporaryRepository((root) => {
+      writeTextFile(
+        root,
+        ".github/workflows/ci.yml",
+        `name: CI
+jobs:
+  pinned:
+    runs-on: ubuntu-latest
+    container: node:26@${PINNED_DIGEST}
+    services:
+      cache:
+        image: redis:7@${PINNED_DIGEST}
+    steps:
+      - uses: owner/action@${PINNED_SHA}
+      - uses: docker://alpine@${PINNED_DIGEST}
+  unpinned:
+    runs-on: ubuntu-latest
+    container: node:26
+    services:
+      cache:
+        image: postgres:18
+    steps:
+      - uses: owner/action@main
+      - uses: owner/action@v4
+      - uses: owner/action@abc1234
+      - uses: docker://alpine:latest
+  unpinned-workflow:
+    uses: owner/repo/.github/workflows/ci.yml@main
+`,
+      );
+      const problems = validateWorkflowDirectory(root, createConfiguration());
+      assert.ok(!problems.some((item) => item.includes('job "pinned"')));
+      expectProblems(problems, [
+        'container image "node:26" must be pinned by an immutable sha256 digest',
+        'service "cache" image "postgres:18" must be pinned by an immutable sha256 digest',
+        'remote reference "owner/action@main" must be pinned to a 40-hex commit SHA',
+        'remote reference "owner/action@v4" must be pinned to a 40-hex commit SHA',
+        'remote reference "owner/action@abc1234" must be pinned to a 40-hex commit SHA',
+        'remote docker reference "docker://alpine:latest" must be pinned by a sha256 digest',
+        'remote reference "owner/repo/.github/workflows/ci.yml@main" must be pinned to a 40-hex commit SHA',
+      ]);
     });
   });
 });

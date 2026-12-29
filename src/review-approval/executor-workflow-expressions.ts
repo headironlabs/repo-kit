@@ -28,6 +28,8 @@ const UNSAFE_RELATIVE_TARGET_PATTERN = /[\x00-\x1f\x7f\\?#%]/;
 const SAFE_SUBSTITUTED_PATH_PATTERN = /^[A-Za-z0-9._/@:+-]+$/;
 const BARE_ACTION_PATH_VAR = "$GITHUB_ACTION_PATH";
 const BRACED_ACTION_PATH_PREFIX = "${GITHUB_ACTION_PATH";
+const IMMUTABLE_COMMIT_SHA_PATTERN = /@[0-9a-f]{40}$/;
+const IMMUTABLE_IMAGE_DIGEST_PATTERN = /@sha256:[0-9a-f]{64}$/;
 const DIRECTORY_CHANGE_COMMANDS = new Set(["cd", "pushd", "popd", "source", "."]);
 const INLINE_DIR_CHANGE_PATTERN = /(?:^|[\s;&|(`])(?:cd|pushd|popd|source|\.)(?:\s|$)/;
 const WORKFLOW_DIRECTORY_PREFIX = ".github/workflows/";
@@ -364,4 +366,71 @@ export function resolveWorkingDirectory(
     );
   }
   return verifyCanonicalFrozenDirectory(canonicalRoot, canonicalRoot, candidate, label, problems);
+}
+
+export function hasDisallowedRunExpression(
+  command: string,
+  allowActionPath: boolean,
+  label: string,
+  problems: string[],
+): boolean {
+  let foundDisallowed = false;
+  for (let index = 0; index < command.length; index += 1) {
+    if (!command.startsWith("${{", index)) continue;
+    const endIndex = findBalancedExpressionEnd(command, index + 3);
+    if (endIndex === -1) {
+      problems.push(`${label} contains unclosed GitHub Actions expression`);
+      return true;
+    }
+    const innerExpression = command.slice(index + 3, endIndex).trim();
+    if (!allowActionPath || !ACTION_PATH_EXPRESSION_PATTERN.test(innerExpression)) {
+      problems.push(
+        `${label} must not interpolate GitHub Actions expression "${innerExpression}" directly in run; pass it via step env instead`,
+      );
+      foundDisallowed = true;
+    }
+    index = endIndex + 1;
+  }
+  return foundDisallowed;
+}
+
+export function validateContainerImage(rawImage: unknown, label: string, problems: string[]): void {
+  if (typeof rawImage !== "string" || !rawImage.trim() || rawImage !== rawImage.trim()) {
+    problems.push(`${label} image must be a non-empty string`);
+    return;
+  }
+  const digestIndex = rawImage.indexOf("@sha256:");
+  if (
+    rawImage.includes("${{") ||
+    /\s/.test(rawImage) ||
+    digestIndex <= 0 ||
+    !IMMUTABLE_IMAGE_DIGEST_PATTERN.test(rawImage)
+  ) {
+    problems.push(`${label} image "${rawImage}" must be pinned by an immutable sha256 digest`);
+  }
+}
+
+export function validateRemoteUsesPin(rawUses: string, label: string, problems: string[]): void {
+  if (rawUses.startsWith("docker://")) {
+    const reference = rawUses.slice("docker://".length);
+    const digestIndex = reference.indexOf("@sha256:");
+    if (
+      digestIndex <= 0 ||
+      /\s/.test(reference) ||
+      !IMMUTABLE_IMAGE_DIGEST_PATTERN.test(reference)
+    ) {
+      problems.push(
+        `${label} remote docker reference "${rawUses}" must be pinned by a sha256 digest`,
+      );
+    }
+    return;
+  }
+  const atIndex = rawUses.indexOf("@");
+  if (
+    atIndex <= 0 ||
+    atIndex !== rawUses.lastIndexOf("@") ||
+    !IMMUTABLE_COMMIT_SHA_PATTERN.test(rawUses)
+  ) {
+    problems.push(`${label} remote reference "${rawUses}" must be pinned to a 40-hex commit SHA`);
+  }
 }

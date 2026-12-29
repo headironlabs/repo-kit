@@ -23,6 +23,11 @@ import {
   type LocalActionContext,
   type WorkflowScanState,
 } from "./executor-workflow-actions.ts";
+import {
+  hasDisallowedRunExpression,
+  validateContainerImage,
+  validateRemoteUsesPin,
+} from "./executor-workflow-expressions.ts";
 
 export { DANGEROUS_WORKFLOW_ENV_KEYS, parseStrictYamlObject, type WorkflowScanState };
 
@@ -101,11 +106,16 @@ function checkContainerSpecification(
   label: string,
   problems: string[],
 ): void {
-  if (rawContainer === undefined || typeof rawContainer === "string") return;
+  if (rawContainer === undefined) return;
+  if (typeof rawContainer === "string") {
+    validateContainerImage(rawContainer, label, problems);
+    return;
+  }
   if (!isPlainRecord(rawContainer)) {
     problems.push(`${label} must be a string or mapping`);
     return;
   }
+  validateContainerImage(rawContainer.image, label, problems);
   if (rawContainer.volumes !== undefined) {
     problems.push(`${label} must not mount volumes`);
   }
@@ -172,7 +182,9 @@ function validateStepList(
     validateShellSetting(rawStep.shell, stepLabel, state.problems);
     if (rawStep.uses !== undefined) {
       const parsedUses = validateUsesValue(rawStep.uses, stepLabel, state.problems);
-      if (parsedUses?.kind === "local") {
+      if (parsedUses?.kind === "remote") {
+        validateRemoteUsesPin(rawStep.uses as string, stepLabel, state.problems);
+      } else if (parsedUses?.kind === "local") {
         if (isLocalWorkflowUsesPath(parsedUses.relativePath)) {
           state.problems.push(
             `${stepLabel} must not reference workflow file "${parsedUses.relativePath}" as a step action`,
@@ -193,6 +205,16 @@ function validateStepList(
     }
     if (typeof rawStep.run !== "string") {
       state.problems.push(`${stepLabel} contains non-string run command`);
+      continue;
+    }
+    if (
+      hasDisallowedRunExpression(
+        rawStep.run,
+        actionContext !== undefined,
+        stepLabel,
+        state.problems,
+      )
+    ) {
       continue;
     }
     const stepDirectory = resolveWorkingDirectory(
@@ -268,7 +290,9 @@ function validateWorkflowJobs(
         state.problems.push(`${jobLabel} must not combine uses with steps`);
       }
       const parsedUses = validateUsesValue(rawJob.uses, jobLabel, state.problems);
-      if (parsedUses?.kind === "local") {
+      if (parsedUses?.kind === "remote") {
+        validateRemoteUsesPin(rawJob.uses as string, jobLabel, state.problems);
+      } else if (parsedUses?.kind === "local") {
         if (!isLocalWorkflowUsesPath(parsedUses.relativePath)) {
           state.problems.push(
             `${jobLabel} local reusable workflow "${parsedUses.relativePath}" must reside under .github/workflows/`,
