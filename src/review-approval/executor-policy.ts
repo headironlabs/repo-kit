@@ -51,6 +51,7 @@ const DEFAULT_ALLOWED_DOCS_EXTENSIONS = [
 const FORBIDDEN_SEGMENTS = new Set(["node_modules", "target", "dist", "build"]);
 const FORBIDDEN_SUBDIR_BASENAMES = new Set([
   "package.json",
+  "package.yaml",
   "pnpm-lock.yaml",
   "pnpm-workspace.yaml",
   "tsconfig.json",
