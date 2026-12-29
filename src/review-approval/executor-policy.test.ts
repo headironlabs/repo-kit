@@ -20,6 +20,7 @@ describe("executor-freeze policy hardening", () => {
   it("enforces directory-lock by default even when allowlists are omitted", () => {
     assert.equal(isFrozenExecutorPath(".npmrc", FREEZE_CONFIG), true);
     assert.equal(isFrozenExecutorPath("src/Package.json", FREEZE_CONFIG), true);
+    assert.equal(isFrozenExecutorPath("src/package.yaml", FREEZE_CONFIG), true);
     assert.equal(isFrozenExecutorPath("src/build.rs", FREEZE_CONFIG), true);
     assert.equal(isFrozenExecutorPath("src/eslint.config.mjs", FREEZE_CONFIG), true);
     assert.equal(isFrozenExecutorPath("docs/guide.md", FREEZE_CONFIG), false);
