@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -11,6 +11,7 @@ import {
   runCheckExecutorFreezeCli,
   type ExecutorFreezeCliIo,
 } from "./check-executor-freeze-cli.ts";
+import { readStaticRepoKitConfig } from "./static-config-loader.ts";
 
 const PINNED_HEAD_SHA = "0123456789abcdef0123456789abcdef01234567";
 
@@ -365,5 +366,66 @@ describe("runApprovePullRequestCli", () => {
       const outcome = spawnSync(process.execPath, [symlinkPath], { encoding: "utf8" });
       assert.equal(outcome.status, 1);
       assert.match(outcome.stderr, /Missing required flag --pr/);
+    }));
+});
+
+describe("readStaticRepoKitConfig", () => {
+  it("loads pure defineRepoKitConfig and satisfies RepoKitConfig forms without import()", () =>
+    withTemporaryDirectory("repo-kit-static-cfg-ok-", async (root) => {
+      const wrappedSource = [
+        'import { defineRepoKitConfig } from "@headironlabs/repo-kit/config";',
+        "export default defineRepoKitConfig({",
+        '  identity: { repository: "acme/ledger", repositoryId: 101, organizationId: 202, operatorActorIds: [303] },',
+        '  guardrails: { limits: { mode: "zero-debt", maxFileLines: 450 } },',
+        "});",
+        "",
+      ].join("\n");
+      const satisfiedSource = [
+        'import type { RepoKitConfig } from "@headironlabs/repo-kit/config";',
+        "export default {",
+        '  identity: { repository: "acme/ledger", repositoryId: 101, organizationId: 202, operatorActorIds: [303] },',
+        '  guardrails: { limits: { mode: "zero-debt" } },',
+        "} satisfies RepoKitConfig as RepoKitConfig;",
+        "",
+      ].join("\n");
+      writeFileSync(join(root, "wrapped.config.ts"), wrappedSource, "utf8");
+      writeFileSync(join(root, "satisfied.config.ts"), satisfiedSource, "utf8");
+      const wrapped = readStaticRepoKitConfig(root, "wrapped.config.ts");
+      const satisfied = readStaticRepoKitConfig(root, "satisfied.config.ts");
+      assert.equal(wrapped.guardrails.limits.maxFileLines, 450);
+      assert.equal(satisfied.identity.repository, "acme/ledger");
+    }));
+
+  it("rejects side effects, extra imports, unsafe AST syntax, and symlinks without executing", () =>
+    withTemporaryDirectory("repo-kit-static-cfg-bad-", async (root) => {
+      const markerPath = join(root, "pwned.marker");
+      const sideEffectSource = [
+        `import { writeFileSync } from "node:fs";`,
+        `writeFileSync(${JSON.stringify(markerPath)}, "executed");`,
+        "export default {",
+        '  identity: { repository: "acme/ledger", repositoryId: 1, organizationId: 1, operatorActorIds: [1] },',
+        '  guardrails: { limits: { mode: "zero-debt" } },',
+        "};",
+      ].join("\n");
+      const invalidCases: ReadonlyArray<readonly [string, string]> = [
+        ["side-effect.ts", sideEffectSource],
+        ["runtime-import.ts", 'import "node:fs";\nexport default {};\n'],
+        ["computed-key.ts", 'export default { ["identity"]: {} };\n'],
+        ["spread.ts", "export default { ...({}) };\n"],
+        ["getter.ts", "export default { get identity() { return {}; } };\n"],
+        ["eval-call.ts", 'export default eval("({})");\n'],
+        ["satisfies-call.ts", "export default (() => ({}))() satisfies unknown;\n"],
+        ["proto.ts", 'export default { "__proto__": { polluted: true } };\n'],
+      ];
+      for (const [name, content] of invalidCases) {
+        writeFileSync(join(root, name), content, "utf8");
+        assert.throws(() => readStaticRepoKitConfig(root, name), `expected rejection for ${name}`);
+      }
+      assert.equal(existsSync(markerPath), false);
+      assert.throws(() => readStaticRepoKitConfig(root, "../outside.ts"));
+      if (process.platform !== "win32") {
+        symlinkSync(join(root, "wrapped-missing.ts"), join(root, "link.config.ts"));
+        assert.throws(() => readStaticRepoKitConfig(root, "link.config.ts"), /symlink/i);
+      }
     }));
 });

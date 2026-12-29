@@ -2,7 +2,7 @@
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { loadRepoKitConfig, type RepoKitConfig } from "../config-loader.ts";
+import type { RepoKitConfig } from "../config.ts";
 import {
   parseApprovePullRequestArgs,
   resolveGitHubCliToken,
@@ -11,6 +11,7 @@ import {
   type ApprovePullRequestResult,
 } from "./approve-pr.ts";
 import { toSafeErrorMessage } from "./secret-redaction.ts";
+import { readStaticRepoKitConfig } from "./static-config-loader.ts";
 
 export interface ApprovePullRequestCliIo {
   readonly writeStdout: (text: string) => void;
@@ -108,7 +109,7 @@ export async function runApprovePullRequestCli(
     const { configPath, remainingArgs } = extractConfigFlag(argv);
     const parsed = parseApprovePullRequestArgs(remainingArgs);
     const workspaceRoot = resolveWorkspaceRoot(environment);
-    const config = await loadRepoKitConfig(workspaceRoot, configPath);
+    const config = readStaticRepoKitConfig(workspaceRoot, configPath);
     const resolveToken = dependencies.resolveToken ?? resolveGitHubCliToken;
     resolvedToken = resolveToken(environment);
     const runApprove = dependencies.runApprove ?? runApprovePullRequest;
