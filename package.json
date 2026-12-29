@@ -3,6 +3,13 @@
   "version": "0.1.0",
   "description": "Domain-neutral deterministic engineering guardrails and review-admission engine",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/headironlabs/repo-kit.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "packageManager": "pnpm@12.25.1",
   "engines": {
@@ -60,7 +67,7 @@
     "check:node": "node src/check-node.ts",
     "check:typecheck": "node src/check-node.ts && tsc --noEmit",
     "check:build": "node --run build",
-    "test": "node src/check-node.ts && node --test \"src/**/*.test.ts\"",
+    "test": "node src/check-node.ts && node --test \"src/**/*.test.ts\" \".github/**/*.test.ts\"",
     "check:secrets": "node src/deps/cli.ts gitleaks exec -- git --no-banner --redact",
     "check:workflows": "node src/deps/cli.ts actionlint exec && node src/deps/cli.ts zizmor exec -- --offline --persona=auditor .github/workflows",
     "check:shell": "node src/deps/cli.ts shellcheck exec -- scripts/download-release.sh scripts/pnpm.sh",
