@@ -8,6 +8,7 @@ import {
   isCleanCubicReviewBody,
   isUneditedComment,
   parseCodexReceipt,
+  parseCodexReviewState,
 } from "./provider-evidence.ts";
 import { CUBIC_APP_ID } from "./thread-policy.ts";
 
@@ -187,6 +188,74 @@ describe("Codex code review evidence", () => {
         `<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues.\nP1: bad\n\n**Reviewed commit:** \`${SHORT_HEAD}\``,
       ),
       { kind: "code", cleanPrefix: null },
+    );
+  });
+});
+
+describe("Codex state marker linear-time parsing", () => {
+  it("parses valid state markers with surrounding comments, whitespace, and embedded arrow text", () => {
+    const payload = JSON.stringify({
+      note: "x-->y",
+      code_review: {
+        commit_sha: HEAD_SHA,
+        status: "completed",
+        has_any_findings: false,
+        has_unresolved_findings: false,
+      },
+    });
+    const body = [
+      "<!-- unrelated comment -->",
+      "<!-- codex-review-state:v1 not-json",
+      `<!--codex-review-state:v1\u00a0\n${payload}\t\n-->`,
+      `| 📝 **Code Review** | ✅ **Completed** <relative-time datetime="2026-12-27T01:00:00Z">2026-12-27T01:00:00Z</relative-time> |`,
+    ].join("\n");
+    const state = parseCodexReviewState(body);
+    assert.ok(state !== null);
+    assert.equal(state.hasCodeReview, true);
+    assert.equal(state.commitSha, HEAD_SHA);
+    assert.equal(state.status, "completed");
+    assert.equal(state.completedAt, "2026-12-27T01:00:00Z");
+
+    const duplicate = `${codexSummaryBody({})}\n${codexSummaryBody({})}`;
+    assert.equal(parseCodexReviewState(duplicate), null);
+    assert.equal(parseCodexReviewState("<!-- codex-review-state:v1 { -->"), null);
+    assert.equal(
+      parseCodexReviewState(`<!-- codex-review-state:v1 { broken ${codexSummaryBody({})}`),
+      null,
+    );
+    assert.equal(
+      parseCodexReviewState(
+        `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: HEAD_SHA } })}} -->`,
+      ),
+      null,
+    );
+    assert.equal(
+      parseCodexReviewState(
+        `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: HEAD_SHA, note: "} -->" } })} -->`,
+      ),
+      null,
+    );
+  });
+
+  it("rejects large adversarial non-matching state markers in linear time", () => {
+    const repeatedPrefix = "<!--codex-review-state:v1 {{".repeat(25_000);
+    const repeatedArrows = `<!-- codex-review-state:v1 {${"   -->".repeat(25_000)}`;
+    const repeatedOpeners = `${"<!--".repeat(25_000)}${" ".repeat(25_000)}`;
+    const inputs = [
+      repeatedPrefix,
+      `${repeatedPrefix}-->`,
+      repeatedArrows,
+      repeatedOpeners,
+      `<!--${" ".repeat(25_000)}<!--codex-review-state:v1 {{`,
+    ];
+    const startedAt = performance.now();
+    for (const input of inputs) {
+      assert.equal(parseCodexReviewState(input), null);
+    }
+    const elapsedMilliseconds = performance.now() - startedAt;
+    assert.ok(
+      elapsedMilliseconds < 1_000,
+      `Expected linear-time rejection, took ${elapsedMilliseconds.toFixed(1)}ms`,
     );
   });
 });
