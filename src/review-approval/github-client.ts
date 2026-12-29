@@ -316,7 +316,18 @@ export async function fetchBranchPolicy(
       }
     }
   } catch (error) {
-    if (!(error instanceof GitHubHttpError && error.status === 404)) throw error;
+    if (error instanceof GitHubHttpError && error.status === 404) {
+      return { requiredChecks, dismissStaleReviewsOnPush };
+    }
+    if (error instanceof GitHubHttpError && error.status === 403) {
+      const branchSummary = asObject(
+        await githubJson(`/repos/${repository}/branches/${branch}`, options).catch(() => null),
+      );
+      if (asObject(branchSummary?.protection)?.enabled === false) {
+        return { requiredChecks, dismissStaleReviewsOnPush };
+      }
+    }
+    throw error;
   }
   return { requiredChecks, dismissStaleReviewsOnPush };
 }

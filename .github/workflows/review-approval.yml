@@ -1,0 +1,112 @@
+name: Review Approval
+run-name: Wardiron ${{ inputs.mode }} PR #${{ inputs.pull_request }} [${{ inputs.correlation_id }}]
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Review admission mode
+        type: choice
+        options:
+          - verify
+          - approve
+        required: true
+      pull_request:
+        description: Pull request number
+        type: string
+        required: true
+      confirmed_head:
+        description: Confirmed 40-hex pull request head commit SHA
+        type: string
+        required: true
+      correlation_id:
+        description: Dispatch correlation identifier
+        type: string
+        required: true
+      admit_executor:
+        description: Allow frozen executor path modifications
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: review-approval-pr-${{ inputs.pull_request }}
+  cancel-in-progress: false
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Verify approval
+    if: ${{ inputs.mode == 'verify' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read # Read PR issue comments and timeline events
+      pull-requests: read # Read PR metadata, reviews, threads, and changed files
+      checks: read # Read required check runs for eligibility verification
+      actions: read # Read workflow runs for CI verification
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .tool-versions
+          package-manager-cache: false
+      - name: Check Node version
+        run: node src/check-node.ts
+      - name: Install frozen dependencies
+        run: bash scripts/pnpm.sh install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+      - name: Verify existing approval
+        env:
+          MODE: ${{ inputs.mode }}
+          PULL_REQUEST: ${{ inputs.pull_request }}
+          CONFIRMED_HEAD: ${{ inputs.confirmed_head }}
+          CORRELATION_ID: ${{ inputs.correlation_id }}
+          ADMIT_EXECUTOR: ${{ inputs.admit_executor }}
+          READ_TOKEN: ${{ github.token }}
+        run: node .github/review-approval/main.ts
+
+  approve:
+    name: Approve pull request
+    if: ${{ inputs.mode == 'approve' }}
+    environment: dev-admission
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read # Read PR issue comments and timeline events
+      pull-requests: read # Read PR metadata, reviews, threads, and changed files
+      checks: read # Read required check runs for eligibility verification
+      actions: read # Read workflow runs for CI verification
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .tool-versions
+          package-manager-cache: false
+      - name: Check Node version
+        run: node src/check-node.ts
+      - name: Install frozen dependencies
+        run: bash scripts/pnpm.sh install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+      - name: Submit approval
+        env:
+          MODE: ${{ inputs.mode }}
+          PULL_REQUEST: ${{ inputs.pull_request }}
+          CONFIRMED_HEAD: ${{ inputs.confirmed_head }}
+          CORRELATION_ID: ${{ inputs.correlation_id }}
+          ADMIT_EXECUTOR: ${{ inputs.admit_executor }}
+          READ_TOKEN: ${{ github.token }}
+          WARDIRON_CLIENT_ID: ${{ vars.WARDIRON_CLIENT_ID }}
+          WARDIRON_PRIVATE_KEY: ${{ secrets.WARDIRON_PRIVATE_KEY }}
+        run: node .github/review-approval/main.ts

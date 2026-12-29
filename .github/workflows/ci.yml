@@ -47,3 +47,7 @@ jobs:
         run: node --run check:docs
       - name: Run security and link checks
         run: node --run check:security
+      - name: Run repository guardrails
+        run: node --run check:guardrails
+      - name: Check executor freeze
+        run: node --run check:executor-freeze
