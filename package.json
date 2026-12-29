@@ -66,10 +66,12 @@
     "check:shell": "node src/deps/cli.ts shellcheck exec -- scripts/download-release.sh scripts/pnpm.sh",
     "check:links": "node src/deps/cli.ts lychee exec -- --offline --include-fragments=anchor-only --no-progress README.md AGENTS.md",
     "check:security": "node --run check:secrets && node --run check:workflows && node --run check:shell && node --run check:links",
-    "format": "prettier --write .prettierrc.json \"**/*.{ts,json,yml,yaml,md}\" \".github/**/*.{json,yml,yaml,md}\" --no-error-on-unmatched-pattern",
-    "check:format": "node src/check-node.ts && prettier --check .prettierrc.json \"**/*.{ts,json,yml,yaml,md}\" \".github/**/*.{json,yml,yaml,md}\" --no-error-on-unmatched-pattern",
+    "check:guardrails": "node src/guardrails/cli.ts",
+    "check:executor-freeze": "node src/review-approval/check-executor-freeze-cli.ts",
+    "format": "prettier --write .prettierrc.json \"**/*.{ts,json,yml,yaml,md}\" \".github/**/*.{ts,json,yml,yaml,md}\" --no-error-on-unmatched-pattern",
+    "check:format": "node src/check-node.ts && prettier --check .prettierrc.json \"**/*.{ts,json,yml,yaml,md}\" \".github/**/*.{ts,json,yml,yaml,md}\" --no-error-on-unmatched-pattern",
     "check:docs": "node src/check-node.ts && prettier --check README.md AGENTS.md && markdownlint-cli2 README.md AGENTS.md",
-    "check:preflight": "node --run check:node && node --run check:typecheck && node --run check:build && node --run test && node --run check:format && node --run check:docs && node --run check:security"
+    "check:preflight": "node --run check:node && node --run check:typecheck && node --run check:build && node --run test && node --run check:format && node --run check:docs && node --run check:security && node --run check:guardrails && node --run check:executor-freeze"
   },
   "dependencies": {
     "typescript": "6.0.3",
