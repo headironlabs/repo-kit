@@ -6,6 +6,7 @@ import {
 } from "./executor-linter-configs.ts";
 import { readRegularNoFollow } from "./executor-manifest.ts";
 import type { CommandValidationState } from "./executor-node-commands.ts";
+import { validateRedirection, validateRmCommand } from "./executor-shell-guards.ts";
 import { baseNameOf, splitFlag } from "./executor-shell-unwrap.ts";
 import type { ShellOperator, ShellToken } from "./executor-shell.ts";
 import {
@@ -13,6 +14,9 @@ import {
   verifyCanonicalFrozenDirectory,
   verifyCanonicalFrozenFile,
 } from "./executor-validator.ts";
+
+export { validateRedirection };
+export type { CommandValidationState };
 
 export interface DirectoryScope {
   currentDirectory: string;
@@ -35,13 +39,13 @@ export const ALLOWED_EXTERNAL_SYSTEM_PATHS = new Set(
 );
 
 export const DEFAULT_ALLOWED_BARE_COMMANDS = new Set(
-  "true,false,:,exit,return,break,continue,shift,pwd,echo,[,test,printf,set,rm,cat,mkdir,cp,mv,chmod,touch,head,tail,wc,uniq,tr,cut,tee,uname,date,mktemp,shasum,sha256sum,tsc,prettier,markdownlint-cli2,cargo,rustc,rustfmt,rustup".split(
+  "true,false,:,exit,return,break,continue,shift,pwd,echo,[,test,printf,set,rm,cat,head,tail,wc,uniq,tr,cut,uname,date,shasum,sha256sum,tsc,prettier,markdownlint-cli2,cargo,rustc,rustfmt,rustup".split(
     ",",
   ),
 );
 const ALLOWED_CARGO_SUBCOMMANDS = new Set(["fmt", "clippy", "test"]);
 const OPTION_PARSING_COMMANDS = new Set(
-  "prettier,markdownlint-cli2,tsc,cargo,rustc,rustfmt,set,rm,cat,mkdir,cp,mv,chmod,touch,head,tail,wc,uniq,tr,cut,tee,uname,date,mktemp,shasum,sha256sum".split(
+  "prettier,markdownlint-cli2,tsc,cargo,rustc,rustfmt,set,rm,cat,head,tail,wc,uniq,tr,cut,uname,date,shasum,sha256sum".split(
     ",",
   ),
 );
@@ -237,6 +241,7 @@ export function validateAllowlistedBareCommand(
     return addProblem(problems, label, `uses non-allowlisted command "${commandName}"`);
   }
   if (commandName === "set") return validateSetBuiltin(tokens, externalExecution, label, problems);
+  if (commandName === "rm") return validateRmCommand(tokens, scope, state, label);
   if (commandName === "tsc") return validateTscProjectFlag(tokens, scope, state, label);
   if (commandName === "rustc" || commandName === "rustfmt") {
     if (tokens.length !== 2 || !isStaticToken(tokens[1], "--version")) {
