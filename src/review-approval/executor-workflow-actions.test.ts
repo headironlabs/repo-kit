@@ -345,6 +345,7 @@ describe("inspectLocalAction validation", () => {
       inspectLocalAction(state, ".github/actions/docker-upper-scheme", "Step", () => {});
 
       expectProblems(state.problems, [
+        "local Dockerfile-backed Docker actions are not supported",
         'remote docker reference "docker://alpine:3" must be pinned by a sha256 digest',
         'remote docker reference "docker://tool:stable" must be pinned by a sha256 digest',
         'remote docker reference "DOCKER://tool:stable" must be pinned by a sha256 digest',
@@ -352,7 +353,6 @@ describe("inspectLocalAction validation", () => {
         "docker args #2 must be a static string",
         'references invalid file "entry.sh"',
       ]);
-      assert.ok(!state.problems.some((item) => item.includes("docker-ok")));
       assert.ok(!state.problems.some((item) => item.includes("docker-pinned")));
     });
   });

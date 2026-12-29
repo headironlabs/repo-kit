@@ -220,6 +220,16 @@ export function parseNodeInvocation(tokens: readonly ShellToken[]): ParsedNodeIn
       stopNode(result, 'Reading script from stdin ("-") is not supported');
       return result;
     }
+    if (
+      !afterSeparator &&
+      result.inlineEvaluationEntries.length === 0 &&
+      (result.isTestOrBenchMode
+        ? token.hadNonGlobDynamicExpansion === true
+        : token.hadDynamicExpansion && result.entrypoint === null)
+    ) {
+      stopNode(result, `Unsupported dynamic Node argument "${token.value}"`);
+      return result;
+    }
     if (result.isTestOrBenchMode && result.testTargets.length > 0) {
       result.testTargets.push(token.value);
     } else if (!afterSeparator && token.value.startsWith("-") && token.value !== "-") {
