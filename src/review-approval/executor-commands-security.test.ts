@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -240,6 +240,103 @@ describe("dynamic argument rejection before and after option separators", () => 
           `expected "${expectedFragment}" for ${unsafeCommand}; got ${problems.join(" | ")}`,
         );
       }
+    });
+  });
+});
+
+describe("shell write, rm target, and redirection guards", () => {
+  it("rejects removed file-mutating commands", () => {
+    withTempRepository((root) => {
+      for (const command of [
+        "cp a b",
+        "mv a b",
+        "tee out.txt",
+        "chmod +x tools/check.mjs",
+        "touch out.txt",
+        "mktemp",
+        "mkdir dist",
+      ]) {
+        assert.ok(
+          runCommand(root, command).some((item) => item.includes("non-allowlisted command")),
+          `expected rejection for removed command: ${command}`,
+        );
+      }
+    });
+  });
+
+  it("allows removing dist while rejecting dynamic, root, frozen, ancestor, and symlink rm targets", () => {
+    withTempRepository((root) => {
+      writeTextFile(root, "tools/check.mjs", "export const ok = true;\n");
+      writeTextFile(root, "packages/app/package.json", "{}\n");
+      symlinkSync(path.join(root, "tools"), path.join(root, "dist-link"));
+      const config = createConfig({
+        exactFiles: ["pnpm-lock.yaml", "tsconfig.json", "packages/app/package.json"],
+      });
+
+      assert.deepEqual(runCommand(root, "rm -rf dist", config), []);
+      for (const blocked of [
+        "rm -rf .",
+        "rm -rf ./",
+        "rm -rf tools",
+        "rm -rf TOOLS",
+        "rm -rf DIST",
+        "rm -rf PACKAGE.JSON",
+        "rm tools/check.mjs",
+        "rm -rf packages",
+        "rm -rf dist/esc/../victim",
+        "rm -rf dist-link/check.mjs",
+        "rm -rf dist-link/",
+        'rm -rf -- "$DIR"',
+        "rm -rf ../outside",
+      ]) {
+        assert.ok(
+          runCommand(root, blocked, config).length > 0,
+          `expected rm rejection: ${blocked}`,
+        );
+      }
+    });
+  });
+
+  it("allows pure descriptor duplications, input redirections, and /dev/null while rejecting file writes", () => {
+    withTempRepository((root) => {
+      for (const allowed of [
+        "echo ok 2>&1",
+        "echo ok >&2",
+        "echo ok 1>&2",
+        "echo ok >&-",
+        "cat <&-",
+        "cat < input.txt",
+        "cat <<< hello",
+        "cat <<EOF\nhi\nEOF",
+        "echo ok >/dev/null",
+        "echo ok 2>/dev/null",
+        "echo ok &>/dev/null",
+      ]) {
+        assert.deepEqual(runCommand(root, allowed), [], `expected allowed redirect: ${allowed}`);
+      }
+
+      for (const blocked of [
+        "echo ok > tools/check.mjs",
+        'printf "X=1\\n" >> "$GITHUB_ENV"',
+        'printf "/bin\\n" >> "$GITHUB_PATH"',
+        'printf "a=b\\n" >> "$GITHUB_OUTPUT"',
+        'echo ok > "$TARGET"',
+        "echo ok <> tools/check.mjs",
+        "echo ok >| tools/check.mjs",
+        "echo ok &> tools/check.mjs",
+        "echo ok &>> tools/check.mjs",
+        "echo ok >&tools/check.mjs",
+      ]) {
+        assert.ok(
+          runCommand(root, blocked).some((item) => item.includes("disallowed redirection")),
+          `expected redirect rejection: ${blocked}`,
+        );
+      }
+      assert.ok(
+        runCommand(root, 'printf "X=1\\n" >> "$GITHUB_ENV"').some((item) =>
+          item.includes('disallowed redirection ">> <dynamic>"'),
+        ),
+      );
     });
   });
 });

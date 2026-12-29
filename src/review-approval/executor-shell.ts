@@ -413,7 +413,13 @@ function walkStatement(statement: SyntaxNode, context: WalkContext): void {
     if (stdinRedirect) context.events.push({ kind: "segment", tokens: [], stdinRedirect: true });
   }
   redirections.forEach((redirection) => {
-    walkPlainWord(redirection.Word, context);
+    const operator = asString(redirection.Op) ?? "";
+    if (isRecord(redirection.Word)) {
+      const nestedEvents: ShellEvent[] = [];
+      const target = readWord(redirection.Word, context, nestedEvents);
+      context.events.push({ kind: "redirect", operator, target });
+      for (const nestedEvent of nestedEvents) context.events.push(nestedEvent);
+    }
     walkPlainWord(redirection.Hdoc, context);
   });
   if (statement.Background === true) context.events.push({ kind: "subshellExit" });

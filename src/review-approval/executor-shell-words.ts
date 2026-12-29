@@ -15,6 +15,7 @@ export type ShellEvent =
       readonly tokens: readonly ShellToken[];
       readonly stdinRedirect: boolean;
     }
+  | { readonly kind: "redirect"; readonly operator: string; readonly target: ShellToken }
   | { readonly kind: "operator"; readonly operator: ShellOperator }
   | { readonly kind: "subshellEnter" }
   | { readonly kind: "subshellExit" }

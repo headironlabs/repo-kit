@@ -116,7 +116,7 @@ function computeSubstitutedActionPath(
   return `./${normalized}`;
 }
 
-function findBalancedExpressionEnd(source: string, startIndex: number): number {
+export function findBalancedExpressionEnd(source: string, startIndex: number): number {
   let inSingleQuote = false;
   for (let index = startIndex; index < source.length; index += 1) {
     const character = source[index]!;

@@ -20,6 +20,7 @@ import {
   isConditionalScope,
   isLocalOrAbsoluteExecutablePath,
   validateAllowlistedBareCommand,
+  validateRedirection,
   type DirectoryScope,
 } from "./executor-commands-directory.ts";
 import {
@@ -448,7 +449,9 @@ function validateCommandWithState(
       scope.branchDepth -= 1;
       scope.lastOperator = null;
     } else if (event.kind === "operator") scope.lastOperator = event.operator;
-    else {
+    else if (event.kind === "redirect") {
+      validateRedirection(event.operator, event.target, label, state.problems);
+    } else {
       if (event.tokens.length > 0) validateSegmentTokens(event.tokens, scope, state, label, depth);
       scope.lastOperator = null;
     }
