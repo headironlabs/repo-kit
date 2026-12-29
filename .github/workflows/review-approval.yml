@@ -47,6 +47,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      issues: read # Read PR issue comments and timeline events
       pull-requests: read # Read PR metadata, reviews, threads, and changed files
       checks: read # Read required check runs for eligibility verification
       actions: read # Read workflow runs for CI verification
@@ -81,6 +82,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      issues: read # Read PR issue comments and timeline events
       pull-requests: read # Read PR metadata, reviews, threads, and changed files
       checks: read # Read required check runs for eligibility verification
       actions: read # Read workflow runs for CI verification
