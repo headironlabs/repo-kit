@@ -319,18 +319,25 @@ export function evaluateRequiredChecks(
       );
     } else if (matchedWorkflows.size > 0) {
       const latestWorkflow = matchedWorkflows.get(latestRuns[0]!);
-      const uniqueWorkflowIds = [
-        ...new Set([...matchedWorkflows.values()].map((workflowRun) => workflowRun.id)),
-      ];
-      const latestWorkflowId = Math.max(...uniqueWorkflowIds);
-      if (
+      const uniqueRunIds = [...new Set([...matchedWorkflows.values()].map((run) => run.id))];
+      const latestWorkflowRunId = uniqueRunIds.length > 0 ? Math.max(...uniqueRunIds) : 0;
+      const uniqueWorkflowDefinitions = new Set(
+        [...matchedWorkflows.values()].map(
+          (run) => `${run.workflowId ?? "null"}:${run.path ?? ""}`,
+        ),
+      );
+      if (uniqueWorkflowDefinitions.size !== 1) {
+        reasons.push(
+          `Required Actions check "${required.context}" matched multiple workflow definitions (${[...uniqueWorkflowDefinitions].join(", ")})`,
+        );
+      } else if (
         !latestWorkflow ||
-        latestWorkflow.id !== latestWorkflowId ||
-        uniqueWorkflowIds.length !== 1 ||
+        latestWorkflowRunId <= 0 ||
+        latestWorkflow.id !== latestWorkflowRunId ||
         latestWorkflow.conclusion !== "SUCCESS"
       ) {
         reasons.push(
-          `Required Actions check "${required.context}" latest workflow run ${latestWorkflowId} is not passing`,
+          `Required Actions check "${required.context}" latest workflow run ${latestWorkflowRunId} is not passing`,
         );
       }
     }
