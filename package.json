@@ -31,6 +31,10 @@
       "types": "./dist/config.d.ts",
       "import": "./dist/config.js"
     },
+    "./config-loader": {
+      "types": "./dist/config-loader.d.ts",
+      "import": "./dist/config-loader.js"
+    },
     "./guardrails": {
       "types": "./dist/guardrails/index.d.ts",
       "import": "./dist/guardrails/index.js"
@@ -46,7 +50,10 @@
   },
   "bin": {
     "repo-kit-check-node": "./dist/check-node.js",
-    "repo-kit-dep": "./dist/deps/cli.js"
+    "repo-kit-dep": "./dist/deps/cli.js",
+    "repo-kit-guardrails": "./dist/guardrails/cli.js",
+    "repo-kit-check-executor-freeze": "./dist/review-approval/check-executor-freeze-cli.js",
+    "repo-kit-approve-pr": "./dist/review-approval/approve-pr-cli.js"
   },
   "scripts": {
     "build": "node src/check-node.ts && rm -rf dist && tsc -p tsconfig.build.json",

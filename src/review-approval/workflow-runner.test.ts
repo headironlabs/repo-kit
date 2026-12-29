@@ -326,13 +326,16 @@ describe("secret redaction, mint wrapping, and post-approval revocation errors",
     const encodedClientId = encodeURIComponent(clientId);
     const sampleGitHubToken = ["github", "pat", "11ABCDEF", "secret"].join("_");
     const sampleFineToken = ["ghp", "0123456789abcdef"].join("_");
+    const sampleBearerValue = ["abc", "def", "ghi"].join(".");
+    const sampleLegacyToken = ["xyz", "987"].join("");
+    const sampleBasicValue = Buffer.from(["sample", "credential"].join(":")).toString("base64");
     const raw = [
       `key=${windowsKey}`,
       `escaped=${escapedKey}`,
       `cid=${encodedClientId}`,
-      "header=Bearer abc.def.ghi",
-      "legacy=token xyz987",
-      "basic=Basic dXNlcjpwYXNz",
+      `header=${["Bearer", sampleBearerValue].join(" ")}`,
+      `legacy=${["token", sampleLegacyToken].join(" ")}`,
+      `basic=${["Basic", sampleBasicValue].join(" ")}`,
       `pat=${sampleGitHubToken}`,
       `classic=${sampleFineToken}`,
     ].join(" | ");
@@ -340,9 +343,9 @@ describe("secret redaction, mint wrapping, and post-approval revocation errors",
     for (const forbidden of [
       "BEGIN PRIVATE KEY",
       encodedClientId,
-      "abc.def.ghi",
-      "xyz987",
-      "dXNlcjpwYXNz",
+      sampleBearerValue,
+      sampleLegacyToken,
+      sampleBasicValue,
       sampleGitHubToken,
       sampleFineToken,
     ]) {
@@ -424,8 +427,11 @@ describe("secret redaction, mint wrapping, and post-approval revocation errors",
 
   it("redacts read tokens and bearer headers on verify and pre-mint read failures", async () => {
     const config = createRunnerConfig();
+    const leakedBearerValue = ["leaked", "jwt", "value"].join(".");
     const throwingFetch: typeof fetch = async () => {
-      throw new Error(`network failed with ${READ_TOKEN} and Bearer leaked.jwt.value`);
+      throw new Error(
+        `network failed with ${READ_TOKEN} and ${["Bearer", leakedBearerValue].join(" ")}`,
+      );
     };
     for (const mode of ["verify", "approve"] as const) {
       await assert.rejects(
@@ -443,7 +449,7 @@ describe("secret redaction, mint wrapping, and post-approval revocation errors",
         (error: unknown) => {
           const message = error instanceof Error ? error.message : String(error);
           assert.ok(!message.includes(READ_TOKEN));
-          assert.ok(!message.includes("leaked.jwt.value"));
+          assert.ok(!message.includes(leakedBearerValue));
           assert.ok(message.includes("[redacted]"));
           return true;
         },

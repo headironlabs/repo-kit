@@ -184,6 +184,20 @@ function validateExecutorFreeze(freeze: ReviewApprovalConfig["executorFreeze"]):
       `executorFreeze.allowedDocsExtensions entry must match .ext: ${extension}`,
     );
   }
+  assertOptionalStringArray(
+    freeze.allowedDynamicImportFiles,
+    "executorFreeze.allowedDynamicImportFiles",
+  );
+  const seenDynamicImportFiles = new Set<string>();
+  for (const filePath of freeze.allowedDynamicImportFiles ?? []) {
+    assertNormalizedRelativeFilePath(filePath, "executorFreeze.allowedDynamicImportFiles[]");
+    const normalizedKey = filePath.toLowerCase();
+    assertValid(
+      !seenDynamicImportFiles.has(normalizedKey),
+      `duplicate executorFreeze.allowedDynamicImportFiles entry: ${filePath}`,
+    );
+    seenDynamicImportFiles.add(normalizedKey);
+  }
 }
 
 export function validateReviewApproval(review: ReviewApprovalConfig): void {

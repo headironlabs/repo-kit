@@ -207,6 +207,43 @@ describe("local specifier and extension probing", () => {
       assert.deepEqual(problems, []);
     });
   });
+
+  it("maps .ts/.mts/.cts specifiers to declarations only when imported from declaration files", () => {
+    withTempRepository((root) => {
+      const declarationEntry = writeTextFile(root, "tools/bundle.d.ts");
+      const runtimeEntry = writeTextFile(root, "tools/bundle.ts");
+      writeTextFile(root, "tools/catalog.d.ts", "export interface Entry { name: string; }\n");
+      writeTextFile(root, "tools/module-entry.d.mts", "export type Item = string;\n");
+      writeTextFile(root, "tools/common-entry.d.cts", "export type Value = number;\n");
+
+      const problems: string[] = [];
+      const fromDeclaration = (specifier: string) =>
+        resolveAllLocalCandidates(
+          root,
+          declarationEntry,
+          "tools/bundle.d.ts",
+          specifier,
+          FREEZE_CONFIG,
+          problems,
+        ).existing.map((candidate) => toPosixRelative(root, candidate));
+      const fromRuntime = (specifier: string) =>
+        resolveAllLocalCandidates(
+          root,
+          runtimeEntry,
+          "tools/bundle.ts",
+          specifier,
+          FREEZE_CONFIG,
+          problems,
+        ).existing.map((candidate) => toPosixRelative(root, candidate));
+
+      assert.deepEqual(fromDeclaration("./catalog.ts"), ["tools/catalog.d.ts"]);
+      assert.deepEqual(fromDeclaration("./module-entry.mts"), ["tools/module-entry.d.mts"]);
+      assert.deepEqual(fromDeclaration("./common-entry.cts"), ["tools/common-entry.d.cts"]);
+      assert.deepEqual(fromDeclaration("./missing.ts"), []);
+      assert.deepEqual(fromRuntime("./catalog.ts"), []);
+      assert.deepEqual(problems, []);
+    });
+  });
 });
 
 describe("strict directory package.json resolution", () => {

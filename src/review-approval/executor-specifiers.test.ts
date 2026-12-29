@@ -58,12 +58,28 @@ describe("executor module specifiers: syntax forms", () => {
     );
     assert.deepEqual(withOptions.localSpecifiers, ["./data.json"]);
     assert.equal(withOptions.hasDynamicNonLiteralSpecifier, false);
+    assert.equal(withOptions.hasUnsafeLoaderReference, false);
+
+    const dynamicImportOnly = extractModuleSpecifiers(
+      "tools/options.ts",
+      "const loaded = import(dynamicUrl);",
+    );
+    assert.equal(dynamicImportOnly.hasDynamicNonLiteralSpecifier, true);
+    assert.equal(dynamicImportOnly.hasUnsafeLoaderReference, false);
+
+    const spreadImport = extractModuleSpecifiers(
+      "tools/options.ts",
+      "const loaded = import(dynamicUrl, ...extraOptions);",
+    );
+    assert.equal(spreadImport.hasDynamicNonLiteralSpecifier, true);
+    assert.equal(spreadImport.hasUnsafeLoaderReference, true);
 
     const dynamicType = extractModuleSpecifiers(
       "tools/options.ts",
       "type Broken = import(typeof variableName);",
     );
     assert.equal(dynamicType.hasDynamicNonLiteralSpecifier, true);
+    assert.equal(dynamicType.hasUnsafeLoaderReference, true);
   });
 });
 
@@ -141,10 +157,21 @@ describe("executor module specifiers: loader aliasing and dangerous builtins", (
       'process[dynamicKey]("node:fs");',
       "const copiedRequire = require;",
       "const object = { require };",
+      "require.main.require(target);",
+      'require.main["require"](target);',
+      "require.main?.require(target);",
+      "(0, eval)(source);",
+      "const { eval: runEval } = globalThis;",
+      "const { Function: DynamicFunction } = globalThis;",
+      "const { require: loadModule } = globalThis;",
+      'globalThis["Function"];',
+      "Reflect.apply(eval, null, [source]);",
+      'Reflect.construct(Function, ["return 1"]);',
     ];
     for (const source of cases) {
       const result = extractModuleSpecifiers("tools/unsafe.ts", source);
       assert.equal(result.hasDynamicNonLiteralSpecifier, true, `expected unsafe: ${source}`);
+      assert.equal(result.hasUnsafeLoaderReference, true, `expected unsafe loader: ${source}`);
     }
   });
 

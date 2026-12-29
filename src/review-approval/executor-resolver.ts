@@ -28,6 +28,13 @@ const JS_TO_TS_MAP: Readonly<Record<string, readonly string[]>> = {
   ".mjs": [".mts", ".d.mts"],
   ".cjs": [".cts", ".d.cts"],
 };
+const DECLARATION_FILE_PATTERN = /\.d\.[cm]?ts$/i;
+const TS_TO_DECLARATION_MAP: Readonly<Record<string, readonly string[]>> = {
+  ".ts": [".d.ts"],
+  ".tsx": [".d.ts"],
+  ".mts": [".d.mts"],
+  ".cts": [".d.cts"],
+};
 const MANIFEST_STRING_FIELDS = ["main", "module", "types", "typings"] as const;
 const UNSAFE_RELATIVE_PATH_PATTERN = /[\x00-\x1f\x7f\\]/;
 
@@ -221,12 +228,25 @@ export function extractBarePackageName(specifier: string): string | null {
     : candidate;
 }
 
-function addFileVariants(candidates: Set<string>, basePath: string): void {
+function addFileVariants(
+  candidates: Set<string>,
+  basePath: string,
+  fromDeclarationFile = false,
+): void {
   const match = /\.(?:js|jsx|mjs|cjs)$/i.exec(basePath);
   if (match) {
     const stem = basePath.slice(0, -match[0].length);
     for (const replacement of JS_TO_TS_MAP[match[0].toLowerCase()] ?? [])
       candidates.add(`${stem}${replacement}`);
+  }
+  if (fromDeclarationFile) {
+    const declarationMatch = /\.(?:ts|tsx|mts|cts)$/i.exec(basePath);
+    if (declarationMatch) {
+      const stem = basePath.slice(0, -declarationMatch[0].length);
+      for (const replacement of TS_TO_DECLARATION_MAP[declarationMatch[0].toLowerCase()] ?? []) {
+        candidates.add(`${stem}${replacement}`);
+      }
+    }
   }
   for (const extension of FILE_EXTENSIONS) candidates.add(`${basePath}${extension}`);
 }
@@ -328,7 +348,7 @@ export function resolveAllLocalCandidates(
       // Missing directories are reported as unresolved.
     }
   } else {
-    addFileVariants(candidates, basePath);
+    addFileVariants(candidates, basePath, DECLARATION_FILE_PATTERN.test(fromFile));
   }
   addDirectoryVariants(candidates, basePath);
   const entry = addManifestCandidates(

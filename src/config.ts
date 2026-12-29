@@ -137,6 +137,7 @@ export interface ExecutorFreezeConfig {
   readonly frozenPackageJsonFields?: readonly string[];
   readonly forbiddenLifecycleScripts?: readonly string[];
   readonly allowedDocsExtensions?: readonly string[];
+  readonly allowedDynamicImportFiles?: readonly string[];
 }
 
 export interface ReviewApprovalConfig {

@@ -30,6 +30,7 @@ export interface ExtractedModuleSpecifiers {
   readonly bareSpecifiers: readonly string[];
   readonly invalidSpecifiers: readonly string[];
   readonly hasDynamicNonLiteralSpecifier: boolean;
+  readonly hasUnsafeLoaderReference: boolean;
 }
 
 const SAFE_NODE_MODULE_EXPORTS = new Set([
@@ -52,7 +53,10 @@ const LOADER_PROPERTIES = new Set([
   "binding",
   "_linkedBinding",
   "mainModule",
+  "eval",
+  "Function",
 ]);
+const UNSAFE_VALUE_IDENTIFIERS = new Set(["eval", "Function", "createRequire"]);
 
 interface MemberInfo {
   readonly object: ts.Expression;
@@ -132,13 +136,18 @@ function isSafeGetBuiltinCall(node: ts.Node): boolean {
   return isBuiltin(specifier) && !DANGEROUS_BUILTINS.has(specifier);
 }
 
-function isUnsafeRequireIdentifier(node: ts.Identifier): boolean {
-  if (node.text !== "require" || !node.parent) return false;
+function isNonValueIdentifierPosition(node: ts.Identifier): boolean {
   const parent = node.parent;
-  if (
+  if (!parent) return true;
+  return (
     ts.isTypeNode(parent) ||
     ts.isTypeReferenceNode(parent) ||
     ts.isTypeOfExpression(parent) ||
+    ts.isInterfaceDeclaration(parent) ||
+    ts.isTypeAliasDeclaration(parent) ||
+    ts.isTypeParameterDeclaration(parent) ||
+    ts.isClassDeclaration(parent) ||
+    ts.isEnumDeclaration(parent) ||
     ((ts.isVariableDeclaration(parent) ||
       ts.isFunctionDeclaration(parent) ||
       ts.isParameter(parent) ||
@@ -153,12 +162,16 @@ function isUnsafeRequireIdentifier(node: ts.Identifier): boolean {
       parent.name === node) ||
     ((ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent)) &&
       (parent.name === node || parent.propertyName === node))
-  ) {
-    return false;
-  }
-  const member = readMember(parent as ts.Expression);
+  );
+}
+
+function isUnsafeRequireIdentifier(node: ts.Identifier): boolean {
+  if (!node.parent || isNonValueIdentifierPosition(node)) return false;
+  if (UNSAFE_VALUE_IDENTIFIERS.has(node.text)) return true;
+  if (node.text !== "require") return false;
+  const member = readMember(node.parent as ts.Expression);
   if (member && member.object === node && !member.isDynamic) {
-    return member.name !== "main" && member.name !== "cache" && member.name !== "resolve";
+    return member.name !== "cache" && member.name !== "resolve";
   }
   return enclosingCalleeCall(node) === null;
 }
@@ -244,6 +257,11 @@ export function extractModuleSpecifiers(
   const bareSpecifiers: string[] = [];
   const invalidSpecifiers: string[] = [];
   let hasDynamicNonLiteralSpecifier = false;
+  let hasUnsafeLoaderReference = false;
+  const markUnsafeLoader = (): void => {
+    hasDynamicNonLiteralSpecifier = true;
+    hasUnsafeLoaderReference = true;
+  };
 
   const classify = (specifier: string, allowDangerousBuiltin = false): void => {
     if (!specifier || UNSAFE_SPECIFIER_PATTERN.test(specifier)) invalidSpecifiers.push(specifier);
@@ -256,7 +274,7 @@ export function extractModuleSpecifiers(
       localSpecifiers.push(specifier);
     } else if (isBuiltin(specifier)) {
       if (!allowDangerousBuiltin && DANGEROUS_BUILTINS.has(specifier)) {
-        hasDynamicNonLiteralSpecifier = true;
+        markUnsafeLoader();
       }
     } else if (extractBarePackageName(specifier) === null) invalidSpecifiers.push(specifier);
     else bareSpecifiers.push(specifier);
@@ -275,26 +293,31 @@ export function extractModuleSpecifiers(
   const handleCall = (node: ts.CallExpression): void => {
     const callee = unwrap(node.expression);
     if (callee.kind === ts.SyntaxKind.ImportKeyword) {
+      const firstIsSpread = node.arguments.length >= 1 && ts.isSpreadElement(node.arguments[0]!);
       const secondIsSpread = node.arguments.length === 2 && ts.isSpreadElement(node.arguments[1]!);
       if (
-        node.arguments.length >= 1 &&
-        node.arguments.length <= 2 &&
-        !secondIsSpread &&
-        ts.isStringLiteralLike(node.arguments[0]!)
+        node.arguments.length < 1 ||
+        node.arguments.length > 2 ||
+        firstIsSpread ||
+        secondIsSpread
       ) {
+        markUnsafeLoader();
+      } else if (ts.isStringLiteralLike(node.arguments[0]!)) {
         classify(node.arguments[0]!.text);
-      } else hasDynamicNonLiteralSpecifier = true;
+      } else {
+        hasDynamicNonLiteralSpecifier = true;
+      }
       return;
     }
     const name = globalNameOf(callee);
     if (name === "eval" || name === "Function" || name === "createRequire") {
-      hasDynamicNonLiteralSpecifier = true;
+      markUnsafeLoader();
       return;
     }
     if (name === "require") {
       if (node.arguments.length === 1 && ts.isStringLiteralLike(node.arguments[0]!)) {
         classify(node.arguments[0]!.text);
-      } else hasDynamicNonLiteralSpecifier = true;
+      } else markUnsafeLoader();
       return;
     }
     const member = readMember(callee);
@@ -307,7 +330,7 @@ export function extractModuleSpecifiers(
     ) {
       if (node.arguments.length === 1 && ts.isStringLiteralLike(node.arguments[0]!)) {
         classify(node.arguments[0]!.text);
-      } else hasDynamicNonLiteralSpecifier = true;
+      } else markUnsafeLoader();
     }
   };
 
@@ -319,7 +342,7 @@ export function extractModuleSpecifiers(
     ) {
       const specifier = node.moduleSpecifier.text;
       if (specifier === "module" || specifier === "node:module") {
-        if (isUnsafeNodeModuleClause(node)) hasDynamicNonLiteralSpecifier = true;
+        if (isUnsafeNodeModuleClause(node)) markUnsafeLoader();
         classify(specifier, true);
       } else {
         const isTypeOnly = ts.isImportDeclaration(node)
@@ -333,29 +356,35 @@ export function extractModuleSpecifiers(
     ) {
       if (ts.isStringLiteralLike(node.moduleReference.expression)) {
         classify(node.moduleReference.expression.text);
-      } else hasDynamicNonLiteralSpecifier = true;
+      } else markUnsafeLoader();
     } else if (ts.isImportTypeNode(node)) {
       if (ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) {
         classify(node.argument.literal.text, true);
-      } else hasDynamicNonLiteralSpecifier = true;
+      } else markUnsafeLoader();
     } else if (ts.isNewExpression(node) && globalNameOf(node.expression) === "Function") {
-      hasDynamicNonLiteralSpecifier = true;
+      markUnsafeLoader();
     } else if (ts.isCallExpression(node)) handleCall(node);
     else if (ts.isBindingElement(node)) {
       const key = bindingElementKey(node);
-      if (key && (LOADER_PROPERTIES.has(key) || key === "getBuiltinModule")) {
-        hasDynamicNonLiteralSpecifier = true;
+      if (key && (LOADER_PROPERTIES.has(key) || key === "getBuiltinModule" || key === "require")) {
+        markUnsafeLoader();
       }
     } else if (
       (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
       isUnsafeMemberAccess(node)
     ) {
-      hasDynamicNonLiteralSpecifier = true;
+      markUnsafeLoader();
     } else if (ts.isIdentifier(node) && isUnsafeRequireIdentifier(node)) {
-      hasDynamicNonLiteralSpecifier = true;
+      markUnsafeLoader();
     }
     ts.forEachChild(node, visit);
   };
   visit(sourceFile);
-  return { localSpecifiers, bareSpecifiers, invalidSpecifiers, hasDynamicNonLiteralSpecifier };
+  return {
+    localSpecifiers,
+    bareSpecifiers,
+    invalidSpecifiers,
+    hasDynamicNonLiteralSpecifier,
+    hasUnsafeLoaderReference,
+  };
 }
