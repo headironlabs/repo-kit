@@ -2,6 +2,7 @@ export interface ShellToken {
   readonly value: string;
   readonly quoted: "none" | "single" | "double";
   readonly hadDynamicExpansion: boolean;
+  readonly hadNonGlobDynamicExpansion?: boolean;
   readonly hasNonPathDynamicExpansion?: boolean;
   readonly pathSafeValue?: string;
   readonly hadEscape?: boolean;
@@ -41,6 +42,7 @@ export type WordAccumulator = {
   value: string;
   pathSafeValue: string;
   hadDynamicExpansion: boolean;
+  hadNonGlobDynamicExpansion: boolean;
   hasNonPathDynamicExpansion: boolean;
   hadEscape: boolean;
 };
@@ -169,6 +171,7 @@ function scanLiteral(sourceText: string, flags: WordFlags, accumulator: WordAccu
     TILDE_PREFIX_PATTERN.test(sourceText)
   ) {
     accumulator.hadDynamicExpansion = true;
+    accumulator.hadNonGlobDynamicExpansion = true;
     accumulator.hasNonPathDynamicExpansion = true;
   }
   for (let index = 0; index < sourceText.length; index += 1) {
@@ -193,11 +196,13 @@ function scanLiteral(sourceText: string, flags: WordFlags, accumulator: WordAccu
       TILDE_PREFIX_PATTERN.test(sourceText.slice(index + 1))
     ) {
       accumulator.hadDynamicExpansion = true;
+      accumulator.hadNonGlobDynamicExpansion = true;
       accumulator.hasNonPathDynamicExpansion = true;
     }
     if (!flags.doubleQuoted && "*?[".includes(character)) {
       accumulator.hadDynamicExpansion = true;
       accumulator.hasNonPathDynamicExpansion = true;
+      if (character === "[") accumulator.hadNonGlobDynamicExpansion = true;
     }
     if (character === "$") accumulator.hasNonPathDynamicExpansion = true;
     accumulator.value += character;
@@ -205,6 +210,7 @@ function scanLiteral(sourceText: string, flags: WordFlags, accumulator: WordAccu
   }
   if (!flags.doubleQuoted && BRACE_EXPANSION_PATTERN.test(sourceText.replace(/\\./g, ""))) {
     accumulator.hadDynamicExpansion = true;
+    accumulator.hadNonGlobDynamicExpansion = true;
     accumulator.hasNonPathDynamicExpansion = true;
   }
 }
@@ -245,6 +251,7 @@ export function walkWordParts(
   for (const item of collectContinuationSubstitutions(parts)) {
     if (accumulator) {
       accumulator.hadDynamicExpansion = true;
+      accumulator.hadNonGlobDynamicExpansion = true;
       accumulator.hasNonPathDynamicExpansion = true;
     }
     if ("error" in item) recordSyntaxError(context, item.error);
@@ -287,12 +294,14 @@ export function walkWordParts(
     } else if (partType === "CmdSubst" || partType === "ProcSubst") {
       if (accumulator) {
         accumulator.hadDynamicExpansion = true;
+        accumulator.hadNonGlobDynamicExpansion = true;
         accumulator.hasNonPathDynamicExpansion = true;
       }
       callbacks.walkSubshell(collectNodes(part.Stmts), context);
     } else if (partType === "ParamExp") {
       if (accumulator) {
         accumulator.hadDynamicExpansion = true;
+        accumulator.hadNonGlobDynamicExpansion = true;
         if (isPlainPathParameterExpansion(part)) accumulator.pathSafeValue += "$PATH";
         else accumulator.hasNonPathDynamicExpansion = true;
       }
@@ -300,12 +309,14 @@ export function walkWordParts(
     } else if (partType === "ArithmExp") {
       if (accumulator) {
         accumulator.hadDynamicExpansion = true;
+        accumulator.hadNonGlobDynamicExpansion = true;
         accumulator.hasNonPathDynamicExpansion = true;
       }
       if (isRecord(part.X)) callbacks.walkExpression(part.X, context, "Arithm");
     } else if (partType === "ExtGlob") {
       if (accumulator) {
         accumulator.hadDynamicExpansion = true;
+        accumulator.hadNonGlobDynamicExpansion = true;
         accumulator.hasNonPathDynamicExpansion = true;
       }
       const pattern = literalValue(part.Pattern) ?? "";
@@ -314,6 +325,7 @@ export function walkWordParts(
     } else if (partType === "BraceExp") {
       if (accumulator) {
         accumulator.hadDynamicExpansion = true;
+        accumulator.hadNonGlobDynamicExpansion = true;
         accumulator.hasNonPathDynamicExpansion = true;
       }
       for (const element of collectNodes(part.Elems))

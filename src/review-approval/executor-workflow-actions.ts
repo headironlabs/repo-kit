@@ -15,6 +15,7 @@ import {
   isLocalWorkflowUsesPath,
   isUnsafeRelativePath,
   resolveWorkingDirectory,
+  validateRemoteUsesPin,
   validateUsesValue,
   type LocalActionContext,
 } from "./executor-workflow-expressions.ts";
@@ -191,8 +192,12 @@ function validateDockerActionRuns(
   checkEnvironmentMapping(runs.env, actionLabel, state.problems);
   if (typeof runs.image !== "string" || !runs.image.trim() || runs.image.includes("${{")) {
     state.problems.push(`${actionLabel} docker image must be a static string`);
-  } else if (!runs.image.startsWith("docker://")) {
-    verifyActionEntryFile(state, directory, runs.image, `${actionLabel} image`, false);
+  } else if (runs.image.toLowerCase().startsWith("docker://")) {
+    validateRemoteUsesPin(runs.image, actionLabel, state.problems);
+  } else {
+    state.problems.push(
+      `${actionLabel} local Dockerfile-backed Docker actions are not supported; use a digest-pinned docker://...@sha256:<digest> image`,
+    );
   }
   if (runs.args !== undefined) {
     if (!Array.isArray(runs.args)) {

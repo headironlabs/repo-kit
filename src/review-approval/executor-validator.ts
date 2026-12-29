@@ -1,6 +1,7 @@
 import { closeSync, openSync, readFileSync, readSync } from "node:fs";
 import path from "node:path";
 import type { ExecutorFreezeConfig } from "../config.ts";
+import { hasNodeShebang } from "./executor-manifest.ts";
 import {
   collectRegularDirectoryFiles,
   extractBarePackageName,
@@ -44,8 +45,6 @@ const ROOT_METADATA_BASENAMES = new Set([
   "Dockerfile",
   "Procfile",
 ]);
-const NODE_SHEBANG_PATTERN =
-  /^#!(?:\s*\/usr\/bin\/env(?:\s+-S)?\s+(?:[A-Za-z_][A-Za-z0-9_]*=[^\s]+\s+)*|\s*\/(?:[^/\s]+\/)*)node(?:\s|$)/;
 const POSIX_SHELL_SHEBANG_PATTERN =
   /^#!(?:\s*\/usr\/bin\/env(?:\s+-S)?\s+|\s*\/(?:[^/\s]+\/)*)(?:sh|bash|zsh|dash)(?:\s|$)/;
 
@@ -68,10 +67,6 @@ function readFirstHeaderLine(filePath: string): string {
   if (!header || header.includes("\0")) return "";
   const newlineIndex = header.search(/[\r\n]/);
   return newlineIndex === -1 ? header : header.slice(0, newlineIndex);
-}
-
-function hasNodeShebang(filePath: string): boolean {
-  return NODE_SHEBANG_PATTERN.test(readFirstHeaderLine(filePath));
 }
 
 function hasPosixShellShebang(filePath: string): boolean {

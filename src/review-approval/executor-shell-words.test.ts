@@ -45,6 +45,7 @@ function scanParts(parts: readonly SyntaxNode[], flags: WordFlags = PLAIN_WORD_F
     value: "",
     pathSafeValue: "",
     hadDynamicExpansion: false,
+    hadNonGlobDynamicExpansion: false,
     hasNonPathDynamicExpansion: false,
     hadEscape: false,
   };

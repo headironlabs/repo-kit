@@ -190,6 +190,7 @@ function readWord(
     value: "",
     pathSafeValue: "",
     hadDynamicExpansion: false,
+    hadNonGlobDynamicExpansion: false,
     hasNonPathDynamicExpansion: false,
     hadEscape:
       parts.length > 1 &&
@@ -202,6 +203,9 @@ function readWord(
     value: accumulator.value,
     quoted,
     hadDynamicExpansion: isLiteralBracket ? false : accumulator.hadDynamicExpansion,
+    ...(!isLiteralBracket && accumulator.hadNonGlobDynamicExpansion
+      ? { hadNonGlobDynamicExpansion: true }
+      : {}),
     ...(!isLiteralBracket && accumulator.hasNonPathDynamicExpansion
       ? { hasNonPathDynamicExpansion: true }
       : {}),
@@ -230,14 +234,18 @@ function readAssignment(
     isRecord(node) ? readWord(node, context, deferredEvents, ASSIGNMENT_WORD_FLAGS) : bareToken("");
   if (isRecord(assignment.Array)) {
     let hadDynamicExpansion = false;
+    let hadNonGlobDynamicExpansion = false;
     for (const element of collectNodes(assignment.Array.Elems)) {
       if (isRecord(element.Index)) walkExpression(element.Index, nestedContext, "Arithm");
-      if (readValue(element.Value).hadDynamicExpansion) hadDynamicExpansion = true;
+      const elementValue = readValue(element.Value);
+      if (elementValue.hadDynamicExpansion) hadDynamicExpansion = true;
+      if (elementValue.hadNonGlobDynamicExpansion) hadNonGlobDynamicExpansion = true;
     }
     return {
       value: `${name}${operator}(...)`,
       quoted: "none",
       hadDynamicExpansion,
+      ...(hadNonGlobDynamicExpansion ? { hadNonGlobDynamicExpansion: true } : {}),
       hasBareAssignmentPrefix: true,
     };
   }
@@ -246,6 +254,7 @@ function readAssignment(
     value: `${name}${operator}${valueToken.value}`,
     quoted: "none",
     hadDynamicExpansion: valueToken.hadDynamicExpansion,
+    ...(valueToken.hadNonGlobDynamicExpansion ? { hadNonGlobDynamicExpansion: true } : {}),
     ...(valueToken.hasNonPathDynamicExpansion ? { hasNonPathDynamicExpansion: true } : {}),
     ...(valueToken.pathSafeValue !== undefined
       ? { pathSafeValue: `${name}${operator}${valueToken.pathSafeValue}` }

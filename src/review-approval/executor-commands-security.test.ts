@@ -194,3 +194,52 @@ describe("closed-world default-deny command validation", () => {
     });
   });
 });
+
+describe("dynamic argument rejection before and after option separators", () => {
+  it("rejects dynamic arguments across tools, Node globs, cargo --, rustup --, and package managers", () => {
+    withTempRepository((root) => {
+      writeTextFile(root, "tools/check.mjs", "export const ok = true;\n");
+      writeTextFile(root, "tools/unit.test.ts", "export const ok = true;\n");
+      writeTextFile(root, "README.md", "# Demo\n");
+
+      for (const safeCommand of [
+        'prettier --no-config --check -- "$FILE"',
+        'printf "%s\\n" "$VALUE"',
+        "node --test tools/*.test.ts",
+        "cargo clippy -- -D warnings",
+        "cargo fmt -- --check",
+        'rustup toolchain install --profile minimal --component clippy --component rustfmt -- "$CHANNEL"',
+      ]) {
+        assert.deepEqual(runCommand(root, safeCommand), [], `expected allowed: ${safeCommand}`);
+      }
+
+      for (const [unsafeCommand, expectedFragment] of [
+        ['prettier "$ARG" README.md', 'dynamic "prettier" argument'],
+        ['tsc "$ARG"', 'dynamic "tsc" argument'],
+        ['cargo "$ARG" test', 'unsupported "cargo" subcommand'],
+        ['printf "$ARG" ok', 'dynamic or option "printf" format string'],
+        ['node "$ARG" tools/check.mjs', "Unsupported dynamic Node argument"],
+        ['node --test "$ARG"', "Unsupported dynamic Node argument"],
+        ["node --test $ARG*", "Unsupported dynamic Node argument"],
+        ["node --test tools/*$ARG.test.ts", "Unsupported dynamic Node argument"],
+        ['pnpm "$ARG" run check', "Unsupported dynamic package manager subcommand"],
+        ['npm run check "$ARG"', "Unsupported dynamic package manager argument"],
+        ['pnpm install -- "$ARG"', "Unsupported dynamic package manager argument"],
+        ['npm install -- "$ARG"', "Unsupported dynamic package manager argument"],
+        ["cargo clippy -- -C link-arg=-Wl", 'unsupported "cargo" flag "-C" after "--"'],
+        ["cargo test -- --logfile=out.log", 'unsupported "cargo" flag "--logfile" after "--"'],
+        ['cargo test -- "$ARG"', 'dynamic "cargo" argument'],
+        [
+          'rustup toolchain install "$CHANNEL" --profile minimal',
+          'dynamic "rustup" argument before "--"',
+        ],
+      ] as const) {
+        const problems = runCommand(root, unsafeCommand);
+        assert.ok(
+          problems.some((item) => item.includes(expectedFragment)),
+          `expected "${expectedFragment}" for ${unsafeCommand}; got ${problems.join(" | ")}`,
+        );
+      }
+    });
+  });
+});

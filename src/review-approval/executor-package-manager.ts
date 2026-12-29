@@ -154,8 +154,21 @@ function scanTrailingInterceptedFlags(
   result: MutableInvocation,
   isNpm: boolean,
 ): ParsedPackageManagerInvocation {
-  for (let index = startIndex; index < tokens.length && !isDoubleDash(tokens[index]!);) {
-    index = isFlag(tokens[index]!) ? consumeFlag(tokens, index, result, isNpm, false) : index + 1;
+  let afterSeparator = false;
+  for (let index = startIndex; index < tokens.length;) {
+    const token = tokens[index]!;
+    if (token.hadDynamicExpansion) {
+      return fail(result, `Unsupported dynamic package manager argument "${token.value}"`);
+    }
+    if (!afterSeparator && isDoubleDash(token)) {
+      afterSeparator = true;
+      index += 1;
+      continue;
+    }
+    index =
+      !afterSeparator && isFlag(token)
+        ? consumeFlag(tokens, index, result, isNpm, false)
+        : index + 1;
     if (result.unsupportedReason) return result;
   }
   return result;
@@ -256,6 +269,12 @@ export function parsePackageManagerInvocation(
   }
   if (cursor >= tokens.length) return result;
   const subcommandToken = tokens[cursor]!;
+  if (subcommandToken.hadDynamicExpansion) {
+    return fail(
+      result,
+      `Unsupported dynamic package manager subcommand "${subcommandToken.value}"`,
+    );
+  }
   const subcommand = subcommandToken.value;
   if (isNpm) {
     if (NPM_RUN_SUBCOMMANDS.has(subcommand)) {

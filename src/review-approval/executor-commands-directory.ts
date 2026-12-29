@@ -40,6 +40,21 @@ export const DEFAULT_ALLOWED_BARE_COMMANDS = new Set(
   ),
 );
 const ALLOWED_CARGO_SUBCOMMANDS = new Set(["fmt", "clippy", "test"]);
+const OPTION_PARSING_COMMANDS = new Set(
+  "prettier,markdownlint-cli2,tsc,cargo,rustc,rustfmt,set,rm,cat,mkdir,cp,mv,chmod,touch,head,tail,wc,uniq,tr,cut,tee,uname,date,mktemp,shasum,sha256sum".split(
+    ",",
+  ),
+);
+const CARGO_FORBIDDEN_TRAILING_FLAGS = new Set([
+  "-C",
+  "--codegen",
+  "-Z",
+  "--config",
+  "--config-path",
+  "--emit",
+  "-o",
+  "--logfile",
+]);
 const SHORT_Z_FLAG_PATTERN = /^-[a-zA-Z]*Z/;
 
 const CANONICAL_NODE_SHEBANG_PATTERN =
@@ -164,12 +179,13 @@ function validateTscProjectFlag(
     verifyCanonicalFrozenFile(canonicalRoot, base, file, label, config, problems);
   for (let index = 1; index < tokens.length; index += 1) {
     const token = tokens[index]!;
-    if (token.value === "--") return;
-    if (token.hadDynamicExpansion && token.value.startsWith("-")) {
-      return addProblem(problems, label, `uses dynamic "tsc" flag "${token.value}"`);
+    if (token.hadDynamicExpansion) {
+      return addProblem(problems, label, `uses dynamic "tsc" argument "${token.value}"`);
     }
-    if (token.value === "-b" || token.value === "--build" || token.value === "--init") {
-      return addProblem(problems, label, `uses unsupported "tsc" flag "${token.value}"`);
+    if (token.value.startsWith("-")) {
+      if (token.value === "-b" || token.value === "--build" || token.value === "--init") {
+        return addProblem(problems, label, `uses unsupported "tsc" flag "${token.value}"`);
+      }
     }
     const target =
       token.value === "-p" || token.value === "--project"
@@ -232,6 +248,39 @@ export function validateAllowlistedBareCommand(
     if (!isStaticToken(tokens[1], "toolchain") || !isStaticToken(tokens[2], "install")) {
       return addProblem(problems, label, 'uses unsupported "rustup" subcommand');
     }
+    let separatorIndex = -1;
+    for (let index = 3; index < tokens.length; index += 1) {
+      const token = tokens[index]!;
+      if (isStaticToken(token, "--")) {
+        separatorIndex = index;
+        break;
+      }
+      if (token.hadDynamicExpansion) {
+        return addProblem(problems, label, 'uses dynamic "rustup" argument before "--"');
+      }
+    }
+    if (separatorIndex !== -1) {
+      const channelTokens = tokens.slice(separatorIndex + 1);
+      if (channelTokens.length !== 1 || channelTokens[0]!.value.startsWith("-")) {
+        return addProblem(
+          problems,
+          label,
+          'uses unsupported "rustup" toolchain channel after "--"',
+        );
+      }
+    }
+    return;
+  }
+  if (commandName === "printf") {
+    const afterDoubleDash = isStaticToken(tokens[1], "--");
+    const formatToken = tokens[afterDoubleDash ? 2 : 1];
+    if (
+      !formatToken ||
+      formatToken.hadDynamicExpansion ||
+      (!afterDoubleDash && formatToken.value.startsWith("-"))
+    ) {
+      return addProblem(problems, label, 'uses dynamic or option "printf" format string');
+    }
     return;
   }
   if (commandName === "cargo") {
@@ -249,9 +298,37 @@ export function validateAllowlistedBareCommand(
   } else if (commandName === "markdownlint-cli2") {
     validateMarkdownlintConfigDiscovery(tokens, scope.currentDirectory, state, label);
   }
+  let afterDoubleDash = false;
   for (let index = commandName === "cargo" ? 2 : 1; index < tokens.length; index += 1) {
     const token = tokens[index]!;
-    if (token.value === "--") return;
+    if (!afterDoubleDash && isStaticToken(token, "--")) {
+      if (commandName !== "cargo") return;
+      afterDoubleDash = true;
+      continue;
+    }
+    if (token.hadDynamicExpansion && OPTION_PARSING_COMMANDS.has(commandName)) {
+      return addProblem(problems, label, `uses dynamic "${commandName}" argument`);
+    }
+    if (commandName === "cargo" && afterDoubleDash) {
+      if (token.value.startsWith("@")) {
+        return addProblem(
+          problems,
+          label,
+          `uses unsupported "cargo" response file "${token.value}"`,
+        );
+      }
+      if (!token.value.startsWith("-")) continue;
+      const { name } = splitFlag(token.value);
+      const isForbiddenTrailing =
+        CARGO_FORBIDDEN_TRAILING_FLAGS.has(name) ||
+        (name.startsWith("-C") && name.length > 2) ||
+        (name.startsWith("-o") && name.length > 2) ||
+        SHORT_Z_FLAG_PATTERN.test(name);
+      if (isForbiddenTrailing) {
+        return addProblem(problems, label, `uses unsupported "cargo" flag "${name}" after "--"`);
+      }
+      continue;
+    }
     if (!token.value.startsWith("-")) continue;
     if (token.hadDynamicExpansion)
       return addProblem(problems, label, `uses dynamic "${commandName}" flag`);

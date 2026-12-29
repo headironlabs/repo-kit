@@ -318,20 +318,42 @@ describe("inspectLocalAction validation", () => {
       writeTextFile(root, ".github/actions/docker-ok/Dockerfile", "FROM scratch\n");
       writeTextFile(
         root,
+        ".github/actions/docker-pinned/action.yml",
+        `name: P\nruns:\n  using: docker\n  image: docker://alpine@sha256:${"a".repeat(64)}\n  entrypoint: /entrypoint.sh\n`,
+      );
+      writeTextFile(
+        root,
         ".github/actions/docker-bad/action.yml",
         "name: B\nruns:\n  using: docker\n  image: docker://alpine:3\n  entrypoint: entry.sh\n  args:\n    - ${{ inputs.flag }}\n    - 42\n",
+      );
+      writeTextFile(
+        root,
+        ".github/actions/docker-stable/action.yml",
+        "name: S\nruns:\n  using: docker\n  image: docker://tool:stable\n",
+      );
+      writeTextFile(
+        root,
+        ".github/actions/docker-upper-scheme/action.yml",
+        "name: U\nruns:\n  using: docker\n  image: DOCKER://tool:stable\n",
       );
 
       const state = createState(root);
       inspectLocalAction(state, ".github/actions/docker-ok", "Step", () => {});
+      inspectLocalAction(state, ".github/actions/docker-pinned", "Step", () => {});
       inspectLocalAction(state, ".github/actions/docker-bad", "Step", () => {});
+      inspectLocalAction(state, ".github/actions/docker-stable", "Step", () => {});
+      inspectLocalAction(state, ".github/actions/docker-upper-scheme", "Step", () => {});
 
       expectProblems(state.problems, [
+        "local Dockerfile-backed Docker actions are not supported",
+        'remote docker reference "docker://alpine:3" must be pinned by a sha256 digest',
+        'remote docker reference "docker://tool:stable" must be pinned by a sha256 digest',
+        'remote docker reference "DOCKER://tool:stable" must be pinned by a sha256 digest',
         "docker args #1 must be a static string",
         "docker args #2 must be a static string",
         'references invalid file "entry.sh"',
       ]);
-      assert.ok(!state.problems.some((item) => item.includes("docker-ok")));
+      assert.ok(!state.problems.some((item) => item.includes("docker-pinned")));
     });
   });
 
