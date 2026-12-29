@@ -42,10 +42,14 @@ function parseRequiredCorrelationId(rawValue: string | undefined): string {
 async function main(): Promise<void> {
   const environment = process.env;
   const readToken = environment.READ_TOKEN?.trim() || undefined;
-  const clientId = environment.WARDIRON_CLIENT_ID;
-  const privateKey = environment.WARDIRON_PRIVATE_KEY;
-  const secrets = [readToken, clientId, privateKey];
+  let clientId: string | undefined;
+  let privateKey: string | undefined;
   try {
+    const workspaceRoot = environment.GITHUB_WORKSPACE?.trim() || process.cwd();
+    const config = readStaticRepoKitConfig(workspaceRoot, "repo-kit.config.ts");
+    const appConfig = config.identity.app;
+    if (appConfig?.clientIdEnv) clientId = environment[appConfig.clientIdEnv];
+    if (appConfig?.privateKeyEnv) privateKey = environment[appConfig.privateKeyEnv];
     const mode = parseMode(environment.MODE);
     const pullRequestRaw = environment.PULL_REQUEST?.trim() ?? "";
     const pullRequestNumber = parsePullRequestNumber(pullRequestRaw);
@@ -53,8 +57,6 @@ async function main(): Promise<void> {
     const correlationId = parseRequiredCorrelationId(environment.CORRELATION_ID);
     const admitExecutor = parseAdmitExecutor(environment.ADMIT_EXECUTOR);
     if (!readToken) throw new Error("Missing required READ_TOKEN");
-    const workspaceRoot = environment.GITHUB_WORKSPACE?.trim() || process.cwd();
-    const config = readStaticRepoKitConfig(workspaceRoot, "repo-kit.config.ts");
     const result = await runReviewApprovalWorkflow({
       config,
       mode,
@@ -69,6 +71,7 @@ async function main(): Promise<void> {
     });
     process.stdout.write(`${JSON.stringify(result)}\n`);
   } catch (error) {
+    const secrets = [readToken, clientId, privateKey];
     const message = toSafeErrorMessage(error, "Review approval workflow failed", secrets)
       .replace(/[\r\n]+/g, " ")
       .trim();
