@@ -45,7 +45,8 @@ type ReceiptClassification =
     };
 
 const RECEIPT_ROUND_WINDOW_MILLISECONDS = 120_000;
-const CODEX_STATE_MARKER_PATTERN = /<!--\s*codex-review-state:v1\s+(\{[\s\S]*?\})\s*-->/g;
+const CODEX_STATE_MARKER_PREFIX = "codex-review-state:v1";
+const WHITESPACE_CHAR_PATTERN = /\s/;
 const CODEX_RECEIPT_COMMIT_PATTERN = /\*\*Reviewed commit:\*\* `([a-f0-9]{10,40})`/g;
 const RECEIPT_PREFIX_PATTERN = /^[a-f0-9]{10,40}$/;
 
@@ -90,12 +91,66 @@ function extractSummaryCompletedAt(body: string, labelPattern: string): string |
   return Number.isFinite(Date.parse(timestamp)) ? timestamp : null;
 }
 
+function skipWhitespace(text: string, index: number): number {
+  let cursor = index;
+  while (cursor < text.length && WHITESPACE_CHAR_PATTERN.test(text[cursor]!)) {
+    cursor += 1;
+  }
+  return cursor;
+}
+
+function trimTrailingWhitespaceEnd(text: string, start: number, end: number): number {
+  let cursor = end;
+  while (cursor > start && WHITESPACE_CHAR_PATTERN.test(text[cursor - 1]!)) {
+    cursor -= 1;
+  }
+  return cursor;
+}
+
+function findCodexStatePayload(body: string): string | null {
+  let cursor = 0;
+  let matchedPayload: string | null = null;
+  while (cursor < body.length) {
+    const commentStart = body.indexOf("<!--", cursor);
+    if (commentStart === -1) break;
+    const prefixStart = skipWhitespace(body, commentStart + 4);
+    if (!body.startsWith(CODEX_STATE_MARKER_PREFIX, prefixStart)) {
+      cursor = prefixStart;
+      continue;
+    }
+    const afterPrefix = prefixStart + CODEX_STATE_MARKER_PREFIX.length;
+    const payloadStart = skipWhitespace(body, afterPrefix);
+    if (payloadStart === afterPrefix || body[payloadStart] !== "{") {
+      cursor = payloadStart;
+      continue;
+    }
+    let searchFrom = payloadStart + 1;
+    let commentEnd = -1;
+    let payloadEnd = -1;
+    while (searchFrom < body.length) {
+      const candidateEnd = body.indexOf("-->", searchFrom);
+      if (candidateEnd === -1) return null;
+      const trimmedEnd = trimTrailingWhitespaceEnd(body, searchFrom, candidateEnd);
+      if (trimmedEnd > searchFrom && body[trimmedEnd - 1] === "}") {
+        commentEnd = candidateEnd;
+        payloadEnd = trimmedEnd;
+        break;
+      }
+      searchFrom = candidateEnd + 3;
+    }
+    if (commentEnd === -1 || matchedPayload !== null) return null;
+    matchedPayload = body.slice(payloadStart, payloadEnd);
+    cursor = commentEnd + 3;
+  }
+  return matchedPayload;
+}
+
 export function parseCodexReviewState(body: string | null): CodexReviewState | null {
   if (typeof body !== "string") return null;
-  const matches = [...body.matchAll(CODEX_STATE_MARKER_PATTERN)];
-  if (matches.length !== 1 || !matches[0]?.[1]) return null;
+  const payload = findCodexStatePayload(body);
+  if (payload === null) return null;
   try {
-    const parsed = JSON.parse(matches[0][1]) as Record<string, unknown>;
+    const parsed = JSON.parse(payload) as Record<string, unknown>;
     const codeReview = parseCodexEntry(parsed.code_review);
     const securityReview = parseCodexEntry(parsed.security_review);
     if (!codeReview && !securityReview) return null;
