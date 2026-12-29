@@ -64,7 +64,7 @@ jobs:
         run: node src/check-node.ts
       - name: Install frozen dependencies
         run: bash scripts/pnpm.sh install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
-      - name: Verify existing Wardiron approval
+      - name: Verify existing approval
         env:
           MODE: ${{ inputs.mode }}
           PULL_REQUEST: ${{ inputs.pull_request }}
@@ -99,7 +99,7 @@ jobs:
         run: node src/check-node.ts
       - name: Install frozen dependencies
         run: bash scripts/pnpm.sh install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
-      - name: Submit Wardiron approval
+      - name: Submit approval
         env:
           MODE: ${{ inputs.mode }}
           PULL_REQUEST: ${{ inputs.pull_request }}
