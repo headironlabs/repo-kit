@@ -28,6 +28,7 @@ import {
   validateEnvironmentAssignments,
 } from "./executor-environment.ts";
 import { readManifestScripts } from "./executor-manifest.ts";
+import { isPnpmWrapperPath, validatePnpmWrapperFile } from "./executor-pnpm-wrapper.ts";
 import {
   isUnderFrozenPrefix,
   readRegularTextNoFollow,
@@ -46,7 +47,6 @@ import {
 export { DANGEROUS_WORKFLOW_ENV_KEYS, isDangerousWorkflowEnvironmentKey, isUnderFrozenPrefix };
 
 const MAX_RECURSION_DEPTH = 16;
-const TRUSTED_PNPM_WRAPPER_PATHS = new Set(["scripts/pnpm.sh", "tools/deps/pnpm.sh"]);
 
 const addProblem = (problems: string[], label: string, detail: string): void => {
   problems.push(`${label} ${detail}`);
@@ -285,7 +285,9 @@ function validateLocalExecutable(
   const kind = classifyLocalExecutable(verified, SOURCE_FILE_PATTERN.test(verified));
   if (kind === "node") state.explicitEntrypoints.add(relative);
   else if (kind === "shell") {
-    if (!TRUSTED_PNPM_WRAPPER_PATHS.has(relative)) {
+    if (isPnpmWrapperPath(relative)) {
+      validatePnpmWrapperFile(verified, relative, state, `Shell "${relative}"`);
+    } else {
       validateShellFile(
         verified,
         createScope(scope.currentDirectory),
@@ -350,13 +352,17 @@ function validateSegmentTokens(
     if (unwrapped.tokens.length === 0) {
       if (verified) {
         const relative = toPosixRelative(state.canonicalRoot, verified);
-        validateShellFile(
-          verified,
-          createScope(scope.currentDirectory),
-          state,
-          `Shell "${relative}"`,
-          depth,
-        );
+        if (isPnpmWrapperPath(relative)) {
+          validatePnpmWrapperFile(verified, relative, state, `Shell "${relative}"`);
+        } else {
+          validateShellFile(
+            verified,
+            createScope(scope.currentDirectory),
+            state,
+            `Shell "${relative}"`,
+            depth,
+          );
+        }
       }
       return;
     }
