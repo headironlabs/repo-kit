@@ -138,7 +138,7 @@ function createFakeExec(
         { filename, integrity, files: REQUIRED_FILES.map((file) => ({ path: file })) },
       ]);
     }
-    if (command === "npm" && args[0] === "publish") {
+    if (command === "npm" && args[0] === "stage" && args[1] === "publish") {
       options?.onPublish?.(args, execOptions.env);
       return "";
     }
@@ -288,10 +288,15 @@ describe("release-runner execution paths", () => {
     assert.equal(result.sha256, expectedSha256);
     assert.equal(result.sha512Integrity, expectedSha512);
     assert.equal(publishedEvent?.sha256, expectedSha256);
-    assert.ok(publishArgs.includes("--provenance"));
-    assert.ok(publishArgs.includes("--ignore-scripts"));
-    assert.ok(publishArgs.includes("https://registry.npmjs.org/"));
-    assert.ok(publishArgs.includes("/dev/null"));
+    const expected = [
+      "stage publish --provenance --access public --ignore-scripts",
+      "--registry https://registry.npmjs.org/ --userconfig /dev/null --tag latest",
+    ];
+    assert.deepEqual(
+      [publishArgs[0], publishArgs[1], ...publishArgs.slice(3)],
+      expected.flatMap((part) => part.split(" ")),
+    );
+    assert.equal(path.basename(publishArgs[2] ?? ""), "acme-ledger-1.2.3.tgz");
     assert.equal(publishEnv?.GITHUB_TOKEN, undefined);
     assert.equal(publishEnv?.NPM_TOKEN, undefined);
     assert.equal(publishEnv?.[LEGACY_TOKEN_UPPER], undefined);

@@ -5,7 +5,7 @@ Delta-only repository contract for **@headironlabs/repo-kit** (`headironlabs/rep
 ## 1. Scope & Domain Neutrality
 
 - **Domain-neutral engine only**: Never hardcode consumer repository names, organization IDs, or product/domain terminology inside source files, scripts, reusable workflows, or test fixtures. Use generic fictional names (such as `acme/ledger`) in tests. Repository-local self-hosting files (`package.json` `repository` metadata, `repo-kit.config.ts`, `.github/workflows/review-approval.yml`, and `.github/workflows/release.yml`) may bind this repository's own `headironlabs/repo-kit` / `Wardiron` identity, `run-name`, and GitHub Actions `vars.WARDIRON_CLIENT_ID` / `secrets.WARDIRON_PRIVATE_KEY` names required by the dispatcher contract.
-- **Distribution model**: Ship precompiled ESM `dist/*.js` and `dist/*.d.ts` artifacts via npm registry OIDC Trusted Publishing (`--provenance`) alongside matching GitHub Release `.tgz` and `.tgz.sha256` assets locked by consumer `pnpm-lock.yaml` SHA-512 integrity. Do not require runtime TypeScript stripping inside consumer `node_modules/`.
+- **Distribution model**: Stage precompiled ESM `dist/*.js` and `dist/*.d.ts` artifacts to the npm registry via GitHub Actions OIDC Trusted Publishing (`npm stage publish --provenance`, finalized by maintainer 2FA approval) alongside matching GitHub Release `.tgz` and `.tgz.sha256` assets locked by consumer `pnpm-lock.yaml` SHA-512 integrity. Do not require runtime TypeScript stripping inside consumer `node_modules/`.
 - **Minimal dependencies**: Keep runtime dependencies strictly minimal and exact-pinned.
 
 ## 2. Code Invariants
