@@ -232,3 +232,150 @@ jobs:
     );
   });
 });
+
+describe("secret propagation, trigger allowlist, and action cache isolation", () => {
+  it("blocks secrets: inherit, merge_group, workflow_run, bare push, and hyphenated secret bypasses", () => {
+    const config = makeConfig({
+      privilegedWorkflowSecrets: { ".github/workflows/release.yml": ["SIGNING_KEY"] },
+    });
+    const cases: ReadonlyArray<readonly [string, RegExp]> = [
+      [
+        `on:\n  workflow_dispatch:\njobs:\n  call:\n    uses: org/repo/.github/workflows/sub.yml@main\n    secrets: inherit`,
+        /must not use "secrets: inherit"/,
+      ],
+      [
+        `on:\n  merge_group:\nenv:\n  K: \${{ secrets.SIGNING_KEY }}`,
+        /untrusted trigger "merge_group"/,
+      ],
+      [
+        `on:\n  workflow_run:\n    workflows: [CI]\n    types: [completed]\nenv:\n  K: \${{ secrets.SIGNING_KEY }}`,
+        /untrusted trigger "workflow_run"/,
+      ],
+      [
+        `on: push\nenv:\n  K: \${{ secrets.SIGNING_KEY }}`,
+        /must restrict "push" triggers to explicit branch names/,
+      ],
+      [
+        `on:\n  push:\n    branches: ["release/*"]\nenv:\n  K: \${{ secrets.SIGNING_KEY }}`,
+        /exact non-glob branch names/,
+      ],
+      [
+        `on:\n  push:\n    branches: ["!main"]\nenv:\n  K: \${{ secrets.SIGNING_KEY }}`,
+        /exact non-glob branch names/,
+      ],
+      [
+        `on:\n  Push:\n    branches: [dev]\n  push: null\nenv:\n  K: \${{ secrets.SIGNING_KEY }}`,
+        /duplicate "on" trigger key/,
+      ],
+      [
+        `on:\n  workflow_dispatch:\nenv:\n  K: \${{ secrets.GITHUB_TOKEN-extra }}`,
+        /unauthorized or undeclared secret "GITHUB_TOKEN-EXTRA"/,
+      ],
+      [
+        `on:\n  workflow_dispatch:\nenv:\n  K: \${{ secrets.SIGNING_KEY-extra }}`,
+        /unauthorized or undeclared secret "SIGNING_KEY-EXTRA"/,
+      ],
+    ];
+    for (const [yaml, pattern] of cases) {
+      const problems: string[] = [];
+      validateWorkflowPrivilegedSecrets(
+        parseWorkflow(yaml),
+        ".github/workflows/release.yml",
+        config,
+        problems,
+      );
+      assert.ok(
+        problems.some((problem) => pattern.test(problem)),
+        `expected ${pattern} in ${JSON.stringify(problems)}`,
+      );
+    }
+
+    const okStepName: string[] = [];
+    validateWorkflowPrivilegedSecrets(
+      parseWorkflow(`on:\n  pull_request:\nenv:\n  OK: \${{ steps.check-secrets.outputs.ok }}`),
+      ".github/workflows/ci.yml",
+      config,
+      okStepName,
+    );
+    assert.deepEqual(okStepName, []);
+
+    const scopedPush: string[] = [];
+    validateWorkflowPrivilegedSecrets(
+      parseWorkflow(`on:\n  push:\n    branches: [dev]\nenv:\n  K: \${{ secrets.SIGNING_KEY }}`),
+      ".github/workflows/release.yml",
+      config,
+      scopedPush,
+    );
+    assert.deepEqual(scopedPush, []);
+  });
+
+  it("blocks calling a nonPullRequestWorkflow even when sorted before its caller", () => {
+    withTempWorkflowRepo(
+      {
+        "a-deploy.yml": `
+on:
+  workflow_dispatch:
+jobs:
+  ship:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo deploy
+`,
+        "z-caller.yml": `
+on:
+  pull_request:
+jobs:
+  call:
+    uses: ./.github/workflows/a-deploy.yml
+`,
+      },
+      (root) => {
+        const problems = validateExecutorFreeze(
+          root,
+          makeConfig({ nonPullRequestWorkflows: [".github/workflows/a-deploy.yml"] }),
+        );
+        assert.ok(
+          problems.some((problem) =>
+            problem.includes("must not be invoked as a local reusable workflow"),
+          ),
+        );
+      },
+    );
+  });
+
+  it("isolates composite action scan cache across non-PR and PR workflows", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "repo-kit-action-cache-"));
+    try {
+      writeFileSync(
+        path.join(root, "package.json"),
+        JSON.stringify({
+          name: "acme",
+          packageManager: "pnpm@12.25.1",
+          engines: { node: ">=26 <27" },
+          scripts: { "check:preflight": "echo ok" },
+        }),
+      );
+      mkdirSync(path.join(root, ".github", "workflows"), { recursive: true });
+      mkdirSync(path.join(root, ".github", "actions", "shared"), { recursive: true });
+      writeFileSync(
+        path.join(root, ".github", "actions", "shared", "action.yml"),
+        `name: shared\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: curl https://example.invalid\n`,
+      );
+      writeFileSync(
+        path.join(root, ".github", "workflows", "a-non-pr.yml"),
+        `on:\n  workflow_dispatch:\njobs:\n  d:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: ./.github/actions/shared\n`,
+      );
+      writeFileSync(
+        path.join(root, ".github", "workflows", "z-pr.yml"),
+        `on:\n  pull_request:\njobs:\n  c:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: ./.github/actions/shared\n`,
+      );
+      const problems = validateExecutorFreeze(
+        root,
+        makeConfig({ nonPullRequestWorkflows: [".github/workflows/a-non-pr.yml"] }),
+      );
+      assert.ok(problems.some((problem) => problem.includes('non-allowlisted command "curl"')));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

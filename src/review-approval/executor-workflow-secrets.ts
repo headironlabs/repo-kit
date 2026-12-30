@@ -1,6 +1,16 @@
 import type { ExecutorFreezeConfig } from "../config.ts";
 import { isPlainRecord } from "./executor-markdownlint-config.ts";
 
+export const TRUSTED_NON_PULL_REQUEST_WORKFLOW_EVENTS = new Set([
+  "workflow_dispatch",
+  "schedule",
+  "release",
+  "deployment",
+  "deployment_status",
+  "repository_dispatch",
+  "push",
+]);
+
 export const UNTRUSTED_PULL_REQUEST_WORKFLOW_EVENTS = new Set([
   "pull_request",
   "pull_request_target",
@@ -11,10 +21,34 @@ export const UNTRUSTED_PULL_REQUEST_WORKFLOW_EVENTS = new Set([
   "discussion_comment",
   "fork",
   "workflow_call",
+  "merge_group",
+  "workflow_run",
+  "check_run",
+  "check_suite",
+  "status",
+  "issues",
+  "watch",
+  "gollum",
+  "public",
+  "create",
+  "delete",
 ]);
 
-const SECRETS_TOKEN_PATTERN = /(?<![.\w])secrets\b/gi;
-const SECRET_PROPERTY_PATTERN = /^\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\b/;
+const SECRETS_TOKEN_PATTERN = /(?<![.\w-])secrets(?![\w-])/gi;
+const SECRET_PROPERTY_PATTERN = /^\s*\.\s*([A-Za-z_][A-Za-z0-9_-]*)(?![A-Za-z0-9_-])/;
+const GLOB_BRANCH_PATTERN = /[*?[\]\\!]/;
+
+function validateWorkflowTriggerTopLevelKeys(
+  workflowDocument: Record<string, unknown>,
+  workflowLabel: string,
+  problems: string[],
+): void {
+  for (const key of Object.keys(workflowDocument)) {
+    if (key === "true" || (key.toLowerCase() === "on" && key !== "on")) {
+      problems.push(`${workflowLabel} uses ambiguous top-level trigger key "${key}"`);
+    }
+  }
+}
 
 export function extractWorkflowTriggers(
   rawOn: unknown,
@@ -22,7 +56,7 @@ export function extractWorkflowTriggers(
   problems: string[],
 ): Set<string> | null {
   if (typeof rawOn === "string") {
-    const trimmed = rawOn.trim();
+    const trimmed = rawOn.trim().toLowerCase();
     if (!trimmed) {
       problems.push(`${workflowLabel} defines an empty "on" trigger`);
       return null;
@@ -40,19 +74,29 @@ export function extractWorkflowTriggers(
         problems.push(`${workflowLabel} contains an invalid "on" trigger entry`);
         return null;
       }
-      triggers.add(item.trim());
+      triggers.add(item.trim().toLowerCase());
     }
     return triggers;
   }
   if (isPlainRecord(rawOn)) {
-    const keys = Object.keys(rawOn)
-      .map((key) => key.trim())
-      .filter((key) => key.length > 0);
-    if (keys.length === 0) {
+    const triggers = new Set<string>();
+    for (const rawKey of Object.keys(rawOn)) {
+      const normalized = rawKey.trim().toLowerCase();
+      if (!normalized) {
+        problems.push(`${workflowLabel} defines an empty "on" trigger key`);
+        return null;
+      }
+      if (triggers.has(normalized)) {
+        problems.push(`${workflowLabel} contains duplicate "on" trigger key "${rawKey}"`);
+        return null;
+      }
+      triggers.add(normalized);
+    }
+    if (triggers.size === 0) {
       problems.push(`${workflowLabel} defines an empty "on" trigger mapping`);
       return null;
     }
-    return new Set(keys);
+    return triggers;
   }
   problems.push(`${workflowLabel} is missing a valid "on" trigger definition`);
   return null;
@@ -60,8 +104,56 @@ export function extractWorkflowTriggers(
 
 export function findUntrustedWorkflowTriggers(triggers: ReadonlySet<string>): string[] {
   return [...triggers]
-    .filter((event) => UNTRUSTED_PULL_REQUEST_WORKFLOW_EVENTS.has(event))
+    .filter((event) => !TRUSTED_NON_PULL_REQUEST_WORKFLOW_EVENTS.has(event))
     .sort((left, right) => left.localeCompare(right));
+}
+
+function validateTrustedPushTriggerScope(
+  workflowDocument: Record<string, unknown>,
+  triggers: ReadonlySet<string>,
+  workflowLabel: string,
+  problems: string[],
+): void {
+  if (!triggers.has("push")) return;
+  if (!isPlainRecord(workflowDocument.on)) {
+    problems.push(`${workflowLabel} must restrict "push" triggers to explicit branch names`);
+    return;
+  }
+  const pushKey = Object.keys(workflowDocument.on).find(
+    (key) => key.trim().toLowerCase() === "push",
+  );
+  const pushConfig = pushKey !== undefined ? workflowDocument.on[pushKey] : undefined;
+  if (!isPlainRecord(pushConfig)) {
+    problems.push(`${workflowLabel} must restrict "push" triggers to explicit branch names`);
+    return;
+  }
+  for (const [rawKey, value] of Object.entries(pushConfig)) {
+    const normalizedKey = rawKey.trim().toLowerCase();
+    if (
+      (normalizedKey === "branches-ignore" ||
+        normalizedKey === "tags" ||
+        normalizedKey === "tags-ignore") &&
+      value !== undefined
+    ) {
+      problems.push(`${workflowLabel} "on.push" must not use "${rawKey}"`);
+    }
+  }
+  const branches = pushConfig.branches;
+  if (!Array.isArray(branches) || branches.length === 0) {
+    problems.push(`${workflowLabel} "on.push" must specify a non-empty "branches" list`);
+    return;
+  }
+  for (const branch of branches) {
+    if (
+      typeof branch !== "string" ||
+      branch.trim().length === 0 ||
+      branch !== branch.trim() ||
+      GLOB_BRANCH_PATTERN.test(branch)
+    ) {
+      problems.push(`${workflowLabel} "on.push.branches" must use exact non-glob branch names`);
+      return;
+    }
+  }
 }
 
 function extractStrippedExpressions(
@@ -123,8 +215,7 @@ function collectStrings(value: unknown, output: string[], visited: WeakSet<objec
     output.push(value);
     return;
   }
-  if (value === null || typeof value !== "object") return;
-  if (visited.has(value)) return;
+  if (value === null || typeof value !== "object" || visited.has(value)) return;
   visited.add(value);
   if (Array.isArray(value)) {
     for (const item of value) collectStrings(item, output, visited);
@@ -136,6 +227,48 @@ function collectStrings(value: unknown, output: string[], visited: WeakSet<objec
   }
 }
 
+function inspectJobSecretsFields(
+  workflowDocument: Record<string, unknown>,
+  workflowLabel: string,
+  problems: string[],
+): boolean {
+  if (!isPlainRecord(workflowDocument.jobs)) return false;
+  let sawDisallowed = false;
+  for (const jobName of Object.keys(workflowDocument.jobs).sort((a, b) => a.localeCompare(b))) {
+    const rawJob = workflowDocument.jobs[jobName];
+    if (
+      !isPlainRecord(rawJob) ||
+      !Object.hasOwn(rawJob, "secrets") ||
+      rawJob.secrets === undefined
+    ) {
+      continue;
+    }
+    if (typeof rawJob.secrets === "string" && rawJob.secrets.trim().toLowerCase() === "inherit") {
+      problems.push(`${workflowLabel} job "${jobName}" must not use "secrets: inherit"`);
+      sawDisallowed = true;
+      continue;
+    }
+    if (!isPlainRecord(rawJob.secrets)) {
+      problems.push(`${workflowLabel} job "${jobName}" secrets field must be a mapping`);
+      sawDisallowed = true;
+      continue;
+    }
+    for (const [secretKey, secretValue] of Object.entries(rawJob.secrets)) {
+      if (
+        typeof secretValue !== "string" &&
+        typeof secretValue !== "number" &&
+        typeof secretValue !== "boolean"
+      ) {
+        problems.push(
+          `${workflowLabel} job "${jobName}" secret "${secretKey}" must be a scalar value`,
+        );
+        sawDisallowed = true;
+      }
+    }
+  }
+  return sawDisallowed;
+}
+
 export function validateWorkflowPrivilegedSecrets(
   workflowDocument: Record<string, unknown>,
   relativeWorkflow: string,
@@ -143,6 +276,12 @@ export function validateWorkflowPrivilegedSecrets(
   problems: string[],
 ): void {
   const workflowLabel = `Workflow "${relativeWorkflow}"`;
+  validateWorkflowTriggerTopLevelKeys(workflowDocument, workflowLabel, problems);
+  const sawDisallowedJobSecrets = inspectJobSecretsFields(
+    workflowDocument,
+    workflowLabel,
+    problems,
+  );
   const strings: string[] = [];
   collectStrings(workflowDocument, strings, new WeakSet<object>());
   const referencedSecrets = new Set<string>();
@@ -168,17 +307,11 @@ export function validateWorkflowPrivilegedSecrets(
       }
     }
   }
-  if (referencedSecrets.size === 0 && !sawDynamicSecret) return;
-  const allowedSecrets = new Set<string>();
-  const foldedWorkflow = relativeWorkflow.toLowerCase();
-  for (const [configuredWorkflow, secretNames] of Object.entries(
-    config.privilegedWorkflowSecrets ?? {},
-  )) {
-    if (configuredWorkflow.toLowerCase() !== foldedWorkflow) continue;
-    for (const name of secretNames) {
-      allowedSecrets.add(name.toUpperCase());
-    }
-  }
+  if (referencedSecrets.size === 0 && !sawDynamicSecret && !sawDisallowedJobSecrets) return;
+  const configuredSecrets = Object.hasOwn(config.privilegedWorkflowSecrets ?? {}, relativeWorkflow)
+    ? config.privilegedWorkflowSecrets![relativeWorkflow]!
+    : [];
+  const allowedSecrets = new Set(configuredSecrets.map((name) => name.toUpperCase()));
   for (const secretName of [...referencedSecrets].sort((left, right) =>
     left.localeCompare(right),
   )) {
@@ -195,7 +328,15 @@ export function validateWorkflowPrivilegedSecrets(
         `${workflowLabel} references privileged secrets while enabled on untrusted trigger "${event}"`,
       );
     }
+    validateTrustedPushTriggerScope(workflowDocument, triggers, workflowLabel, problems);
   }
+}
+
+export function isConfiguredNonPullRequestWorkflow(
+  relativeWorkflow: string,
+  config: ExecutorFreezeConfig,
+): boolean {
+  return (config.nonPullRequestWorkflows ?? []).includes(relativeWorkflow);
 }
 
 export function evaluateNonPullRequestWorkflow(
@@ -206,13 +347,11 @@ export function evaluateNonPullRequestWorkflow(
   workflowLabel: string,
   problems: string[],
 ): boolean {
-  const nonPullRequestSet = new Set(
-    (config.nonPullRequestWorkflows ?? []).map((entry) => entry.toLowerCase()),
-  );
-  if (!nonPullRequestSet.has(relativeWorkflow.toLowerCase())) return false;
+  if (!isConfiguredNonPullRequestWorkflow(relativeWorkflow, config)) return false;
   if (callerLabel !== undefined) {
     problems.push(`${workflowLabel} must not be invoked as a local reusable workflow`);
   }
+  validateWorkflowTriggerTopLevelKeys(workflowDocument, workflowLabel, problems);
   const triggers = extractWorkflowTriggers(workflowDocument.on, workflowLabel, problems);
   if (triggers) {
     for (const event of findUntrustedWorkflowTriggers(triggers)) {
@@ -220,8 +359,29 @@ export function evaluateNonPullRequestWorkflow(
         `${workflowLabel} is configured as non-pull-request but allows untrusted trigger "${event}"`,
       );
     }
+    validateTrustedPushTriggerScope(workflowDocument, triggers, workflowLabel, problems);
   }
   return true;
+}
+
+export function evaluateWorkflowSecurityPolicy(
+  workflowDocument: Record<string, unknown>,
+  relativeWorkflow: string,
+  callerLabel: string | undefined,
+  config: ExecutorFreezeConfig,
+  workflowLabel: string,
+  problems: string[],
+): boolean {
+  const isNonPullRequestWorkflow = evaluateNonPullRequestWorkflow(
+    workflowDocument,
+    relativeWorkflow,
+    callerLabel,
+    config,
+    workflowLabel,
+    problems,
+  );
+  validateWorkflowPrivilegedSecrets(workflowDocument, relativeWorkflow, config, problems);
+  return isNonPullRequestWorkflow;
 }
 
 export function validateConfiguredWorkflowInventory(
@@ -229,6 +389,20 @@ export function validateConfiguredWorkflowInventory(
   config: ExecutorFreezeConfig,
   problems: string[],
 ): void {
+  const seenFolded = new Map<string, string>();
+  for (const workflowPath of [...discoveredWorkflowPaths].sort((left, right) =>
+    left.localeCompare(right),
+  )) {
+    const folded = workflowPath.toLowerCase();
+    const existing = seenFolded.get(folded);
+    if (existing !== undefined) {
+      problems.push(
+        `Workflows directory contains case-colliding workflow paths "${existing}" and "${workflowPath}"`,
+      );
+    } else {
+      seenFolded.set(folded, workflowPath);
+    }
+  }
   const configuredPaths = new Set<string>([
     ...Object.keys(config.privilegedWorkflowSecrets ?? {}),
     ...(config.nonPullRequestWorkflows ?? []),

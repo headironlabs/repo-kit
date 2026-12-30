@@ -351,11 +351,23 @@ describe("workspace filter commands and cargo build subcommands", () => {
       ]) {
         assert.deepEqual(runCommand(root, allowed), [], `expected allowed cargo: ${allowed}`);
       }
-      assert.ok(
-        runCommand(root, "cargo build --manifest-path ../other/Cargo.toml").some((item) =>
-          item.includes('unsupported "cargo" flag'),
-        ),
-      );
+      for (const blocked of [
+        "cargo build --manifest-path ../other/Cargo.toml",
+        "cargo build --out-dir dist",
+        "cargo build --artifact-dir dist",
+        "cargo build --target-dir dist",
+        "cargo build --lockfile-path /tmp/Cargo.lock",
+        "cargo build -qC ../other",
+        "cargo clippy -- -vC linker=/tmp/evil",
+        "cargo clippy -- -qo /tmp/evil",
+        "cargo clippy -- -qo/tmp/evil",
+      ]) {
+        assert.ok(
+          runCommand(root, blocked).some((item) => item.includes('unsupported "cargo" flag')),
+          `expected cargo rejection: ${blocked}`,
+        );
+      }
+      assert.deepEqual(runCommand(root, "cargo clippy -- -Dwarnings"), []);
     });
   });
 
@@ -392,6 +404,10 @@ describe("workspace filter commands and cargo build subcommands", () => {
         "pnpm --filter ./packages/other run check:preflight",
         "pnpm --filter other run check:preflight",
         "pnpm --filter web... run check:preflight",
+        "pnpm install --filter other... --frozen-lockfile --ignore-scripts",
+        "pnpm install --filter a...b --frozen-lockfile --ignore-scripts",
+        "pnpm --filter web rum extra_arg",
+        "pnpm rum extra_arg",
         'pnpm --filter "$PKG" run check:preflight',
         "pnpm --filter !./packages/web run check:preflight",
         "pnpm --filter {packages/*} run check:preflight",

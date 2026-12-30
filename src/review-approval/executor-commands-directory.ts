@@ -30,7 +30,8 @@ const SAFE_TRAILING_NPM_FLAGS = new Set(
   "--silent,-s,--quiet,-q,--if-present,--color,--no-color".split(","),
 );
 const DIRECTORY_SELECTOR_FLAGS = new Set(["--dir", "-C", "--prefix"]);
-const RUN_SUBCOMMANDS = new Set(["run", "run-script", "rum", "urn"]);
+const NPM_RUN_SUBCOMMANDS = new Set(["run", "run-script", "rum", "urn"]);
+const PNPM_RUN_SUBCOMMANDS = new Set(["run", "run-script"]);
 
 export const ALLOWED_EXTERNAL_SYSTEM_PATHS = new Set(
   "/usr/bin/env,/bin/env,/bin/sh,/usr/bin/sh,/bin/bash,/usr/bin/bash,/bin/dash,/usr/bin/dash,/bin/zsh,/usr/bin/zsh,/bin/ash,/bin/ksh,/usr/bin/time".split(
@@ -59,7 +60,17 @@ const CARGO_FORBIDDEN_TRAILING_FLAGS = new Set([
   "-o",
   "--logfile",
 ]);
-const SHORT_Z_FLAG_PATTERN = /^-[a-zA-Z]*Z/;
+const CARGO_FORBIDDEN_PRE_FLAGS = new Set([
+  "--config",
+  "--manifest-path",
+  "--out-dir",
+  "--artifact-dir",
+  "--target-dir",
+  "--lockfile-path",
+  "-C",
+]);
+const CARGO_CLUSTERED_PRE_SHORT_PATTERN = /^-[a-zA-Z]*[CZ]/;
+const CARGO_CLUSTERED_TRAILING_SHORT_PATTERN = /^-(?![WDAF])[a-zA-Z]*[CZo]/;
 
 const CANONICAL_NODE_SHEBANG_PATTERN =
   /^#!\s*(?:\/usr\/local\/bin\/node|\/usr\/bin\/node|\/bin\/node|(?:\/usr\/bin\/env|\/bin\/env)\s+(?:-i\s+)?(?:--?\s+)?node)(?:\s*)$/;
@@ -84,7 +95,11 @@ export function hasForwardedArguments(tokens: readonly ShellToken[], isNode: boo
   const isNpm = baseNameOf(tokens[0]!.value) === "npm";
   let cursor = 1;
   const skipFlags = (): void => {
-    while (cursor < tokens.length && tokens[cursor]!.value.startsWith("-")) {
+    while (
+      cursor < tokens.length &&
+      tokens[cursor]!.value.startsWith("-") &&
+      tokens[cursor]!.value !== "--"
+    ) {
       const { name, inlineValue } = splitFlag(tokens[cursor]!.value);
       const takesNext =
         inlineValue === null &&
@@ -94,7 +109,10 @@ export function hasForwardedArguments(tokens: readonly ShellToken[], isNode: boo
     }
   };
   skipFlags();
-  if (cursor < tokens.length && RUN_SUBCOMMANDS.has(tokens[cursor]!.value)) {
+  if (
+    cursor < tokens.length &&
+    (isNpm ? NPM_RUN_SUBCOMMANDS : PNPM_RUN_SUBCOMMANDS).has(tokens[cursor]!.value)
+  ) {
     cursor += 1;
     skipFlags();
   }
@@ -328,7 +346,7 @@ export function validateAllowlistedBareCommand(
         CARGO_FORBIDDEN_TRAILING_FLAGS.has(name) ||
         (name.startsWith("-C") && name.length > 2) ||
         (name.startsWith("-o") && name.length > 2) ||
-        SHORT_Z_FLAG_PATTERN.test(name);
+        CARGO_CLUSTERED_TRAILING_SHORT_PATTERN.test(name);
       if (isForbiddenTrailing) {
         return addProblem(problems, label, `uses unsupported "cargo" flag "${name}" after "--"`);
       }
@@ -345,11 +363,9 @@ export function validateAllowlistedBareCommand(
       (commandName === "markdownlint-cli2" &&
         (name === "--config" || name.toLowerCase() === "--configpointer")) ||
       (commandName === "cargo" &&
-        (name === "--config" ||
-          name === "--manifest-path" ||
-          name === "-C" ||
+        (CARGO_FORBIDDEN_PRE_FLAGS.has(name) ||
           (name.startsWith("-C") && name.length > 2) ||
-          SHORT_Z_FLAG_PATTERN.test(name)));
+          CARGO_CLUSTERED_PRE_SHORT_PATTERN.test(name)));
     if (forbidden)
       return addProblem(problems, label, `uses unsupported "${commandName}" flag "${name}"`);
   }

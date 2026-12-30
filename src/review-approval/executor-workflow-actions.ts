@@ -46,6 +46,7 @@ export type CompositeStepValidator = (
   defaultShell: string | undefined,
   label: string,
   actionContext: LocalActionContext,
+  skipClosedWorldCommandCheck?: boolean,
 ) => void;
 
 const ACTION_MANIFEST_NAMES = ["action.yml", "action.yaml"] as const;
@@ -227,6 +228,7 @@ export function inspectLocalAction(
   actionRelative: string,
   callerLabel: string,
   validateCompositeSteps: CompositeStepValidator,
+  skipClosedWorldCommandCheck = false,
 ): void {
   const label = `${callerLabel} local action`;
   const directory = verifyCanonicalFrozenDirectory(
@@ -241,7 +243,10 @@ export function inspectLocalAction(
     state.problems.push(`${label} "${actionRelative}" contains a cyclic reference`);
     return;
   }
-  if (state.visitedActions.has(directory)) return;
+  const visitKey = `${directory}:${skipClosedWorldCommandCheck ? "non-pr" : "closed-world"}`;
+  if (state.visitedActions.has(`${directory}:closed-world`) || state.visitedActions.has(visitKey)) {
+    return;
+  }
   const manifestName = findActionManifestName(directory, actionRelative, label, state.problems);
   if (!manifestName) return;
   const actionLabel = `Local action "${actionRelative}/${manifestName}"`;
@@ -266,10 +271,15 @@ export function inspectLocalAction(
         state.problems.push(`${actionLabel} composite action steps must be a list`);
         return;
       }
-      validateCompositeSteps(state, runs.steps, state.canonicalRoot, undefined, actionLabel, {
-        actionRelative,
-        actionDirectory: directory,
-      });
+      validateCompositeSteps(
+        state,
+        runs.steps,
+        state.canonicalRoot,
+        undefined,
+        actionLabel,
+        { actionRelative, actionDirectory: directory },
+        skipClosedWorldCommandCheck,
+      );
     } else if (typeof usingValue === "string" && ALLOWED_NODE_ACTION_RUNTIMES.has(usingValue)) {
       verifyActionEntryFile(state, directory, runs.main, `${actionLabel} main`, true);
       for (const key of ["pre", "post"] as const) {
@@ -285,7 +295,7 @@ export function inspectLocalAction(
       );
       return;
     }
-    state.visitedActions.add(directory);
+    state.visitedActions.add(visitKey);
   } finally {
     state.activeActions.delete(directory);
   }

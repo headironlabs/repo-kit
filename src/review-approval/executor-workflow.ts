@@ -30,25 +30,20 @@ import {
 } from "./executor-workflow-expressions.ts";
 import { isDisallowedRemoteAction, validateActionInputs } from "./executor-workflow-inputs.ts";
 import {
-  evaluateNonPullRequestWorkflow,
+  evaluateWorkflowSecurityPolicy,
+  isConfiguredNonPullRequestWorkflow,
   validateConfiguredWorkflowInventory,
-  validateWorkflowPrivilegedSecrets,
 } from "./executor-workflow-secrets.ts";
 
 export { DANGEROUS_WORKFLOW_ENV_KEYS, parseStrictYamlObject, type WorkflowScanState };
 
 const WORKFLOW_FILE_PATTERN = /\.ya?ml$/i;
 const ALLOWED_WORKFLOW_SHELLS = new Set(["bash", "sh"]);
-const ALLOWED_CONTAINER_VALUE_FLAGS = new Set([
-  "--cpus",
-  "--memory",
-  "--memory-swap",
-  "--memory-reservation",
-  "--shm-size",
-  "--pids-limit",
-  "--ulimit",
-  "--label",
-]);
+const ALLOWED_CONTAINER_VALUE_FLAGS = new Set(
+  "--cpus,--memory,--memory-swap,--memory-reservation,--shm-size,--pids-limit,--ulimit,--label".split(
+    ",",
+  ),
+);
 const ALLOWED_CONTAINER_BOOLEAN_FLAGS = new Set(["--read-only"]);
 
 function checkContainerOptions(rawOptions: unknown, label: string, problems: string[]): void {
@@ -166,8 +161,16 @@ const validateCompositeStepsAdapter: CompositeStepValidator = (
   _defaultShell,
   label,
   actionContext,
+  skipClosedWorldCommandCheck = false,
 ) => {
-  validateStepList(state, steps, defaultDirectory, label, actionContext);
+  validateStepList(
+    state,
+    steps,
+    defaultDirectory,
+    label,
+    actionContext,
+    skipClosedWorldCommandCheck,
+  );
 };
 
 function validateStepList(
@@ -209,6 +212,7 @@ function validateStepList(
             parsedUses.relativePath,
             stepLabel,
             validateCompositeStepsAdapter,
+            skipClosedWorldCommandCheck,
           );
         }
       }
@@ -222,17 +226,13 @@ function validateStepList(
       state.problems.push(`${stepLabel} contains non-string run command`);
       continue;
     }
-    if (
-      hasDisallowedRunExpression(
-        rawStep.run,
-        actionContext !== undefined,
-        stepLabel,
-        state.problems,
-      )
-    ) {
-      continue;
-    }
-    if (skipClosedWorldCommandCheck) continue;
+    const hasDisallowed = hasDisallowedRunExpression(
+      rawStep.run,
+      actionContext !== undefined,
+      stepLabel,
+      state.problems,
+    );
+    if (hasDisallowed || skipClosedWorldCommandCheck) continue;
     const stepDirectory = resolveWorkingDirectory(
       rawStep["working-directory"],
       defaultDirectory,
@@ -375,21 +375,22 @@ function inspectWorkflowFile(
     state.problems.push(`${workflowLabel} contains a cyclic reference`);
     return;
   }
+  if (
+    callerLabel !== undefined &&
+    isConfiguredNonPullRequestWorkflow(relativeWorkflow, state.config)
+  ) {
+    state.problems.push(`${workflowLabel} must not be invoked as a local reusable workflow`);
+    return;
+  }
   if (state.visitedWorkflows.has(loaded.fullPath)) return;
   state.activeWorkflows.add(loaded.fullPath);
   try {
-    const isNonPullRequestWorkflow = evaluateNonPullRequestWorkflow(
+    const isNonPullRequestWorkflow = evaluateWorkflowSecurityPolicy(
       loaded.document,
       relativeWorkflow,
       callerLabel,
       state.config,
       workflowLabel,
-      state.problems,
-    );
-    validateWorkflowPrivilegedSecrets(
-      loaded.document,
-      relativeWorkflow,
-      state.config,
       state.problems,
     );
     checkEnvironmentMapping(loaded.document.env, workflowLabel, state.problems);

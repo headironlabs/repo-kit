@@ -4,8 +4,7 @@ import { readManifestObject } from "./executor-manifest.ts";
 import type { CommandValidationState } from "./executor-node-commands.ts";
 import { toPosixRelative, verifyCanonicalFrozenDirectory } from "./executor-validator.ts";
 
-const STATIC_PACKAGE_FILTER_PATTERN =
-  /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*(?:\.\.\.)?$/;
+const STATIC_PACKAGE_NAME_PATTERN = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 const DISALLOWED_FILTER_CHARACTER_PATTERN = /[\0${}*?]/;
 
 export type WorkspaceFilterResult =
@@ -125,17 +124,18 @@ export function resolveWorkspaceFilterDirectory(
       label,
     );
   }
-  if (!STATIC_PACKAGE_FILTER_PATTERN.test(selector)) {
-    problems.push(`${label} unsupported workspace filter "${selector}"`);
-    return { ok: false };
-  }
   const isDelegating = manager.delegatedScript !== null || manager.unwrappedExecTokens !== null;
-  if (!isDelegating) {
-    return { ok: true, targetDirectory: currentDirectory };
-  }
-  if (selector.endsWith("...")) {
+  const hasClosureSuffix = selector.endsWith("...");
+  if (isDelegating && hasClosureSuffix) {
     problems.push(`${label} unsupported workspace filter "${selector}"`);
     return { ok: false };
   }
-  return resolvePackageNameSelector(selector, state, label);
+  const packageName = hasClosureSuffix ? selector.slice(0, -3) : selector;
+  if (!STATIC_PACKAGE_NAME_PATTERN.test(packageName) || packageName.includes("..")) {
+    problems.push(`${label} unsupported workspace filter "${selector}"`);
+    return { ok: false };
+  }
+  const resolvedPackage = resolvePackageNameSelector(packageName, state, label);
+  if (!resolvedPackage.ok) return { ok: false };
+  return isDelegating ? resolvedPackage : { ok: true, targetDirectory: currentDirectory };
 }

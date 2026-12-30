@@ -309,5 +309,23 @@ describe("parsePackageManagerInvocation fail-closed rules", () => {
     );
     assert.ok(dynamicFilter);
     assert.equal(dynamicFilter.workspaceSelectorHadDynamicExpansion, true);
+
+    for (const clustered of [
+      "pnpm install -yr",
+      "pnpm install -yw",
+      "pnpm install -yC ../outside",
+      "pnpm install -yF unfrozen",
+      "pnpm install -C../evil=1",
+      "pnpm install -Funfrozen=1",
+    ]) {
+      const parsed = parsePackageManagerInvocation(firstSegmentTokens(clustered));
+      assert.ok(parsed, clustered);
+      assert.ok(
+        parsed.unsupportedReason !== null ||
+          parsed.directoryOverride !== null ||
+          parsed.workspaceSelector !== null,
+        `expected rejection or capture for ${clustered}: ${JSON.stringify(parsed)}`,
+      );
+    }
   });
 });

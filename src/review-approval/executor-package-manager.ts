@@ -96,11 +96,12 @@ function readUniqueSelector(
 }
 
 function resolveFlagName(tokenValue: string, isNpm: boolean): string {
-  const { name, inlineValue } = splitFlag(tokenValue);
+  const { name } = splitFlag(tokenValue);
   if (REJECTED_INTERCEPTED_FLAGS.has(name)) return name;
-  if (inlineValue !== null || tokenValue.startsWith("--") || tokenValue.length <= 2) return name;
-  const prefix = tokenValue.slice(0, 2);
-  if (prefix === "-C" || (!isNpm && prefix === "-F") || (isNpm && prefix === "-w")) return prefix;
+  if (!tokenValue.startsWith("--") && tokenValue.length > 2) {
+    const prefix = tokenValue.slice(0, 2);
+    if (prefix === "-C" || (!isNpm && prefix === "-F") || (isNpm && prefix === "-w")) return prefix;
+  }
   return name;
 }
 
@@ -117,15 +118,12 @@ function consumeFlag(
     return rejectFlag(result, `Unsupported dynamic package manager flag "${token.value}"`);
   }
   const { inlineValue } = splitFlag(token.value);
-  if (
-    isNpm &&
-    token.value.startsWith("-") &&
-    !token.value.startsWith("--") &&
-    token.value.length > 2
-  ) {
+  const flagName = resolveFlagName(token.value, isNpm);
+  const isSingleDashCluster =
+    token.value.startsWith("-") && !token.value.startsWith("--") && token.value.length > 2;
+  if (isSingleDashCluster && (isNpm || (flagName !== "-C" && flagName !== "-F"))) {
     return rejectFlag(result, `Unsupported package manager flag "${token.value}"`);
   }
-  const flagName = resolveFlagName(token.value, isNpm);
   if (
     REJECTED_INTERCEPTED_FLAGS.has(flagName) ||
     flagName === "--config" ||
