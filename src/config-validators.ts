@@ -1,4 +1,4 @@
-import type { ReviewApprovalConfig } from "./config.ts";
+import type { ReviewApprovalConfig } from "./config-types.ts";
 
 const ASCII_CONTROL_PATTERN = /[\x00-\x1f\x7f]/;
 const BARE_PACKAGE_PATTERN = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;

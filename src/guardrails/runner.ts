@@ -1,16 +1,8 @@
 import { execFileSync } from "node:child_process";
-import {
-  closeSync,
-  constants,
-  fstatSync,
-  lstatSync,
-  openSync,
-  readFileSync,
-  realpathSync,
-} from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, posix, resolve } from "node:path";
 import type { RepoKitConfig } from "../config.ts";
-import { assertExistingAncestorDirectories } from "../deps/fs-guards.ts";
+import { assertExistingAncestorDirectories, readRegularFileBytesNoFollow } from "../fs-security.ts";
 import {
   checkClippyThreshold,
   checkFileLineLimits,
@@ -205,30 +197,16 @@ function parseGitIndexPaths(output: Buffer, strictUtf8: TextDecoder): string[] {
 }
 
 function readRegularTrackedFileNoFollow(fullPath: string, relPath: string): Buffer {
-  const linkStat = lstatSync(fullPath);
-  if (linkStat.isSymbolicLink() || !linkStat.isFile()) {
-    throw new Error(
-      `Tracked repository path is not a regular file on disk: ${JSON.stringify(relPath)}`,
-    );
-  }
-  const fd = openSync(
-    fullPath,
-    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
-  );
   try {
-    const openedStat = fstatSync(fd);
-    if (
-      !openedStat.isFile() ||
-      openedStat.dev !== linkStat.dev ||
-      openedStat.ino !== linkStat.ino
-    ) {
+    return readRegularFileBytesNoFollow(fullPath, { label: JSON.stringify(relPath) });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    if (detail.startsWith("Expected regular non-symlink file:")) {
       throw new Error(
-        `Tracked repository path changed or is not a regular file: ${JSON.stringify(relPath)}`,
+        `Tracked repository path is not a regular file on disk: ${JSON.stringify(relPath)}`,
       );
     }
-    return readFileSync(fd);
-  } finally {
-    closeSync(fd);
+    throw new Error(`Tracked repository path changed or is not a regular file: ${detail}`);
   }
 }
 

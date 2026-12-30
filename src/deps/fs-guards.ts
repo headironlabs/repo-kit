@@ -5,75 +5,26 @@ import {
   constants,
   existsSync,
   fstatSync,
-  lstatSync,
-  mkdirSync,
   openSync,
   readdirSync,
   readSync,
   realpathSync,
   writeSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
-import { assertRegularDirectory, pathEntryExists } from "./install-lock.ts";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  assertExistingAncestorDirectories,
+  assertRegularNonSymlinkFile,
+  ensureRegularDirectoryTree,
+} from "../fs-security.ts";
+
+export {
+  assertExistingAncestorDirectories,
+  assertRegularNonSymlinkFile,
+  ensureRegularDirectoryTree,
+};
 
 const HASH_CHUNK_BYTES = 1024 * 1024;
-
-export function assertRegularNonSymlinkFile(filePath: string): void {
-  const info = lstatSync(filePath);
-  if (info.isSymbolicLink() || !info.isFile()) {
-    throw new Error(`Expected regular non-symlink file: ${filePath}`);
-  }
-}
-
-function assertExternalAncestorChain(resolvedDir: string): void {
-  const fsRoot = parse(resolvedDir).root;
-  const parts = resolvedDir.slice(fsRoot.length).split(sep).filter(Boolean);
-  const existingChain: string[] = [fsRoot];
-  let cursor = fsRoot;
-  for (const part of parts) {
-    cursor = join(cursor, part);
-    if (!pathEntryExists(cursor)) break;
-    existingChain.push(cursor);
-  }
-  const currentUid = typeof process.getuid === "function" ? process.getuid() : undefined;
-  for (let index = 0; index < existingChain.length; index += 1) {
-    const entry = existingChain[index]!;
-    const info = assertRegularDirectory(entry);
-    if (currentUid === undefined) continue;
-    const isLeaf = entry === resolvedDir;
-    const trustedOwner = info.uid === 0 || info.uid === currentUid;
-    const hasGroupOrWorldWrite = (info.mode & 0o022) !== 0;
-    const isStickyRootAncestor = !isLeaf && info.uid === 0 && (info.mode & 0o1000) !== 0;
-    if (!trustedOwner || (hasGroupOrWorldWrite && !isStickyRootAncestor)) {
-      throw new Error(
-        `External directory chain must be owned by root or current uid without group/world write: ${entry}`,
-      );
-    }
-  }
-}
-
-export function assertExistingAncestorDirectories(dirPath: string, root: string): void {
-  const resolvedRoot = resolve(root);
-  const resolvedDir = resolve(dirPath);
-  if (resolvedDir === resolvedRoot || resolvedDir.startsWith(resolvedRoot + sep)) {
-    const parts = resolvedDir.slice(resolvedRoot.length).split(sep).filter(Boolean);
-    let cursor = resolvedRoot;
-    for (const part of parts) {
-      cursor = join(cursor, part);
-      if (!pathEntryExists(cursor)) break;
-      assertRegularDirectory(cursor);
-    }
-    return;
-  }
-  assertExternalAncestorChain(resolvedDir);
-}
-
-export function ensureRegularDirectoryTree(dirPath: string, root: string): void {
-  assertExistingAncestorDirectories(dirPath, root);
-  mkdirSync(dirPath, { recursive: true });
-  assertExistingAncestorDirectories(dirPath, root);
-  assertRegularDirectory(dirPath);
-}
 
 function resolveExistingPrefix(targetPath: string): string {
   let cursor = resolve(targetPath);
