@@ -1,6 +1,7 @@
 import {
   assertCleanString,
   assertNonEmptyStrings,
+  assertNormalizedRelativeFilePath,
   assertOptionalStringArray,
   assertPositiveSafeInt,
   assertSafeRelativePath,
@@ -57,7 +58,8 @@ export interface GuardrailRustConfig {
 
 export interface GuardrailSqlConfig {
   readonly allowedSchemas: readonly string[];
-  readonly runtimeGrantees: readonly string[];
+  readonly runtimeGrantees?: readonly string[];
+  readonly allowDynamicRuntimeGrants?: boolean;
   readonly enforcePluralTableNames?: boolean;
   readonly forbidBooleanColumnPrefixes?: boolean;
   readonly enforceLockOrderBy?: boolean;
@@ -85,6 +87,7 @@ export interface GuardrailRegistryDocConfig {
 
 export interface GuardrailsConfig {
   readonly limits: GuardrailLimitsConfig;
+  readonly binaryAssetPaths?: readonly string[];
   readonly naming?: GuardrailNamingConfig;
   readonly rust?: GuardrailRustConfig;
   readonly sql?: GuardrailSqlConfig;
@@ -254,6 +257,17 @@ function assertSafeOpenApiGlob(pattern: string, label: string): void {
 
 function validateGuardrails(guardrails: GuardrailsConfig): void {
   validateLimits(guardrails.limits);
+  assertOptionalStringArray(guardrails.binaryAssetPaths, "guardrails.binaryAssetPaths");
+  const seenBinaryAssetPaths = new Set<string>();
+  for (const entry of guardrails.binaryAssetPaths ?? []) {
+    assertNormalizedRelativeFilePath(entry, "guardrails.binaryAssetPaths[]");
+    const foldKey = entry.normalize("NFC").toLowerCase();
+    assertValid(
+      !seenBinaryAssetPaths.has(foldKey),
+      `duplicate guardrails.binaryAssetPaths entry: ${entry}`,
+    );
+    seenBinaryAssetPaths.add(foldKey);
+  }
   if (guardrails.naming?.bannedTokens !== undefined) {
     assertNonEmptyStrings(guardrails.naming.bannedTokens, "guardrails.naming.bannedTokens");
   }
@@ -283,7 +297,19 @@ function validateGuardrails(guardrails: GuardrailsConfig): void {
     for (const schema of guardrails.sql.allowedSchemas) {
       assertValid(SCHEMA_NAME_PATTERN.test(schema), `invalid SQL schema name: ${schema}`);
     }
-    assertNonEmptyStrings(guardrails.sql.runtimeGrantees, "guardrails.sql.runtimeGrantees");
+    if (
+      guardrails.sql.allowDynamicRuntimeGrants !== undefined &&
+      typeof guardrails.sql.allowDynamicRuntimeGrants !== "boolean"
+    ) {
+      throw new Error(
+        "Invalid RepoKitConfig: guardrails.sql.allowDynamicRuntimeGrants must be a boolean",
+      );
+    }
+    if (guardrails.sql.allowDynamicRuntimeGrants === true) {
+      assertOptionalStringArray(guardrails.sql.runtimeGrantees, "guardrails.sql.runtimeGrantees");
+    } else {
+      assertNonEmptyStrings(guardrails.sql.runtimeGrantees, "guardrails.sql.runtimeGrantees");
+    }
   }
   if (guardrails.openapi !== undefined) {
     assertNonEmptyStrings(guardrails.openapi.specGlobs, "guardrails.openapi.specGlobs");

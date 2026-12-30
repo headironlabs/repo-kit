@@ -215,3 +215,33 @@ test("SQL toggles and naming integration work through evaluateCoreGuardrails", (
     ],
   );
 });
+
+test("allowDynamicRuntimeGrants checks parameterized EXECUTE format GRANT templates", () => {
+  const dynamicConfig: GuardrailSqlConfig = {
+    allowedSchemas: ["ledger"],
+    allowDynamicRuntimeGrants: true,
+  };
+  const sql = [
+    "DO $$",
+    "DECLARE runtime_user text := current_setting('app.runtime_user');",
+    "BEGIN",
+    "  EXECUTE format('GRANT USAGE ON SCHEMA ledger TO %I', runtime_user);",
+    "  EXECUTE format('GRANT SELECT, UPDATE (status) ON ledger.entries TO %I', runtime_user);",
+    "  -- EXECUTE format('GRANT UPDATE ON ledger.entries TO %I', runtime_user);",
+    "  EXECUTE format('GRANT UPDATE ON ledger.entries TO %I', runtime_user);",
+    "  EXECUTE format('GRANT ALL ON ledger.entries TO %I', runtime_user);",
+    "  EXECUTE format('GRANT ALL ON ALL SEQUENCES IN SCHEMA ledger TO %I', runtime_user);",
+    "  EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA ledger GRANT UPDATE ON TABLES TO %I', runtime_user);",
+    "END $$;",
+  ].join("\n");
+  const hits = checkSqlFile("migrations/dynamic.sql", sql, dynamicConfig);
+  assert.deepEqual(
+    hits.map((item) => [item.line, item.rule]),
+    [
+      [7, "sql-blanket-update-grant"],
+      [8, "sql-blanket-update-grant"],
+      [10, "sql-blanket-update-grant"],
+    ],
+  );
+  assert.deepEqual(checkSqlFile("migrations/dynamic.sql", sql, { allowedSchemas: ["ledger"] }), []);
+});

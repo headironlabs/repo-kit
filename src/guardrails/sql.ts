@@ -5,6 +5,7 @@ import {
   type GuardrailViolation,
   type TrackedTextFile,
 } from "./scanners.ts";
+import { checkDynamicGrantTemplates, checkGrantStatement } from "./sql-grants.ts";
 import {
   collectQueryScopes,
   findNextTopLevelSqlChar,
@@ -60,10 +61,6 @@ const IRREGULAR_PLURAL_TABLES = new Set([
 ]);
 
 const BOOLEAN_PREFIX_PATTERN = /^(?:is|has|can)_/i;
-const DEFAULT_PRIVILEGE_NON_TABLE =
-  /^(?:SEQUENCES|FUNCTIONS|PROCEDURES|ROUTINES|TYPES|SCHEMAS|LARGE\s+OBJECTS)\b/i;
-const DIRECT_GRANT_NON_TABLE =
-  /^(?:ALL\s+(?:SEQUENCES|FUNCTIONS|PROCEDURES|ROUTINES)\s+IN\s+SCHEMA\b|(?:SCHEMA|DATABASE|SEQUENCE|FUNCTION|PROCEDURE|ROUTINE|TYPE|DOMAIN|EXTENSION|LANGUAGE|TABLESPACE|FOREIGN\s+DATA\s+WRAPPER|FOREIGN\s+SERVER|PARAMETER|LARGE\s+OBJECT)\b(?:\s+|$))/i;
 
 const SQL_IDENT_PART = '(?:"(?:[^"]|"")+"|[A-Za-z_\\x80-\\uffff][A-Za-z0-9_$\\x80-\\uffff]*)';
 const CREATE_TABLE_HEADER_PATTERN =
@@ -181,11 +178,6 @@ interface SqlCheckContext {
   readonly enforcePlural: boolean;
   readonly forbidBooleanPrefix: boolean;
   readonly enforceLockOrder: boolean;
-}
-
-function hasExplicitPrivilegeColumnList(text: string, prefixPattern: RegExp): boolean {
-  if (!prefixPattern.test(text) || !text.endsWith(")")) return false;
-  return findSqlCloseParen(text, text.indexOf("(")) === text.length - 1;
 }
 
 function checkCreateTableStatements(ctx: SqlCheckContext, violations: GuardrailViolation[]): void {
@@ -337,70 +329,6 @@ function checkAlterTableStatement(
   }
 }
 
-function checkGrantStatement(
-  ctx: SqlCheckContext,
-  stmt: SqlStatementSlice,
-  violations: GuardrailViolation[],
-): void {
-  const topMask = maskSqlQuotesAndParens(stmt.text, true);
-  let isDefaultPrivileges = false;
-  let grantEnd = -1;
-  const defaultPriv = /^ALTER\s+DEFAULT\s+PRIVILEGES\b/i.exec(topMask);
-  if (defaultPriv) {
-    isDefaultPrivileges = true;
-    const grantMatch = /\bGRANT\b/i.exec(topMask.slice(defaultPriv[0].length));
-    if (!grantMatch) return;
-    grantEnd = defaultPriv[0].length + grantMatch.index + grantMatch[0].length;
-  } else if (/^GRANT\b/i.test(topMask)) {
-    grantEnd = 5;
-  } else {
-    return;
-  }
-  const onMatch = /\bON\b/i.exec(topMask.slice(grantEnd));
-  if (!onMatch) return;
-  const onStart = grantEnd + onMatch.index;
-  const onEnd = onStart + onMatch[0].length;
-  const toMatch = /\bTO\b/i.exec(topMask.slice(onEnd));
-  if (!toMatch) return;
-  const toStart = onEnd + toMatch.index;
-  const toEnd = toStart + toMatch[0].length;
-  const maskedTarget = topMask.slice(onEnd, toStart).trim();
-  const nonTablePattern = isDefaultPrivileges
-    ? DEFAULT_PRIVILEGE_NON_TABLE
-    : DIRECT_GRANT_NON_TABLE;
-  if (nonTablePattern.test(maskedTarget)) return;
-  const tailMask = topMask.slice(toEnd);
-  const optMatch = /\b(?:WITH\s+GRANT\s+OPTION|GRANTED\s+BY)\b/i.exec(tailMask);
-  const granteesSlice = stmt.text.slice(
-    toEnd,
-    optMatch ? toEnd + optMatch.index : stmt.text.length,
-  );
-  const targetsRuntime = splitTopLevelSqlItems(granteesSlice).some(({ text }) => {
-    const token = text.replace(/^GROUP\s+/i, "").trim();
-    if (!token.startsWith('"') && token.toLowerCase() === "public") {
-      return ctx.runtimeGrantees.size > 0;
-    }
-    return ctx.runtimeGrantees.has(unquoteSqlIdentifier(token));
-  });
-  if (!targetsRuntime) return;
-  const privilegesSlice = stmt.text.slice(grantEnd, onStart).trim();
-  const hasBlanketUpdate = splitTopLevelSqlItems(privilegesSlice).some(({ text }) => {
-    if (/^ALL\b/i.test(text)) {
-      return !hasExplicitPrivilegeColumnList(text, /^ALL(?:\s+PRIVILEGES)?\s*\(\s*[^)\s]/i);
-    }
-    if (!/^UPDATE\b/i.test(text)) return false;
-    return !hasExplicitPrivilegeColumnList(text, /^UPDATE\s*\(\s*[^)\s]/i);
-  });
-  if (hasBlanketUpdate) {
-    violations.push({
-      file: ctx.filePath,
-      line: lineNumberAt(ctx.stripped, stmt.startOffset),
-      rule: "sql-blanket-update-grant",
-      message: "Grants table-level UPDATE without an explicit column list.",
-    });
-  }
-}
-
 export function checkSqlFile(
   filePath: string,
   content: string,
@@ -411,7 +339,7 @@ export function checkSqlFile(
     stripped: stripSqlCommentsAndStrings(content),
     allowedSchemas: new Set(config.allowedSchemas),
     runtimeGrantees: new Set(
-      config.runtimeGrantees.map((grantee) => unquoteSqlIdentifier(grantee)),
+      (config.runtimeGrantees ?? []).map((grantee) => unquoteSqlIdentifier(grantee)),
     ),
     enforcePlural: config.enforcePluralTableNames ?? true,
     forbidBooleanPrefix: config.forbidBooleanColumnPrefixes ?? true,
@@ -438,7 +366,10 @@ export function checkSqlFile(
         }
       }
     }
-    checkGrantStatement(ctx, stmt, violations);
+    checkGrantStatement(ctx.filePath, ctx.stripped, ctx.runtimeGrantees, stmt, violations);
+  }
+  if (config.allowDynamicRuntimeGrants === true) {
+    checkDynamicGrantTemplates(ctx.filePath, content, violations);
   }
   return violations.sort(compareViolations);
 }

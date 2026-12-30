@@ -273,7 +273,13 @@ export function evaluateCoreGuardrails(
     ...options,
     repoRoot: options.repoRoot ?? files.repoRoot,
   };
-  const allowedBinaryPaths = buildBinaryAssetPathSet(options.binaryAssetPaths);
+  const combinedBinaryAssets = [
+    ...new Set([
+      ...(config.guardrails.binaryAssetPaths ?? []),
+      ...(options.binaryAssetPaths ?? []),
+    ]),
+  ];
+  const allowedBinaryPaths = buildBinaryAssetPathSet(combinedBinaryAssets);
   const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const reportedEncodingPaths = new Set<string>();
   const { guardrails } = config;
