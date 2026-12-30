@@ -38,11 +38,39 @@ export function advanceQuoteState(
   }
 }
 
+function splitQuotedWords(segment: string): string[] {
+  const normalized = segment.replace(/\$\{?IFS\}?/g, " ");
+  const words: string[] = [];
+  let current = "";
+  const state: { quoteMode: QuoteMode; escaped: boolean; inComment: boolean } = {
+    quoteMode: "none",
+    escaped: false,
+    inComment: false,
+  };
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized[i]!;
+    if (!state.escaped && state.quoteMode === "none" && /\s/.test(ch)) {
+      if (current) {
+        words.push(current);
+        current = "";
+      }
+      continue;
+    }
+    if (!state.escaped && state.quoteMode === "none" && ch === "$" && normalized[i + 1] === "'") {
+      current += "$'";
+      state.quoteMode = "ansiSingle";
+      i += 1;
+      continue;
+    }
+    current += ch;
+    advanceQuoteState(normalized, i, state);
+  }
+  if (current) words.push(current);
+  return words;
+}
+
 function hasDisallowedDirectorySegment(segment: string): boolean {
-  const words = segment
-    .replace(/\$\{?IFS\}?/g, " ")
-    .split(/\s+/)
-    .filter(Boolean);
+  const words = splitQuotedWords(segment);
   let index = 0;
   while (index < words.length) {
     const rawWord = words[index]!;

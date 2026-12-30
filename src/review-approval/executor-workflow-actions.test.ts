@@ -263,6 +263,7 @@ describe("GitHub Actions expression folding", () => {
 
       for (const command of [
         'echo "Instructions; cd tools" && node "${{ github.action_path }}/step.ts"',
+        'MESSAGE="please cd tools" node "${{ github.action_path }}/step.ts"',
         '# note; cd tools\nnode "${{ github.action_path }}/step.ts"',
         'node "${{ github.action_path }}/step.ts" && cd tools',
       ]) {
