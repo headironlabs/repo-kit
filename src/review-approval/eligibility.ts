@@ -145,44 +145,57 @@ export function parseNextLinkPath(linkHeader: string | null): string | null {
   return null;
 }
 
+function evaluateBranchTargetPolicy(
+  baseRef: string,
+  headRefName: string,
+  rules: readonly BranchAdmissionRule[],
+): { readonly reasons: string[]; readonly requireProviderReview: boolean } {
+  const baseRules = rules.filter((rule) => rule.base === baseRef);
+  if (baseRules.length === 0) {
+    const allowed = [...new Set(rules.map((rule) => rule.base))].join(", ");
+    return {
+      reasons: [`Base branch "${baseRef}" is not allowed (expected one of: ${allowed})`],
+      requireProviderReview: true,
+    };
+  }
+  const protectedBases = new Set(rules.map((rule) => rule.base));
+  const reasons: string[] = [];
+  const matched: BranchAdmissionRule[] = [];
+  for (const rule of baseRules) {
+    if (rule.allowedHeads.kind === "exact") {
+      if (headRefName === rule.allowedHeads.branch) matched.push(rule);
+      else
+        reasons.push(
+          `Pull requests targeting ${baseRef} must originate from branch "${rule.allowedHeads.branch}" (found "${headRefName || "empty"}")`,
+        );
+    } else if (!headRefName || protectedBases.has(headRefName)) {
+      reasons.push(
+        `Pull requests targeting ${baseRef} must originate from a non-protected branch (found "${headRefName || "empty"}")`,
+      );
+    } else {
+      const forbiddenPrefix = rule.allowedHeads.forbiddenPrefixes?.find((prefix) =>
+        headRefName.startsWith(prefix),
+      );
+      if (forbiddenPrefix !== undefined)
+        reasons.push(
+          `Head branch "${headRefName}" uses forbidden prefix "${forbiddenPrefix}" for base "${baseRef}"`,
+        );
+      else matched.push(rule);
+    }
+  }
+  if (matched.length === 0) return { reasons, requireProviderReview: true };
+  return {
+    reasons: [],
+    requireProviderReview: !matched.every((rule) => rule.requireProviderReview === false),
+  };
+}
+
 export function evaluateBranchTarget(
   baseRef: string,
   headRefName: string,
   rules: readonly BranchAdmissionRule[],
 ): string[] {
-  const matchingRules = rules.filter((rule) => rule.base === baseRef);
-  if (matchingRules.length === 0) {
-    const allowed = [...new Set(rules.map((rule) => rule.base))].join(", ");
-    return [`Base branch "${baseRef}" is not allowed (expected one of: ${allowed})`];
-  }
-  const protectedBases = new Set(rules.map((rule) => rule.base));
-  const reasons: string[] = [];
-  for (const matchingRule of matchingRules) {
-    if (matchingRule.allowedHeads.kind === "exact") {
-      if (headRefName === matchingRule.allowedHeads.branch) return [];
-      reasons.push(
-        `Pull requests targeting ${baseRef} must originate from branch "${matchingRule.allowedHeads.branch}" (found "${headRefName || "empty"}")`,
-      );
-      continue;
-    }
-    if (!headRefName || protectedBases.has(headRefName)) {
-      reasons.push(
-        `Pull requests targeting ${baseRef} must originate from a non-protected branch (found "${headRefName || "empty"}")`,
-      );
-      continue;
-    }
-    const forbiddenPrefix = matchingRule.allowedHeads.forbiddenPrefixes?.find((prefix) =>
-      headRefName.startsWith(prefix),
-    );
-    if (forbiddenPrefix !== undefined) {
-      reasons.push(
-        `Head branch "${headRefName}" uses forbidden prefix "${forbiddenPrefix}" for base "${baseRef}"`,
-      );
-      continue;
-    }
-    return [];
-  }
-  return reasons;
+  return evaluateBranchTargetPolicy(baseRef, headRefName, rules).reasons;
 }
 
 function isTrustedWorkflow(
@@ -370,9 +383,12 @@ export function evaluateEligibility(
       `Cross-repository fork pull requests are ineligible (head repository: ${input.headRepositoryFullName ?? "unknown"})`,
     );
   }
-  reasons.push(
-    ...evaluateBranchTarget(input.baseRef, input.headRefName, reviewApproval.targetBranches),
+  const branchPolicy = evaluateBranchTargetPolicy(
+    input.baseRef,
+    input.headRefName,
+    reviewApproval.targetBranches,
   );
+  reasons.push(...branchPolicy.reasons);
   if (!HEX_COMMIT_SHA_PATTERN.test(input.headSha)) {
     reasons.push(`Invalid pull request head SHA: ${input.headSha}`);
   }
@@ -391,13 +407,19 @@ export function evaluateEligibility(
     input.unresolvedThreads,
     input.reviewThreads.filter((thread) => !thread.isResolved).length,
   );
-  const providerOutcome = evaluateAcceptedProviders(reviewApproval.reviewProviders, {
-    ...input.providerEvidence,
-    headSha: input.headSha,
-    latestBaseChangeAt: input.latestBaseChangeAt,
-    unresolvedThreadCount,
-  });
-  reasons.push(...providerOutcome.reasons);
+  let selectedProvider: "codex" | "cubic" | null = null;
+  let codexState: CodexReviewState | null = null;
+  if (branchPolicy.requireProviderReview) {
+    const providerOutcome = evaluateAcceptedProviders(reviewApproval.reviewProviders, {
+      ...input.providerEvidence,
+      headSha: input.headSha,
+      latestBaseChangeAt: input.latestBaseChangeAt,
+      unresolvedThreadCount,
+    });
+    reasons.push(...providerOutcome.reasons);
+    selectedProvider = providerOutcome.selectedProvider;
+    codexState = providerOutcome.codexState;
+  }
   if (unresolvedThreadCount > 0) {
     reasons.push(`Pull request has ${unresolvedThreadCount} unresolved review thread(s)`);
   }
@@ -409,12 +431,7 @@ export function evaluateEligibility(
     threadProviders.push("codex");
   }
   reasons.push(...evaluateReviewThreadDispositions(input.reviewThreads, threadProviders));
-  return {
-    eligible: reasons.length === 0,
-    selectedProvider: providerOutcome.selectedProvider,
-    codexState: providerOutcome.codexState,
-    reasons,
-  };
+  return { eligible: reasons.length === 0, selectedProvider, codexState, reasons };
 }
 
 export async function submitAndRevalidateApproval(

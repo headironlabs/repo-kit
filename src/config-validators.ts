@@ -238,6 +238,19 @@ export function validateReviewApproval(review: ReviewApprovalConfig): void {
         `Invalid RepoKitConfig: unsupported allowedHeads.kind: ${String((allowedHeads as { kind?: unknown }).kind)}`,
       );
     }
+    if (
+      rule.requireProviderReview !== undefined &&
+      typeof rule.requireProviderReview !== "boolean"
+    ) {
+      throw new Error(
+        "Invalid RepoKitConfig: reviewApproval.targetBranches[].requireProviderReview must be a boolean",
+      );
+    }
+    if (rule.requireProviderReview === false && allowedHeads.kind !== "exact") {
+      throw new Error(
+        'Invalid RepoKitConfig: reviewApproval.targetBranches[].requireProviderReview may only be false when allowedHeads.kind is "exact"',
+      );
+    }
   }
   assertValid(
     isPlainObject(review.reviewProviders),

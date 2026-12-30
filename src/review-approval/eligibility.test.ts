@@ -348,3 +348,129 @@ describe("required Actions check workflow run reconciliation", () => {
     assert.match(differentPathOutcome.reasons.join("; "), /multiple workflow definitions/);
   });
 });
+
+describe("AI-exempt exact-branch promotion rules", () => {
+  const buildPromotionConfig = (targetBranches: readonly BranchAdmissionRule[]) =>
+    defineRepoKitConfig({
+      ...SAMPLE_CONFIG,
+      reviewApproval: { ...SAMPLE_CONFIG.reviewApproval!, targetBranches },
+    });
+  const buildPromotionInput = (overrides: Partial<EligibilityInput> = {}): EligibilityInput => {
+    const base = baseEligibilityInput();
+    return {
+      ...base,
+      baseRef: "main",
+      headRefName: "dev",
+      executorChange: { ...base.executorChange, baseRef: "main" },
+      providerEvidence: {
+        codex: {
+          commentBody: `<!-- codex-review-state:v1 ${JSON.stringify({
+            code_review: {
+              commit_sha: "c".repeat(40),
+              status: "completed",
+              has_any_findings: true,
+              has_unresolved_findings: true,
+            },
+          })} -->`,
+        },
+      },
+      ...overrides,
+    };
+  };
+
+  it("validates requireProviderReview flag constraints via defineRepoKitConfig", () => {
+    const allowed = buildPromotionConfig([
+      {
+        base: "main",
+        allowedHeads: { kind: "exact", branch: "dev" },
+        requireProviderReview: false,
+      },
+    ]);
+    assert.equal(allowed.reviewApproval?.targetBranches[0]?.requireProviderReview, false);
+    assert.throws(
+      () =>
+        buildPromotionConfig([
+          { base: "dev", allowedHeads: { kind: "non-protected" }, requireProviderReview: false },
+        ]),
+      /may only be false when allowedHeads\.kind is "exact"/,
+    );
+    assert.throws(
+      () =>
+        buildPromotionConfig([
+          {
+            base: "main",
+            allowedHeads: { kind: "exact", branch: "dev" },
+            requireProviderReview: "no" as unknown as boolean,
+          },
+        ]),
+      /requireProviderReview must be a boolean/,
+    );
+  });
+
+  it("skips provider review on exact-branch promotion while ignoring stale comments", () => {
+    const config = buildPromotionConfig([
+      {
+        base: "main",
+        allowedHeads: { kind: "exact", branch: "dev" },
+        requireProviderReview: false,
+      },
+    ]);
+    const outcome = evaluateEligibility(config, buildPromotionInput());
+    assert.equal(outcome.eligible, true);
+    assert.equal(outcome.selectedProvider, null);
+    assert.equal(outcome.codexState, null);
+    assert.deepEqual(outcome.reasons, []);
+  });
+
+  it("still fails closed on unresolved threads or missing non-bot replies in resolved AI threads", () => {
+    const config = buildPromotionConfig([
+      {
+        base: "main",
+        allowedHeads: { kind: "exact", branch: "dev" },
+        requireProviderReview: false,
+      },
+    ]);
+    const unresolvedOutcome = evaluateEligibility(
+      config,
+      buildPromotionInput({ unresolvedThreads: 1 }),
+    );
+    assert.equal(unresolvedOutcome.eligible, false);
+    assert.match(unresolvedOutcome.reasons.join("; "), /unresolved review thread/);
+
+    const missingReplyOutcome = evaluateEligibility(
+      config,
+      buildPromotionInput({
+        reviewThreads: [
+          {
+            id: "PRRT_1",
+            isResolved: true,
+            resolvedBy: { __typename: "User", login: "operator" },
+            comments: [
+              {
+                author: { __typename: "Bot", login: "chatgpt-codex-connector" },
+                body: "finding",
+                createdAt: "2026-12-27T00:00:00Z",
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    assert.equal(missingReplyOutcome.eligible, false);
+    assert.match(missingReplyOutcome.reasons.join("; "), /missing a subsequent non-bot/);
+  });
+
+  it("fails closed when overlapping matching rules disagree on requireProviderReview", () => {
+    const config = buildPromotionConfig([
+      {
+        base: "main",
+        allowedHeads: { kind: "exact", branch: "dev" },
+        requireProviderReview: false,
+      },
+      { base: "main", allowedHeads: { kind: "exact", branch: "dev" } },
+    ]);
+    const outcome = evaluateEligibility(config, buildPromotionInput());
+    assert.equal(outcome.eligible, false);
+    assert.ok(outcome.reasons.length > 0);
+  });
+});
