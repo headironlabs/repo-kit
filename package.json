@@ -1,0 +1,93 @@
+{
+  "name": "@headironlabs/repo-kit",
+  "version": "0.1.0",
+  "description": "Domain-neutral deterministic engineering guardrails and review-admission engine",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/headironlabs/repo-kit.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "packageManager": "pnpm@12.25.1",
+  "engines": {
+    "node": ">=26 <27"
+  },
+  "files": [
+    "dist",
+    "scripts",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./check-node": {
+      "types": "./dist/check-node.d.ts",
+      "import": "./dist/check-node.js"
+    },
+    "./deps": {
+      "types": "./dist/deps/index.d.ts",
+      "import": "./dist/deps/index.js"
+    },
+    "./config": {
+      "types": "./dist/config.d.ts",
+      "import": "./dist/config.js"
+    },
+    "./config-loader": {
+      "types": "./dist/config-loader.d.ts",
+      "import": "./dist/config-loader.js"
+    },
+    "./guardrails": {
+      "types": "./dist/guardrails/index.d.ts",
+      "import": "./dist/guardrails/index.js"
+    },
+    "./postgres-fixture": {
+      "types": "./dist/postgres-fixture/index.d.ts",
+      "import": "./dist/postgres-fixture/index.js"
+    },
+    "./review-approval": {
+      "types": "./dist/review-approval/index.d.ts",
+      "import": "./dist/review-approval/index.js"
+    }
+  },
+  "bin": {
+    "repo-kit-check-node": "./dist/check-node.js",
+    "repo-kit-dep": "./dist/deps/cli.js",
+    "repo-kit-guardrails": "./dist/guardrails/cli.js",
+    "repo-kit-check-executor-freeze": "./dist/review-approval/check-executor-freeze-cli.js",
+    "repo-kit-approve-pr": "./dist/review-approval/approve-pr-cli.js"
+  },
+  "scripts": {
+    "build": "node src/check-node.ts && rm -rf dist && tsc -p tsconfig.build.json",
+    "check:node": "node src/check-node.ts",
+    "check:typecheck": "node src/check-node.ts && tsc --noEmit",
+    "check:build": "node --run build",
+    "test": "node src/check-node.ts && node --test \"src/**/*.test.ts\" \".github/**/*.test.ts\"",
+    "check:secrets": "node src/deps/cli.ts gitleaks exec -- git --no-banner --redact",
+    "check:workflows": "node src/deps/cli.ts actionlint exec && node src/deps/cli.ts zizmor exec -- --offline --persona=auditor .github/workflows",
+    "check:shell": "node src/deps/cli.ts shellcheck exec -- scripts/download-release.sh scripts/pnpm.sh",
+    "check:links": "node src/deps/cli.ts lychee exec -- --offline --include-fragments=anchor-only --no-progress README.md AGENTS.md",
+    "check:security": "node --run check:secrets && node --run check:workflows && node --run check:shell && node --run check:links",
+    "check:guardrails": "node src/guardrails/cli.ts",
+    "check:executor-freeze": "node src/review-approval/check-executor-freeze-cli.ts",
+    "format": "prettier --write .prettierrc.json \"**/*.{ts,json,yml,yaml,md}\" \".github/**/*.{ts,json,yml,yaml,md}\" --no-error-on-unmatched-pattern",
+    "check:format": "node src/check-node.ts && prettier --check .prettierrc.json \"**/*.{ts,json,yml,yaml,md}\" \".github/**/*.{ts,json,yml,yaml,md}\" --no-error-on-unmatched-pattern",
+    "check:docs": "node src/check-node.ts && prettier --check README.md AGENTS.md && markdownlint-cli2 README.md AGENTS.md",
+    "check:preflight": "node --run check:node && node --run check:typecheck && node --run check:build && node --run test && node --run check:format && node --run check:docs && node --run check:security && node --run check:guardrails && node --run check:executor-freeze"
+  },
+  "dependencies": {
+    "typescript": "6.0.3",
+    "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "markdownlint": "0.42.2",
+    "markdownlint-cli2": "0.24.2",
+    "prettier": "3.10.1"
+  }
+}

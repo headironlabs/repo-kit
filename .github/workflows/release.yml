@@ -1,0 +1,75 @@
+name: Release
+run-name: "Release package"
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Canonical SemVer version matching package.json
+        type: string
+        required: true
+
+concurrency:
+  group: release-package
+  cancel-in-progress: false
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Verify release candidate
+    if: ${{ github.ref == 'refs/heads/main' && github.repository_id == '1511903853' && github.repository_owner_id == '373670002' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .tool-versions
+          package-manager-cache: false
+      - name: Check Node version
+        run: node src/check-node.ts
+      - name: Install frozen dependencies
+        run: bash scripts/pnpm.sh install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+      - name: Run full preflight verification
+        run: bash scripts/pnpm.sh run check:preflight
+
+  publish:
+    name: Publish package
+    needs: [verify]
+    if: ${{ github.ref == 'refs/heads/main' && github.repository_id == '1511903853' && github.repository_owner_id == '373670002' }}
+    environment: npm-release
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # Create GitHub Release and upload tarball/checksum assets
+      id-token: write # Request OIDC token for npm Trusted Publishing provenance
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .tool-versions
+          package-manager-cache: false
+      - name: Check Node version
+        run: node src/check-node.ts
+      - name: Install frozen dependencies
+        run: bash scripts/pnpm.sh install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+      - name: Build release JavaScript and declarations
+        run: node --run build
+      - name: Publish package and GitHub Release assets
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/release/main.ts

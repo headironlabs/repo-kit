@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [dev, main]
+    types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft]
+
+concurrency:
+  group: ${{ github.workflow }}-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  foundation:
+    name: Foundation & Docs
+    if: ${{ github.event.pull_request.state == 'open' && github.event.pull_request.merged != true && github.event.pull_request.draft == false }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .tool-versions
+          package-manager-cache: false
+      - name: Check Node version
+        run: node src/check-node.ts
+      - name: Install frozen dependencies
+        run: bash scripts/pnpm.sh install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+      - name: Typecheck TypeScript sources
+        run: node --run check:typecheck
+      - name: Build release JavaScript and declarations
+        run: node --run check:build
+      - name: Run unit tests
+        run: node --run test
+      - name: Check repository formatting
+        run: node --run check:format
+      - name: Check docs formatting and Markdown
+        run: node --run check:docs
+      - name: Run security and link checks
+        run: node --run check:security
+      - name: Run repository guardrails
+        run: node --run check:guardrails
+      - name: Check executor freeze
+        run: node --run check:executor-freeze

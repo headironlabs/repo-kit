@@ -1,0 +1,4 @@
+# actionlint 1.7.12 predates hosted Ubuntu 26.04 runner labels.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
