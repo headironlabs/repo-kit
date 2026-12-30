@@ -5,6 +5,11 @@ import { constants as osConstants } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  resolveToolsCacheRoot,
+  tryCopyVerifiedBinaryFromRoot,
+  tryCopyVerifiedMainWorktreeBinary,
+} from "./cache-root.ts";
+import {
   resolveHostRelease,
   resolveToolSpec,
   type ManagedToolName,
@@ -44,6 +49,7 @@ export type ParsedCliArgs = {
   readonly tool: ManagedToolName;
   readonly command: CliCommand;
   readonly execArgs: readonly string[];
+  readonly cacheRoot?: string;
   readonly installDir?: string;
   readonly prebakedRoot?: string;
   readonly workspaceRoot?: string;
@@ -61,8 +67,9 @@ export function defaultWorkspaceRoot(explicit?: string): string {
 export function defaultInstallDir(
   spec: ManagedToolSpec,
   workspaceRoot = defaultWorkspaceRoot(),
+  cacheRoot?: string,
 ): string {
-  return join(workspaceRoot, ".cache", "repo-kit-tools", spec.name, spec.version);
+  return join(resolveToolsCacheRoot({ cacheRoot, workspaceRoot }), spec.name, spec.version);
 }
 
 export function verifyToolBinary(
@@ -193,38 +200,21 @@ export function tryCopyVerifiedPrebakedBinary(
   workspaceRoot = defaultWorkspaceRoot(),
   prebakedRoot = resolvePrebakedRoot(),
 ): string | undefined {
-  if (!prebakedRoot) return undefined;
-  const candidate = join(prebakedRoot, spec.name, spec.version, spec.binaryName);
-  if (!pathEntryExists(candidate)) return undefined;
-  let stagedBinary: string | undefined;
-  try {
-    assertOutsideForbiddenDirs(installDir, workspaceRoot, spec.name);
-    assertRegularDirectory(dirname(candidate));
-    assertRegularNonSymlinkFile(candidate);
-    ensureRegularDirectoryTree(installDir, workspaceRoot);
-    stagedBinary = join(installDir, `.${spec.binaryName}.${randomUUID()}.tmp`);
-    const finalBinary = join(installDir, spec.binaryName);
-    streamRegularFileSha256(
-      candidate,
-      release.binarySha256,
-      `${spec.name} ${spec.version} prebaked`,
-      stagedBinary,
-    );
-    chmodSync(stagedBinary, 0o755);
-    verifyToolBinary(spec, stagedBinary, release.binarySha256);
-    renameSync(stagedBinary, finalBinary);
-    stagedBinary = undefined;
-    verifyToolBinary(spec, finalBinary, release.binarySha256);
-    return finalBinary;
-  } catch {
-    if (stagedBinary !== undefined) rmSync(stagedBinary, { force: true });
-    return undefined;
-  }
+  return tryCopyVerifiedBinaryFromRoot(
+    spec,
+    release,
+    installDir,
+    workspaceRoot,
+    prebakedRoot,
+    "prebaked",
+    verifyToolBinary,
+  );
 }
 
 export function ensureTool(
   spec: ManagedToolSpec,
   options: {
+    cacheRoot?: string;
     installDir?: string;
     workspaceRoot?: string;
     appendPath?: boolean;
@@ -232,7 +222,8 @@ export function ensureTool(
   } = {},
 ): string {
   const workspaceRoot = defaultWorkspaceRoot(options.workspaceRoot);
-  const installDir = options.installDir ?? defaultInstallDir(spec, workspaceRoot);
+  const installDir =
+    options.installDir ?? defaultInstallDir(spec, workspaceRoot, options.cacheRoot);
   assertOutsideForbiddenDirs(installDir, workspaceRoot, spec.name);
   assertExistingAncestorDirectories(installDir, workspaceRoot);
 
@@ -268,6 +259,14 @@ export function ensureTool(
       prebakedRoot,
     );
     if (prebaked !== undefined) return prebaked;
+    const fromMainWorktree = tryCopyVerifiedMainWorktreeBinary(
+      spec,
+      release,
+      installDir,
+      workspaceRoot,
+      verifyToolBinary,
+    );
+    if (fromMainWorktree !== undefined) return fromMainWorktree;
 
     const archiveFormat = spec.archiveFormat ?? "tar.gz";
     const scratch = mkdtempSync(join(dirname(installDir), `.download-${spec.name}-`));
@@ -320,7 +319,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   const [toolName, command] = argv;
   if (!toolName || !command) {
     throw new Error(
-      "Usage: repo-kit-dep <tool> <setup|verify|exec> [--install-dir DIR] [--prebaked-root DIR] [--workspace-root DIR] [-- args...]",
+      "Usage: repo-kit-dep <tool> <setup|verify|exec> [--cache-root DIR] [--install-dir DIR] [--prebaked-root DIR] [--workspace-root DIR] [-- args...]",
     );
   }
   const spec = resolveToolSpec(toolName);
@@ -328,6 +327,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     throw new Error(`Unknown command "${command}". Expected setup, verify, or exec.`);
   }
   const rest = argv.slice(2);
+  let cacheRoot: string | undefined;
   let installDir: string | undefined;
   let prebakedRoot: string | undefined;
   let workspaceRoot: string | undefined;
@@ -338,11 +338,17 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       execStart += 1;
       break;
     }
-    if (token === "--install-dir" || token === "--prebaked-root" || token === "--workspace-root") {
+    if (
+      token === "--cache-root" ||
+      token === "--install-dir" ||
+      token === "--prebaked-root" ||
+      token === "--workspace-root"
+    ) {
       const next = rest[execStart + 1];
       if (!next || next === "--" || next.trim() === "")
         throw new Error(`${token} requires a path argument`);
-      if (token === "--install-dir") installDir = resolve(next);
+      if (token === "--cache-root") cacheRoot = next;
+      else if (token === "--install-dir") installDir = resolve(next);
       else if (token === "--prebaked-root") prebakedRoot = resolve(next);
       else workspaceRoot = resolve(next);
       execStart += 2;
@@ -355,6 +361,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     tool: spec.name,
     command,
     execArgs: command === "exec" ? rest.slice(execStart) : [],
+    cacheRoot,
     installDir,
     prebakedRoot,
     workspaceRoot,
@@ -365,9 +372,10 @@ export function runManagedToolCli(argv: readonly string[]): number {
   const parsed = parseCliArgs(argv);
   const spec = resolveToolSpec(parsed.tool);
   const workspaceRoot = defaultWorkspaceRoot(parsed.workspaceRoot);
-  const installDir = parsed.installDir ?? defaultInstallDir(spec, workspaceRoot);
+  const installDir = parsed.installDir ?? defaultInstallDir(spec, workspaceRoot, parsed.cacheRoot);
   if (parsed.command === "setup") {
     const binaryPath = ensureTool(spec, {
+      cacheRoot: parsed.cacheRoot,
       installDir,
       workspaceRoot,
       prebakedRoot: parsed.prebakedRoot,
@@ -386,6 +394,7 @@ export function runManagedToolCli(argv: readonly string[]): number {
     return 0;
   }
   const binaryPath = ensureTool(spec, {
+    cacheRoot: parsed.cacheRoot,
     installDir,
     workspaceRoot,
     prebakedRoot: parsed.prebakedRoot,
