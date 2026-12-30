@@ -111,6 +111,19 @@ test("assertExistingAncestorDirectories enforces symlink and mode safety outside
     );
 
     if (process.platform !== "win32" && typeof process.getuid === "function") {
+      const stickyParent = join(external, "sticky-parent");
+      mkdirSync(stickyParent, { mode: 0o755 });
+      if (process.getuid() === 0) {
+        chmodSync(stickyParent, 0o1777);
+        assertExistingAncestorDirectories(join(stickyParent, "not-yet-created"), workspace);
+        assert.throws(
+          () => assertExistingAncestorDirectories(stickyParent, workspace),
+          /group\/world write/,
+        );
+      } else {
+        assertExistingAncestorDirectories(join(tmpdir(), "repo-kit-nonexistent-cache"), workspace);
+        assert.throws(() => assertExistingAncestorDirectories(tmpdir(), workspace), /write/);
+      }
       const writableDir = join(external, "writable");
       mkdirSync(writableDir, { mode: 0o755 });
       chmodSync(writableDir, 0o777);
@@ -202,6 +215,18 @@ test("tryCopyVerifiedMainWorktreeBinary copies verified binary from linked git w
       verifyToolBinary,
     );
     assert.equal(selfCopy, undefined);
+
+    const fileObstacleRoot = join(mainRepo, ".cache", "repo-kit-tools", "obstacle");
+    rmSync(join(mainRepo, ".cache", "repo-kit-tools", spec.name), { recursive: true, force: true });
+    writeFileSync(join(mainRepo, ".cache", "repo-kit-tools", spec.name), "not-a-directory", "utf8");
+    const enotdirMiss = tryCopyVerifiedMainWorktreeBinary(
+      spec,
+      { url: "https://example.invalid/a.tar.gz", sha256: "0".repeat(64), binarySha256: validSha },
+      fileObstacleRoot,
+      linkedWorktree,
+      verifyToolBinary,
+    );
+    assert.equal(enotdirMiss, undefined);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

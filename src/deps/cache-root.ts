@@ -115,7 +115,6 @@ export function tryCopyVerifiedBinaryFromRoot(
   const candidate = join(sourceRoot, spec.name, spec.version, spec.binaryName);
   const finalBinary = join(installDir, spec.binaryName);
   if (resolve(candidate) === resolve(finalBinary)) return undefined;
-  if (!pathEntryExists(candidate)) return undefined;
   let stagedBinary: string | undefined;
   try {
     assertOutsideForbiddenDirs(installDir, workspaceRoot, spec.name);
@@ -124,6 +123,7 @@ export function tryCopyVerifiedBinaryFromRoot(
     } else {
       assertRegularDirectory(dirname(candidate));
     }
+    if (!pathEntryExists(candidate)) return undefined;
     assertRegularNonSymlinkFile(candidate);
     ensureRegularDirectoryTree(installDir, workspaceRoot);
     stagedBinary = join(installDir, `.${spec.binaryName}.${randomUUID()}.tmp`);

@@ -40,7 +40,7 @@ function assertExternalAncestorChain(resolvedDir: string): void {
     const entry = existingChain[index]!;
     const info = assertRegularDirectory(entry);
     if (currentUid === undefined) continue;
-    const isLeaf = index === existingChain.length - 1;
+    const isLeaf = entry === resolvedDir;
     const trustedOwner = info.uid === 0 || info.uid === currentUid;
     const hasGroupOrWorldWrite = (info.mode & 0o022) !== 0;
     const isStickyRootAncestor = !isLeaf && info.uid === 0 && (info.mode & 0o1000) !== 0;
