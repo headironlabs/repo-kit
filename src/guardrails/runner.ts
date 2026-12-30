@@ -242,6 +242,14 @@ export function collectTrackedRepositoryFiles(repoRoot: string): TrackedReposito
   return { repoRoot: resolvedRoot, rawFiles, textFiles };
 }
 
+function matchesAnyScopePrefix(relPath: string, prefixes: readonly string[]): boolean {
+  for (const rawPrefix of prefixes) {
+    const prefix = rawPrefix.endsWith("/") ? rawPrefix.slice(0, -1) : rawPrefix;
+    if (relPath === prefix || relPath.startsWith(`${prefix}/`)) return true;
+  }
+  return false;
+}
+
 export function evaluateCoreGuardrails(
   files: TrackedRepositoryFiles,
   config: Readonly<RepoKitConfig>,
@@ -258,6 +266,8 @@ export function evaluateCoreGuardrails(
     ]),
   ];
   const allowedBinaryPaths = buildBinaryAssetPathSet(combinedBinaryAssets);
+  const excludePaths = config.guardrails.excludePaths ?? [];
+  const scanRoots = config.guardrails.scanRoots;
   const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const reportedEncodingPaths = new Set<string>();
   const { guardrails } = config;
@@ -266,6 +276,7 @@ export function evaluateCoreGuardrails(
     if (!isSafeTrackedRelativePath(file.path)) {
       throw new Error(`Unsafe tracked repository path: ${JSON.stringify(file.path)}`);
     }
+    if (excludePaths.length > 0 && matchesAnyScopePrefix(file.path, excludePaths)) continue;
     if (allowedBinaryPaths.has(file.path)) continue;
     if (file.raw.includes(0)) {
       violations.push({
@@ -294,6 +305,7 @@ export function evaluateCoreGuardrails(
     if (!isSafeTrackedRelativePath(file.path)) {
       throw new Error(`Unsafe tracked repository path: ${JSON.stringify(file.path)}`);
     }
+    if (excludePaths.length > 0 && matchesAnyScopePrefix(file.path, excludePaths)) continue;
     if (
       !allowedBinaryPaths.has(file.path) &&
       file.content.includes("\0") &&
@@ -309,14 +321,25 @@ export function evaluateCoreGuardrails(
     }
   }
   const scannedTextFiles = files.textFiles.filter(
-    (file) => !allowedBinaryPaths.has(file.path) && !file.content.includes("\0"),
+    (file) =>
+      !(excludePaths.length > 0 && matchesAnyScopePrefix(file.path, excludePaths)) &&
+      !allowedBinaryPaths.has(file.path) &&
+      !file.content.includes("\0"),
   );
-  const scannedRawFiles = files.rawFiles.filter((file) => !allowedBinaryPaths.has(file.path));
+  const scannedRawFiles = files.rawFiles.filter(
+    (file) =>
+      !(excludePaths.length > 0 && matchesAnyScopePrefix(file.path, excludePaths)) &&
+      !allowedBinaryPaths.has(file.path),
+  );
+  const codeTextFiles =
+    scanRoots !== undefined
+      ? scannedTextFiles.filter((file) => matchesAnyScopePrefix(file.path, scanRoots))
+      : scannedTextFiles;
   violations.push(
-    ...checkFileLineLimits(scannedTextFiles, guardrails.limits, effectiveOptions),
-    ...checkFunctionLineLimits(scannedTextFiles, guardrails.limits, effectiveOptions),
-    ...checkClippyThreshold(scannedTextFiles, guardrails.limits.maxFunctionLines),
-    ...checkIdentifierNaming(scannedTextFiles, guardrails.naming),
+    ...checkFileLineLimits(codeTextFiles, guardrails.limits, effectiveOptions),
+    ...checkFunctionLineLimits(codeTextFiles, guardrails.limits, effectiveOptions),
+    ...checkClippyThreshold(codeTextFiles, guardrails.limits.maxFunctionLines),
+    ...checkIdentifierNaming(codeTextFiles, guardrails.naming),
   );
   if (guardrails.naming?.forbiddenRepoTerms && guardrails.naming.forbiddenRepoTerms.length > 0) {
     violations.push(
@@ -325,9 +348,9 @@ export function evaluateCoreGuardrails(
   }
   if (guardrails.rust !== undefined) {
     if (guardrails.rust.enforceModuleLayout) {
-      violations.push(...checkRustModuleLayout(scannedTextFiles));
+      violations.push(...checkRustModuleLayout(codeTextFiles));
     }
-    violations.push(...checkRustTooManyLinesAllow(scannedTextFiles));
+    violations.push(...checkRustTooManyLinesAllow(codeTextFiles));
     violations.push(...checkRustCrateGraph(scannedTextFiles, guardrails.rust));
   }
   if (guardrails.sql !== undefined) {

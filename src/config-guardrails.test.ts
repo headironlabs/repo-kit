@@ -90,3 +90,49 @@ test("defineRepoKitConfig accepts explicit empty runtimeGrantees array and rejec
     /runtimeGrantees must be an array/,
   );
 });
+
+test("defineRepoKitConfig validates and normalizes scanRoots and excludePaths", () => {
+  const valid = defineRepoKitConfig({
+    identity: BASE_IDENTITY,
+    guardrails: {
+      limits: { mode: "zero-debt" },
+      scanRoots: ["src/", "packages/core"],
+      excludePaths: ["fixture/", "docs/archive"],
+    },
+  });
+  assert.deepEqual(valid.guardrails.scanRoots, ["src", "packages/core"]);
+  assert.deepEqual(valid.guardrails.excludePaths, ["fixture", "docs/archive"]);
+
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        identity: BASE_IDENTITY,
+        guardrails: { limits: { mode: "zero-debt" }, scanRoots: [] },
+      }),
+    /scanRoots must be a non-empty array/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        identity: BASE_IDENTITY,
+        guardrails: { limits: { mode: "zero-debt" }, scanRoots: ["../outside"] },
+      }),
+    /scanRoots/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        identity: BASE_IDENTITY,
+        guardrails: { limits: { mode: "zero-debt" }, excludePaths: ["/abs/path"] },
+      }),
+    /excludePaths/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        identity: BASE_IDENTITY,
+        guardrails: { limits: { mode: "zero-debt" }, excludePaths: ["dup", "dup/"] },
+      }),
+    /duplicate guardrails\.excludePaths/,
+  );
+});

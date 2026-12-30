@@ -7,6 +7,7 @@ import type {
 import {
   assertCleanString,
   assertNonEmptyStrings,
+  assertNormalizedDirectoryPrefix,
   assertNormalizedRelativeFilePath,
   assertOptionalStringArray,
   assertPositiveSafeInt,
@@ -112,8 +113,32 @@ function assertSafeOpenApiGlob(pattern: string, label: string): void {
   }
 }
 
+function validateScopePaths(
+  paths: readonly string[] | undefined,
+  label: string,
+  requireNonEmpty: boolean,
+): void {
+  if (paths === undefined) return;
+  if (requireNonEmpty) {
+    assertNonEmptyStrings(paths, label);
+  } else {
+    assertOptionalStringArray(paths, label);
+  }
+  const seen = new Set<string>();
+  for (const entry of paths) {
+    assertNormalizedDirectoryPrefix(entry, `${label}[]`);
+    const normalized = (entry.endsWith("/") ? entry.slice(0, -1) : entry)
+      .normalize("NFC")
+      .toLowerCase();
+    assertValid(!seen.has(normalized), `duplicate ${label} entry: ${entry}`);
+    seen.add(normalized);
+  }
+}
+
 function validateGuardrails(guardrails: GuardrailsConfig): void {
   validateLimits(guardrails.limits);
+  validateScopePaths(guardrails.scanRoots, "guardrails.scanRoots", true);
+  validateScopePaths(guardrails.excludePaths, "guardrails.excludePaths", false);
   assertOptionalStringArray(guardrails.binaryAssetPaths, "guardrails.binaryAssetPaths");
   const seenBinaryAssetPaths = new Set<string>();
   for (const entry of guardrails.binaryAssetPaths ?? []) {
@@ -240,6 +265,20 @@ export function defineRepoKitConfig(input: RepoKitConfig): Readonly<RepoKitConfi
     ...cloned,
     guardrails: {
       ...cloned.guardrails,
+      ...(cloned.guardrails.scanRoots !== undefined
+        ? {
+            scanRoots: cloned.guardrails.scanRoots.map((entry) =>
+              entry.endsWith("/") ? entry.slice(0, -1) : entry,
+            ),
+          }
+        : {}),
+      ...(cloned.guardrails.excludePaths !== undefined
+        ? {
+            excludePaths: cloned.guardrails.excludePaths.map((entry) =>
+              entry.endsWith("/") ? entry.slice(0, -1) : entry,
+            ),
+          }
+        : {}),
       limits: {
         ...cloned.guardrails.limits,
         maxFileLines: cloned.guardrails.limits.maxFileLines ?? 500,
