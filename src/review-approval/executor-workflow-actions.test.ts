@@ -252,6 +252,9 @@ describe("GitHub Actions expression folding", () => {
         'c""d /tmp && node "${{ github.action_path }}/step.ts"',
         'eval "cd /tmp" && node "${{ github.action_path }}/step.ts"',
         'cd$IFS/tmp && node "${{ github.action_path }}/step.ts"',
+        'env -iC /tmp node "${{ github.action_path }}/step.ts"',
+        'env -S "cd /tmp" node "${{ github.action_path }}/step.ts"',
+        "c$'\\x64' /tmp && node \"${{ github.action_path }}/step.ts\"",
       ]) {
         const problems: string[] = [];
         assert.equal(foldGitHubExpressions(command, "Step", problems, options), null, command);

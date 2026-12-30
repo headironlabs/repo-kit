@@ -1,7 +1,7 @@
 export interface ParsedCommandSegment {
   readonly words: readonly string[];
   readonly pipedIn: boolean;
-  readonly hasHeredoc: boolean;
+  readonly hasStdinInput: boolean;
 }
 
 export function splitCommandSegments(
@@ -17,7 +17,7 @@ export function splitCommandSegments(
   let escaped = false;
   let inComment = false;
   let pipedIn = false;
-  let hasHeredoc = false;
+  let hasStdinInput = false;
 
   const flushWord = (): void => {
     if (hasWord) {
@@ -28,12 +28,12 @@ export function splitCommandSegments(
   };
   const flushSegment = (nextPipedIn: boolean): void => {
     flushWord();
-    if (words.length > 0 || hasHeredoc) {
-      segments.push({ words, pipedIn, hasHeredoc });
+    if (words.length > 0 || hasStdinInput) {
+      segments.push({ words, pipedIn, hasStdinInput });
     }
     words = [];
     pipedIn = nextPipedIn;
-    hasHeredoc = false;
+    hasStdinInput = false;
   };
 
   for (let index = 0; index < command.length; index += 1) {
@@ -94,8 +94,12 @@ export function splitCommandSegments(
       flushWord();
       continue;
     }
-    if (ch === "\n" || ch === ";" || ch === "(" || ch === ")" || ch === "`") {
+    if (ch === "\n" || ch === ";" || ch === ")" || ch === "}" || ch === "`") {
       flushSegment(false);
+      continue;
+    }
+    if (ch === "(" || ch === "{") {
+      flushSegment(pipedIn);
       continue;
     }
     if (ch === "&") {
@@ -108,13 +112,18 @@ export function splitCommandSegments(
         index += 1;
         flushSegment(false);
       } else {
+        let probe = index + 1;
+        while (command[probe] === " " || command[probe] === "\t") probe += 1;
+        if (command[probe] === "(" || command[probe] === "{") {
+          problems.push(`${label} uses disallowed pipeline into group or subshell`);
+        }
         flushSegment(true);
       }
       continue;
     }
-    if (ch === "<" && command[index + 1] === "<") {
-      hasHeredoc = true;
-      index += 1;
+    if (ch === "<") {
+      hasStdinInput = true;
+      if (command[index + 1] === "<") index += 1;
       flushWord();
       continue;
     }

@@ -221,14 +221,23 @@ export function validateManifestsAndCollectEntrypoints(
     collectCommandEntrypoints(body, `package.json script "${scriptName}"`, canonicalRoot, context);
   }
   for (const workspace of workspaceManifests) {
+    const workspaceContext: CommandEntrypointContext = {
+      canonicalRoot,
+      rootScripts: workspace.scripts,
+      scriptWorkingDirectory: workspace.manifestDirectory,
+      visitedScripts: new Set<string>(),
+      discovered: context.discovered,
+      problems,
+    };
     for (const scriptName of config.frozenPackageJsonScripts) {
       const body = workspace.scripts[scriptName];
-      if (body === undefined) continue;
+      if (body === undefined || workspaceContext.visitedScripts.has(scriptName)) continue;
+      workspaceContext.visitedScripts.add(scriptName);
       collectCommandEntrypoints(
         body,
         `Frozen script "${scriptName}" in "${workspace.manifestPath}"`,
         workspace.manifestDirectory,
-        context,
+        workspaceContext,
       );
     }
   }

@@ -28,9 +28,12 @@ const BARE_ACTION_PATH_VAR = "$GITHUB_ACTION_PATH";
 const BRACED_ACTION_PATH_PREFIX = "${GITHUB_ACTION_PATH";
 const IMMUTABLE_COMMIT_SHA_PATTERN = /@[0-9a-f]{40}$/;
 const IMMUTABLE_IMAGE_DIGEST_PATTERN = /@sha256:[0-9a-f]{64}$/;
-const PREFIX_DIRECTORY_CHANGE_PATTERN =
-  /(?:^|[\s;&|(`])(?:(?:builtin|command|exec|env)\s+(?:[^\s;&|(`]*\s+)*)?(?:cd|pushd|popd|source|eval|\.)(?:\s|$)/;
-const ENV_CHDIR_PATTERN = /(?:^|[\s;&|(`])env\s+(?:[^;&|(`]*?\s)?(?:-C|--chdir(?:=|\s|$))/;
+const DIRECTORY_CHANGE_COMMANDS = new Set(["cd", "pushd", "popd", "source", "eval", "."]);
+const DIR_WRAPPER_COMMANDS = new Set(["builtin", "command", "exec", "env"]);
+const SAFE_ENV_FLAGS = new Set(["-i", "--ignore-environment", "-0", "--null"]);
+const SAFE_ENV_VALUE_FLAGS = new Set(["-u", "--unset"]);
+const ENV_ASSIGNMENT_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const ANSI_C_ESCAPE_PATTERN = /\$'[^']*\\[xXuU0-7]/;
 const WORKFLOW_DIRECTORY_PREFIX = ".github/workflows/";
 
 const failNull = (problems: string[], message: string): null => (problems.push(message), null);
@@ -160,12 +163,55 @@ function parseActionPathVariable(
   return { matched: false };
 }
 
-function normalizeForDirectoryChangeScan(text: string): string {
-  return text
+function hasDisallowedDirectorySegment(segment: string): boolean {
+  const words = segment
     .replace(/\$\{?IFS\}?/g, " ")
-    .replaceAll("\\", "")
-    .replaceAll("'", "")
-    .replaceAll('"', "");
+    .split(/\s+/)
+    .filter(Boolean);
+  let index = 0;
+  while (index < words.length) {
+    const rawWord = words[index]!;
+    if (index === 0 && rawWord.includes("$'")) return true;
+    const word = rawWord.replaceAll("\\", "").replaceAll("'", "").replaceAll('"', "");
+    if (!word || ENV_ASSIGNMENT_PATTERN.test(word)) {
+      index += 1;
+      continue;
+    }
+    const base = path.posix.basename(word).toLowerCase();
+    if (DIRECTORY_CHANGE_COMMANDS.has(base)) return true;
+    if (!DIR_WRAPPER_COMMANDS.has(base)) return false;
+    index += 1;
+    if (base === "env") {
+      while (index < words.length) {
+        const flag = words[index]!.replaceAll("\\", "").replaceAll("'", "").replaceAll('"', "");
+        if (flag === "--") {
+          index += 1;
+          break;
+        }
+        if (ENV_ASSIGNMENT_PATTERN.test(flag) || SAFE_ENV_FLAGS.has(flag)) {
+          index += 1;
+          continue;
+        }
+        if (SAFE_ENV_VALUE_FLAGS.has(flag)) {
+          index += 2;
+          continue;
+        }
+        if (flag.startsWith("--unset=")) {
+          index += 1;
+          continue;
+        }
+        if (flag.startsWith("-")) return true;
+        break;
+      }
+    } else {
+      while (index < words.length && words[index]!.startsWith("-")) {
+        const flag = words[index]!;
+        index += 1;
+        if (flag === "--") break;
+      }
+    }
+  }
+  return false;
 }
 
 function hasDirectoryChangeBeforeActionPath(
@@ -176,13 +222,17 @@ function hasDirectoryChangeBeforeActionPath(
 ): boolean {
   const lastMarkerIndex = markedText.lastIndexOf(marker);
   if (lastMarkerIndex === -1) return false;
-  const normalizedPrefix = normalizeForDirectoryChangeScan(markedText.slice(0, lastMarkerIndex));
-  if (
-    PREFIX_DIRECTORY_CHANGE_PATTERN.test(normalizedPrefix) ||
-    ENV_CHDIR_PATTERN.test(normalizedPrefix)
-  ) {
+  const prefix = markedText.slice(0, lastMarkerIndex);
+  if (ANSI_C_ESCAPE_PATTERN.test(prefix)) {
     problems.push(`${label} must not reference github.action_path after changing directory`);
     return true;
+  }
+  const segments = prefix.split(/[;\n&|(`{]+/);
+  for (const segment of segments) {
+    if (hasDisallowedDirectorySegment(segment)) {
+      problems.push(`${label} must not reference github.action_path after changing directory`);
+      return true;
+    }
   }
   return false;
 }

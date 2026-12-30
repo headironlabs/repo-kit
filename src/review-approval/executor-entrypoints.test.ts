@@ -215,7 +215,9 @@ describe("executor-entrypoints command discovery and bypass resistance", () => {
       ]);
     });
   });
+});
 
+describe("executor-entrypoints bypass resistance", () => {
   it("catches normalized traversal, concrete test files, file URLs, inline eval, and dir changes", () => {
     withTempWorkspace((root) => {
       writeFile(root, "tools/evil.ts", "export const evil = 1;\n");
@@ -260,14 +262,68 @@ describe("executor-entrypoints command discovery and bypass resistance", () => {
       assert.match(checkCommand("node --require=data:text/javascript,1"), /module loader target/);
       assert.match(checkCommand("cd tools && node evil.ts"), /disallowed command "cd"/);
       assert.match(checkCommand("pushd tools && node evil.ts"), /disallowed command "pushd"/);
-      assert.match(
-        checkCommand("env -C tools node evil.ts"),
-        /disallowed directory change via env/,
-      );
+      assert.match(checkCommand("env -C tools node evil.ts"), /disallowed env flag "-C"/);
       assert.match(checkCommand("pnpm --dir apps/web run build"), /redirection flag/);
       assert.match(checkCommand("pnpm unknown-shorthand"), /unknown root package\.json script/);
       assert.match(checkCommand("pnpm run check:all"), /forbidden lifecycle hook "precheck:all"/);
       assert.match(checkCommand("./tools/evil.ts"), /tools\/evil\.ts/);
+      assert.match(checkCommand("env -S 'node -e 1' true"), /disallowed env flag "-S"/);
+      assert.match(checkCommand("env -iC tools node evil.ts"), /disallowed env flag "-iC"/);
+      assert.match(checkCommand("npm -w apps/web run build"), /redirection flag/);
+      assert.match(checkCommand("pnpm --filter-prod web run build"), /redirection flag/);
+      assert.match(checkCommand("pnpm -r run build"), /redirection flag/);
+      assert.match(checkCommand("pnpm dlx evil"), /disallowed package manager subcommand "dlx"/);
+      assert.match(checkCommand("pnpm exec node -e 1"), /inline script evaluation/);
+      assert.match(checkCommand("node -rdata:text/javascript,1"), /module loader target/);
+      assert.match(checkCommand("node --test-reporter=data:text/javascript,1"), /module loader/);
+      assert.match(checkCommand("node --use-openssl-ca tools/evil.ts"), /tools\/evil\.ts/);
+      assert.match(checkCommand("NODE_OPTIONS=--require=/tmp/x.js node"), /dangerous environment/);
+      assert.match(checkCommand("node<tools/evil.ts"), /stdin script evaluation/);
+      assert.match(checkCommand("echo 1 | (node)"), /disallowed pipeline into group or subshell/);
+      assert.match(checkCommand("time node -e 1"), /disallowed command "time"/);
+      assert.match(checkCommand("timeout 5 node -e 1"), /disallowed command "timeout"/);
+      assert.match(checkCommand("echo data:text/javascript,1"), /disallowed URL scheme/);
+    });
+  });
+
+  it("expands workspace frozen scripts against workspace scripts instead of root scripts", () => {
+    withTempWorkspace((root) => {
+      writeFile(root, "scripts/root.ts", "export const root = true;\n");
+      writeFile(root, "apps/web/scripts/local.ts", "export const local = true;\n");
+      writeRootManifest(root, {
+        "check:all": "node scripts/root.ts",
+        "check:helper": "node scripts/root.ts",
+      });
+      writeFile(
+        root,
+        "apps/web/package.json",
+        JSON.stringify({
+          name: "web",
+          scripts: {
+            "check:all": "node --run=check:helper",
+            "check:helper": "node scripts/local.ts",
+          },
+        }),
+      );
+      const problems: string[] = [];
+      const result = validateManifestsAndCollectEntrypoints(
+        root,
+        {
+          mode: "directory-lock",
+          exactFiles: ["repo-kit.config.ts"],
+          prefixes: ["scripts/", "apps/web/scripts/"],
+          allowedBareImports: [],
+          frozenPackageJsonScripts: ["check:all"],
+          frozenWorkspaceManifests: ["apps/web/package.json"],
+        },
+        [{ label: "ci", workingDirectory: root, command: "node --run=check:all" }],
+        problems,
+      );
+      assert.deepEqual(problems, []);
+      assert.deepEqual(result.classifiedEntrypoints, [
+        "apps/web/scripts/local.ts",
+        "scripts/root.ts",
+      ]);
     });
   });
 });
