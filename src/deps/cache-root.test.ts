@@ -15,8 +15,10 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import {
   TOOLS_CACHE_ROOT_ENV,
+  WORKSPACE_ROOT_ENV,
   resolveMainWorktreeToolsRoot,
   resolveToolsCacheRoot,
+  resolveWorkspaceRoot,
   tryCopyVerifiedMainWorktreeBinary,
 } from "./cache-root.ts";
 import { MANAGED_TOOLS, type ManagedToolSpec } from "./catalog.ts";
@@ -52,6 +54,43 @@ test("resolveToolsCacheRoot respects explicit option, environment variable, and 
         environment: { [TOOLS_CACHE_ROOT_ENV]: shared },
       }),
       resolve(shared),
+    );
+    assert.equal(
+      resolveWorkspaceRoot(undefined, { [WORKSPACE_ROOT_ENV]: workspace }),
+      resolve(workspace),
+    );
+    assert.equal(
+      resolveToolsCacheRoot({
+        environment: { [WORKSPACE_ROOT_ENV]: workspace },
+      }),
+      join(resolve(workspace), ".cache", "repo-kit-tools"),
+    );
+    assert.equal(
+      resolveToolsCacheRoot({
+        environment: {
+          [WORKSPACE_ROOT_ENV]: workspace,
+          [TOOLS_CACHE_ROOT_ENV]: ".shared-tools",
+        },
+      }),
+      join(resolve(workspace), ".shared-tools"),
+    );
+    assert.throws(
+      () =>
+        resolveToolsCacheRoot({
+          environment: {
+            [WORKSPACE_ROOT_ENV]: workspace,
+            [TOOLS_CACHE_ROOT_ENV]: join("node_modules", "tools"),
+          },
+        }),
+      /node_modules\//,
+    );
+    assert.throws(
+      () => resolveWorkspaceRoot(`${workspace}\0bad`, {}),
+      /workspaceRoot must not contain NUL bytes/,
+    );
+    assert.throws(
+      () => resolveWorkspaceRoot(undefined, { [WORKSPACE_ROOT_ENV]: `${workspace}\0bad` }),
+      /REPO_KIT_WORKSPACE_ROOT must not contain NUL bytes/,
     );
     assert.equal(
       resolveToolsCacheRoot({

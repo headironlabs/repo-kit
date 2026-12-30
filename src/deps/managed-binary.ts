@@ -6,6 +6,7 @@ import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   resolveToolsCacheRoot,
+  resolveWorkspaceRoot,
   tryCopyVerifiedBinaryFromRoot,
   tryCopyVerifiedMainWorktreeBinary,
 } from "./cache-root.ts";
@@ -60,8 +61,7 @@ export function packageRoot(): string {
 }
 
 export function defaultWorkspaceRoot(explicit?: string): string {
-  const raw = explicit ?? process.env.REPO_KIT_WORKSPACE_ROOT;
-  return raw && raw.trim().length > 0 ? resolve(raw.trim()) : process.cwd();
+  return resolveWorkspaceRoot(explicit, process.env);
 }
 
 export function defaultInstallDir(

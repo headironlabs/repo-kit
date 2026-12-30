@@ -13,6 +13,7 @@ import {
 import { assertRegularDirectory, pathEntryExists } from "./install-lock.ts";
 
 export const TOOLS_CACHE_ROOT_ENV = "REPO_KIT_TOOLS_CACHE_ROOT";
+export const WORKSPACE_ROOT_ENV = "REPO_KIT_WORKSPACE_ROOT";
 
 const AMBIENT_GIT_VARIABLES = [
   "GIT_DIR",
@@ -42,10 +43,27 @@ function normalizeCacheRootInput(raw: string, label: string, workspaceRoot: stri
   return isAbsolute(trimmed) ? resolve(trimmed) : resolve(workspaceRoot, trimmed);
 }
 
+export function resolveWorkspaceRoot(
+  explicit?: string,
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  if (explicit !== undefined && explicit.includes("\0")) {
+    throw new Error("workspaceRoot must not contain NUL bytes");
+  }
+  const hasExplicit = explicit !== undefined && explicit.trim().length > 0;
+  const raw = hasExplicit ? explicit : environment[WORKSPACE_ROOT_ENV];
+  if (raw === undefined || raw.trim().length === 0) {
+    return process.cwd();
+  }
+  if (!hasExplicit && raw.includes("\0")) {
+    throw new Error(`${WORKSPACE_ROOT_ENV} must not contain NUL bytes`);
+  }
+  return resolve(raw.trim());
+}
+
 export function resolveToolsCacheRoot(options: ResolveToolsCacheRootOptions = {}): string {
-  const workspaceRoot =
-    options.workspaceRoot !== undefined ? resolve(options.workspaceRoot) : process.cwd();
   const environment = options.environment ?? process.env;
+  const workspaceRoot = resolveWorkspaceRoot(options.workspaceRoot, environment);
   let resolvedCacheRoot: string;
   if (options.cacheRoot !== undefined) {
     resolvedCacheRoot = normalizeCacheRootInput(options.cacheRoot, "cacheRoot", workspaceRoot);
