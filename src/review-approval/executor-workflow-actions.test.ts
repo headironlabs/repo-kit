@@ -255,6 +255,9 @@ describe("GitHub Actions expression folding", () => {
         'env -iC /tmp node "${{ github.action_path }}/step.ts"',
         'env -S "cd /tmp" node "${{ github.action_path }}/step.ts"',
         "c$'\\x64' /tmp && node \"${{ github.action_path }}/step.ts\"",
+        'command -v cd && cd tools && node "${{ github.action_path }}/step.ts"',
+        'command "-p" cd tools && node "${{ github.action_path }}/step.ts"',
+        'cd tools && node "${{ github.action_path }}/step.ts" # note',
       ]) {
         const problems: string[] = [];
         assert.equal(foldGitHubExpressions(command, "Step", problems, options), null, command);
@@ -266,11 +269,18 @@ describe("GitHub Actions expression folding", () => {
         'MESSAGE="please cd tools" node "${{ github.action_path }}/step.ts"',
         '# note; cd tools\nnode "${{ github.action_path }}/step.ts"',
         'node "${{ github.action_path }}/step.ts" && cd tools',
+        'command -v cd; node "${{ github.action_path }}/step.ts"',
+        'command -pv cd; node "${{ github.action_path }}/step.ts"',
+        'command -V cd; node "${{ github.action_path }}/step.ts"',
+        'echo "# ok" && node "${{ github.action_path }}/step.ts"',
+        'node "${{ github.action_path }}/step.ts" && cd tools # ${{ github.action_path }}',
+        "cd tools && node x # ${{ github.action_path }}",
       ]) {
         const trailingCdProblems: string[] = [];
         assert.equal(
           foldGitHubExpressions(command, "Step", trailingCdProblems, options),
-          command.replace("${{ github.action_path }}", "./.github/actions/verify"),
+          command.replaceAll("${{ github.action_path }}", "./.github/actions/verify"),
+          command,
         );
         assert.deepEqual(trailingCdProblems, []);
       }

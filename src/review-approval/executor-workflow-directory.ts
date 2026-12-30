@@ -104,10 +104,14 @@ function hasDisallowedDirectorySegment(segment: string): boolean {
         }
       }
     } else {
-      while (index < words.length && words[index]!.startsWith("-")) {
-        const flag = words[index]!;
+      while (index < words.length) {
+        const flag = words[index]!.replaceAll("\\", "").replaceAll("'", "").replaceAll('"', "");
+        if (!flag.startsWith("-")) break;
         index += 1;
         if (flag === "--") break;
+        if (base === "command" && /^-[A-Za-z]*[vV][A-Za-z]*$/.test(flag)) {
+          return false;
+        }
       }
     }
   }
@@ -165,13 +169,48 @@ function splitDirectoryCheckSegments(prefix: string): string[] {
   return segments;
 }
 
+function findLastNonCommentMarkerIndex(markedText: string, marker: string): number {
+  let lastIndex = -1;
+  const state: { quoteMode: QuoteMode; escaped: boolean; inComment: boolean } = {
+    quoteMode: "none",
+    escaped: false,
+    inComment: false,
+  };
+  for (let i = 0; i < markedText.length; i += 1) {
+    const ch = markedText[i]!;
+    if (state.inComment) {
+      if (ch === "\n") state.inComment = false;
+      continue;
+    }
+    if (!state.escaped && state.quoteMode === "none" && ch === "#") {
+      const prev = markedText[i - 1];
+      if (prev === undefined || /[\s;&|()]/.test(prev)) {
+        state.inComment = true;
+        continue;
+      }
+    }
+    if (markedText.startsWith(marker, i)) {
+      lastIndex = i;
+      i += marker.length - 1;
+      continue;
+    }
+    if (!state.escaped && state.quoteMode === "none" && ch === "$" && markedText[i + 1] === "'") {
+      state.quoteMode = "ansiSingle";
+      i += 1;
+      continue;
+    }
+    advanceQuoteState(markedText, i, state);
+  }
+  return lastIndex;
+}
+
 export function hasDirectoryChangeBeforeActionPath(
   markedText: string,
   marker: string,
   label: string,
   problems: string[],
 ): boolean {
-  const lastMarkerIndex = markedText.lastIndexOf(marker);
+  const lastMarkerIndex = findLastNonCommentMarkerIndex(markedText, marker);
   if (lastMarkerIndex === -1) return false;
   const prefix = markedText.slice(0, lastMarkerIndex);
   if (ANSI_C_ESCAPE_PATTERN.test(prefix)) {
