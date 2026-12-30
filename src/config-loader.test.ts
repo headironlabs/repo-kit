@@ -404,6 +404,32 @@ describe("runGuardrailsCli policy declarations and entrypoint", () => {
       true,
     ));
 
+  it("applies excludePaths to CLI forbiddenRepoTerms scanning", () =>
+    withTempDirectory(
+      "repo-kit-cli-exclude-terms-",
+      async (root) => {
+        mkdirSync(join(root, "fixture"), { recursive: true });
+        writeFileSync(
+          join(root, "repo-kit.config.ts"),
+          validConfigSource(
+            'excludePaths: ["fixture"], naming: { forbiddenRepoTerms: ["disallowed-term"] }',
+          ),
+          "utf8",
+        );
+        writeFileSync(
+          join(root, "fixture/sample.ts"),
+          'export const note = "disallowed-term";\n',
+          "utf8",
+        );
+        execFileSync("git", ["add", "."], { cwd: root });
+
+        const cleanCapture = createMemoryIo();
+        assert.equal(await runGuardrailsCli(["--workspace-root", root], cleanCapture.io), 0);
+        assert.match(cleanCapture.stdout.join(""), /0 violations/);
+      },
+      true,
+    ));
+
   it("executes when invoked directly through a symlinked entrypoint", () =>
     withTempDirectory("repo-kit-cli-symlink-", async (root) => {
       if (process.platform === "win32") return;

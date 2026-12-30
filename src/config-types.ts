@@ -71,6 +71,8 @@ export interface GuardrailOpenApiConfig {
 
 export interface GuardrailsConfig {
   readonly limits: GuardrailLimitsConfig;
+  readonly scanRoots?: readonly string[];
+  readonly excludePaths?: readonly string[];
   readonly binaryAssetPaths?: readonly string[];
   readonly naming?: GuardrailNamingConfig;
   readonly rust?: GuardrailRustConfig;

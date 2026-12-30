@@ -317,3 +317,48 @@ test("runCoreGuardrails enforces NUL/UTF-8 checks and rejects source paths in bi
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("runCoreGuardrails applies scanRoots to code checks and excludePaths uniformly", () => {
+  const root = initTempGitRepo("repo-kit-scope-");
+  try {
+    mkdirSync(join(root, "src"), { recursive: true });
+    mkdirSync(join(root, "fixture"), { recursive: true });
+    mkdirSync(join(root, "migrations"), { recursive: true });
+    writeFileSync(join(root, "src/big.ts"), "export const value = 1;\n".repeat(12), "utf8");
+    writeFileSync(join(root, "src/lib.rs"), "pub fn ready() -> bool { true }\n", "utf8");
+    writeFileSync(join(root, "clippy.toml"), "too-many-lines-threshold = 150\n", "utf8");
+    writeFileSync(join(root, "fixture/big.ts"), "export const value = 1;\n".repeat(12), "utf8");
+    writeFileSync(join(root, "fixture/binary.dat"), Buffer.from([0x01, 0x00, 0x02]));
+    writeFileSync(
+      join(root, "migrations/init.sql"),
+      "CREATE TABLE public.items (id integer);\n",
+      "utf8",
+    );
+    execFileSync("git", ["add", "."], { cwd: root });
+
+    const config = defineRepoKitConfig({
+      identity: {
+        repository: "acme/ledger",
+        repositoryId: 1,
+        organizationId: 2,
+        operatorActorIds: [3],
+      },
+      guardrails: {
+        limits: { mode: "zero-debt", maxFileLines: 5 },
+        scanRoots: ["src"],
+        excludePaths: ["fixture"],
+        sql: { allowedSchemas: ["ledger"], runtimeGrantees: [] },
+      },
+    });
+    const violations = runCoreGuardrails({ repoRoot: root, config });
+    assert.deepEqual(
+      violations.map((item) => [item.file, item.rule]),
+      [
+        ["migrations/init.sql", "sql-schema"],
+        ["src/big.ts", "file-size-limit"],
+      ],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
