@@ -23,9 +23,19 @@ import {
   writeApprovalIntentFile,
   type ApprovalIntentReceipt,
 } from "./approval-intent.ts";
+import {
+  approvalReview,
+  createInitialState,
+  createMockFetch,
+  createRunnerConfig,
+  HEAD_SHA,
+  OTHER_SHA,
+  PRIVATE_KEY_PEM,
+  READ_TOKEN,
+} from "./workflow-runner-fixture.test.ts";
+import { runReviewApprovalWorkflow } from "./workflow-runner.ts";
 
-const SAMPLE_SHA = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
-const OTHER_SHA = "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5";
+const SAMPLE_SHA = HEAD_SHA;
 
 function createReceipt(overrides: Partial<ApprovalIntentReceipt> = {}): ApprovalIntentReceipt {
   return {
@@ -244,5 +254,37 @@ describe("approval-intent regular-file I/O", () => {
         ),
       /missing GitHub App configuration/,
     );
+  });
+
+  it("aborts invalidation without dismissing when PR head advances during reviews fetch", async () => {
+    const config = createRunnerConfig();
+    const state = createInitialState();
+    state.reviews = [approvalReview(501, OTHER_SHA, "2026-01-01T00:08:00Z")];
+    let pullCalls = 0;
+    const inner = createMockFetch(state);
+    const racingFetch: typeof fetch = async (input, init) => {
+      if (String(input).endsWith("/pulls/7")) {
+        pullCalls += 1;
+        if (pullCalls >= 2) state.headSha = OTHER_SHA;
+      }
+      return inner(input, init);
+    };
+    await assert.rejects(
+      () =>
+        runReviewApprovalWorkflow({
+          config,
+          mode: "invalidate",
+          pullRequestNumber: 7,
+          actorId: 42,
+          readToken: READ_TOKEN,
+          clientId: "Iv1.sample",
+          privateKey: PRIVATE_KEY_PEM,
+          environment: {},
+          fetchImplementation: racingFetch,
+        }),
+      /changed during invalidation/,
+    );
+    assert.deepEqual(state.dismissedIds, []);
+    assert.equal(state.mintCount, 0);
   });
 });

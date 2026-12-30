@@ -252,23 +252,40 @@ async function executeInvalidateWorkflow(
   ]);
   const stale = findStaleBotApprovals(reviews, botLogin, pullRequest.headSha, latestBaseChangeAt);
   if (stale.length === 0) return { ...baseResult, dismissedReviewIds: [] };
+  const assertHeadStable = async (requestOptions: GitHubRequestOptions): Promise<void> => {
+    const live = await fetchPullRequestState(
+      repository,
+      pullRequestNumber,
+      requestOptions,
+      options.config.identity,
+    );
+    if (live.headSha !== pullRequest.headSha || live.baseRef !== pullRequest.baseRef) {
+      throw new Error(
+        `PR #${pullRequestNumber} changed during invalidation (expected ${pullRequest.headSha} on ${pullRequest.baseRef}, found ${live.headSha} on ${live.baseRef})`,
+      );
+    }
+  };
+  await assertHeadStable(readOptions);
   const displayName = deriveAppDisplayName(options.config);
   const correlationTag = correlationId ? ` [${correlationId}]` : "";
   const dismissedReviewIds = await withInstallationToken(
     installationContext(options, environment, readOptions.token),
     "invalidation workflow failed",
-    async (writeOptions, secrets) => ({
-      value: await dismissStaleBotReviews(
-        repository,
-        pullRequestNumber,
-        pullRequest.headSha,
-        displayName,
-        correlationTag,
-        stale,
-        writeOptions,
-        secrets,
-      ),
-    }),
+    async (writeOptions, secrets) => {
+      await assertHeadStable(writeOptions);
+      return {
+        value: await dismissStaleBotReviews(
+          repository,
+          pullRequestNumber,
+          pullRequest.headSha,
+          displayName,
+          correlationTag,
+          stale,
+          writeOptions,
+          secrets,
+        ),
+      };
+    },
   );
   return { ...baseResult, dismissedReviewIds };
 }
