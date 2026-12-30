@@ -1,5 +1,16 @@
 export * from "./app-jwt.ts";
 export {
+  assertApprovalIntentMatches,
+  parseApprovalIntent,
+  parseStrictIsoTimestamp,
+  readApprovalIntentFile,
+  serializeApprovalIntent,
+  validateApprovalIntentReceipt,
+  writeApprovalIntentFile,
+  type ApprovalIntentExpected,
+  type ApprovalIntentReceipt,
+} from "./approval-intent.ts";
+export {
   GITHUB_ACTIONS_APP_ID,
   evaluateRequiredChecks,
   type CheckRunSummary,
