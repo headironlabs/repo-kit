@@ -86,7 +86,7 @@ export function splitCommandSegments(
       hasWord = true;
       continue;
     }
-    if (ch === "#" && !hasWord && words.length === 0) {
+    if (ch === "#" && !hasWord) {
       inComment = true;
       continue;
     }

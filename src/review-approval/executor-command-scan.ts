@@ -6,6 +6,7 @@ import { isDangerousWorkflowEnvironmentKey } from "./executor-environment.ts";
 export interface CommandEntrypointContext {
   readonly canonicalRoot: string;
   readonly rootScripts: Readonly<Record<string, string>>;
+  readonly frozenScriptNames?: ReadonlySet<string>;
   readonly scriptWorkingDirectory?: string;
   readonly visitedScripts: Set<string>;
   readonly discovered: Set<string>;
@@ -16,27 +17,11 @@ const SCRIPT_TOKEN_PATTERN =
   /^[A-Za-z0-9_.*@+-]+(?:\/[A-Za-z0-9_.*@+-]+)*\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|sh)$/i;
 const TEST_OR_SPEC_PATTERN = /\.(?:test|spec)\.[^/]+$/i;
 const ENV_ASSIGNMENT_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const DISALLOWED_LEADING_COMMANDS = new Set([
-  "cd",
-  "pushd",
-  "popd",
-  "source",
-  "eval",
-  ".",
-  "{",
-  "}",
-  "!",
-  "then",
-  "do",
-  "else",
-  "elif",
-  "time",
-  "nice",
-  "nohup",
-  "timeout",
-  "stdbuf",
-  "setsid",
-]);
+const DISALLOWED_LEADING_COMMANDS = new Set(
+  "cd,pushd,popd,source,eval,.,{,},!,then,do,else,elif,time,nice,nohup,timeout,stdbuf,setsid".split(
+    ",",
+  ),
+);
 const WRAPPER_COMMANDS = new Set(["builtin", "command", "exec", "env"]);
 const SAFE_ENV_BOOLEAN_FLAGS = new Set(["-i", "--ignore-environment", "-0", "--null"]);
 const SAFE_ENV_VALUE_FLAGS = new Set(["-u", "--unset"]);
@@ -114,6 +99,7 @@ const PM_KNOWN_SUBCOMMANDS = new Set([
   "ci",
   "help",
 ]);
+const EXPORT_DECLARATION_COMMANDS = new Set(["export", "declare", "typeset", "readonly"]);
 const SYSTEM_BIN_PREFIXES = ["/usr/bin/", "/usr/local/bin/", "/bin/", "/opt/homebrew/bin/"];
 
 function recordDiscoveredToken(
@@ -176,6 +162,13 @@ function expandPackageScript(
   if (body === undefined) {
     context.problems.push(`${label} references unknown root package.json script "${scriptName}"`);
     return;
+  }
+  if (
+    !context.scriptWorkingDirectory &&
+    context.frozenScriptNames !== undefined &&
+    !context.frozenScriptNames.has(scriptName)
+  ) {
+    context.problems.push(`${label} delegates to non-frozen package.json script "${scriptName}"`);
   }
   for (const hookPrefix of ["pre", "post"] as const) {
     const hookName = `${hookPrefix}${scriptName}`;
@@ -460,6 +453,10 @@ function inspectCommandWords(
     inspectShellInvocation(args, segment, label, workingDirectory, context);
   } else if (PACKAGE_MANAGERS.has(cmdBase)) {
     inspectPackageManagerInvocation(cmdBase, args, segment, label, workingDirectory, context);
+  } else if (EXPORT_DECLARATION_COMMANDS.has(cmdBase)) {
+    for (const arg of args) {
+      if (ENV_ASSIGNMENT_PATTERN.test(arg)) checkInlineEnvAssignment(arg, label, context.problems);
+    }
   } else if (cmd.includes("/") && !SYSTEM_BIN_PREFIXES.some((prefix) => cmd.startsWith(prefix))) {
     recordDiscoveredToken(cmd, label, workingDirectory, context);
   }

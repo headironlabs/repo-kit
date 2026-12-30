@@ -53,7 +53,7 @@ describe("executor-entrypoints two-tier classification and policy matching", () 
         exactFiles: ["package.json", "scripts/core.ts"],
         prefixes: [],
         allowedBareImports: [],
-        frozenPackageJsonScripts: ["check:all"],
+        frozenPackageJsonScripts: ["check:core", "check:docs", "check:all"],
         entrypointPolicy: {
           "scripts/core.ts": { kind: "frozen-executor" },
           "tools/lint-doc.ts": {
@@ -184,7 +184,13 @@ describe("executor-entrypoints command discovery and bypass resistance", () => {
         exactFiles: ["package.json"],
         prefixes: ["scripts/"],
         allowedBareImports: [],
-        frozenPackageJsonScripts: [],
+        frozenPackageJsonScripts: [
+          "check:alpha",
+          "check.beta",
+          "check:gamma",
+          "check:delta",
+          "test",
+        ],
       };
       const problems: string[] = [];
       const result = validateManifestsAndCollectEntrypoints(
@@ -283,6 +289,20 @@ describe("executor-entrypoints bypass resistance", () => {
       assert.match(checkCommand("time node -e 1"), /disallowed command "time"/);
       assert.match(checkCommand("timeout 5 node -e 1"), /disallowed command "timeout"/);
       assert.match(checkCommand("echo data:text/javascript,1"), /disallowed URL scheme/);
+      assert.match(
+        checkCommand("export NODE_OPTIONS=--require=/tmp/x.js"),
+        /dangerous environment/,
+      );
+      assert.match(checkCommand("export PATH=/tmp/bin:$PATH"), /dangerous environment/);
+      assert.match(checkCommand("node scripts/a.ts # Don't skip this check"), /scripts\/a\.ts/);
+      assert.doesNotMatch(
+        checkCommand("node scripts/a.ts # Don't skip this check"),
+        /unclosed quote/,
+      );
+      assert.match(
+        checkCommand("node --run=check:all"),
+        /delegates to non-frozen package\.json script "check:all"/,
+      );
     });
   });
 

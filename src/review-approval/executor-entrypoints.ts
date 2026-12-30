@@ -207,6 +207,7 @@ export function validateManifestsAndCollectEntrypoints(
   const context: CommandEntrypointContext = {
     canonicalRoot,
     rootScripts,
+    frozenScriptNames: new Set(config.frozenPackageJsonScripts),
     visitedScripts: new Set<string>(),
     discovered: new Set<string>(),
     problems,
