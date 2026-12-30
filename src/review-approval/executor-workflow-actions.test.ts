@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { ExecutorFreezeConfig } from "../config.ts";
-import { parseStrictYamlObject } from "./executor-markdownlint-config.ts";
+import { parseStrictYamlObject } from "./executor-yaml.ts";
 import {
   checkEnvironmentMapping,
   foldGitHubExpressions,
@@ -244,6 +244,17 @@ describe("GitHub Actions expression folding", () => {
         'cd tools && node "${{ github.action_path }}/step.ts"',
         'pushd tools && node "$GITHUB_ACTION_PATH/step.ts"',
         'builtin cd tools; node "${{ github.action_path }}/step.ts"',
+        'env -C /tmp node "${{ github.action_path }}/step.ts"',
+        'env --chdir=/tmp node "${{ github.action_path }}/step.ts"',
+        '\\cd /tmp && node "${{ github.action_path }}/step.ts"',
+        "c'd' /tmp && node \"${{ github.action_path }}/step.ts\"",
+        '"cd" /tmp && node "${{ github.action_path }}/step.ts"',
+        'c""d /tmp && node "${{ github.action_path }}/step.ts"',
+        'eval "cd /tmp" && node "${{ github.action_path }}/step.ts"',
+        'cd$IFS/tmp && node "${{ github.action_path }}/step.ts"',
+        'env -iC /tmp node "${{ github.action_path }}/step.ts"',
+        'env -S "cd /tmp" node "${{ github.action_path }}/step.ts"',
+        "c$'\\x64' /tmp && node \"${{ github.action_path }}/step.ts\"",
       ]) {
         const problems: string[] = [];
         assert.equal(foldGitHubExpressions(command, "Step", problems, options), null, command);

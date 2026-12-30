@@ -32,9 +32,6 @@ export function parseStrictYamlObject(
   if (document.errors.length > 0) {
     return `${label} is not valid YAML: ${document.errors[0]!.message}`;
   }
-  if (document.warnings.length > 0) {
-    return `${label} produced YAML warning: ${document.warnings[0]!.message}`;
-  }
   if (!document.contents) return `${label} must be a YAML object`;
   const stack: Array<{ readonly node: unknown; readonly depth: number }> = [
     { node: document.contents, depth: 0 },
@@ -69,6 +66,9 @@ export function parseStrictYamlObject(
     } else if (isSeq(node)) {
       for (const item of node.items) stack.push({ node: item, depth: depth + 1 });
     }
+  }
+  if (document.warnings.length > 0) {
+    return `${label} produced YAML warning: ${document.warnings[0]!.message}`;
   }
   const parsed = document.toJS({ maxAliasCount: 0 });
   return isPlainRecord(parsed) ? parsed : `${label} must be a YAML object`;

@@ -1,10 +1,8 @@
 import { readdirSync, realpathSync } from "node:fs";
 import type { ExecutorFreezeConfig } from "../config.ts";
 import { validateShellCommand } from "./executor-commands.ts";
-import { DANGEROUS_WORKFLOW_ENV_KEYS } from "./executor-environment.ts";
+import { checkContainerOptions, DANGEROUS_WORKFLOW_ENV_KEYS } from "./executor-environment.ts";
 import { checkManifestFile } from "./executor-manifest.ts";
-import { isPlainRecord, parseStrictYamlObject } from "./executor-markdownlint-config.ts";
-import { tokenizeShellEvents } from "./executor-shell.ts";
 import {
   checkTransitiveClosure,
   collectFrozenClosureRoots,
@@ -34,78 +32,12 @@ import {
   isConfiguredNonPullRequestWorkflow,
   validateConfiguredWorkflowInventory,
 } from "./executor-workflow-secrets.ts";
+import { isPlainRecord, parseStrictYamlObject } from "./executor-yaml.ts";
 
 export { DANGEROUS_WORKFLOW_ENV_KEYS, parseStrictYamlObject, type WorkflowScanState };
 
 const WORKFLOW_FILE_PATTERN = /\.ya?ml$/i;
 const ALLOWED_WORKFLOW_SHELLS = new Set(["bash", "sh"]);
-const ALLOWED_CONTAINER_VALUE_FLAGS = new Set([
-  "--cpus",
-  "--memory",
-  "--memory-swap",
-  "--memory-reservation",
-  "--shm-size",
-  "--pids-limit",
-  "--ulimit",
-  "--label",
-]);
-const ALLOWED_CONTAINER_BOOLEAN_FLAGS = new Set(["--read-only"]);
-
-function checkContainerOptions(rawOptions: unknown, label: string, problems: string[]): void {
-  if (rawOptions === undefined) return;
-  if (typeof rawOptions !== "string") {
-    problems.push(`${label} options must be a string`);
-    return;
-  }
-  if (rawOptions.includes("${{")) {
-    problems.push(`${label} options must not contain dynamic GitHub Actions expressions`);
-    return;
-  }
-  if (!rawOptions.trim()) return;
-  let segmentCount = 0;
-  for (const event of tokenizeShellEvents(rawOptions)) {
-    if (event.kind === "syntaxError") {
-      problems.push(`${label} options contain invalid syntax: ${event.message}`);
-      return;
-    }
-    if (event.kind !== "segment") {
-      problems.push(`${label} options must not contain shell operators or subshells`);
-      return;
-    }
-    segmentCount += 1;
-    if (segmentCount > 1) {
-      problems.push(`${label} options must not contain multiple shell commands`);
-      return;
-    }
-    for (let index = 0; index < event.tokens.length; index += 1) {
-      const token = event.tokens[index]!;
-      if (token.hadDynamicExpansion) {
-        problems.push(`${label} options must not contain dynamic shell expansions`);
-        return;
-      }
-      if (ALLOWED_CONTAINER_BOOLEAN_FLAGS.has(token.value)) continue;
-      const equalIndex = token.value.indexOf("=");
-      if (equalIndex !== -1) {
-        const flagName = token.value.slice(0, equalIndex);
-        const flagValue = token.value.slice(equalIndex + 1);
-        if (!ALLOWED_CONTAINER_VALUE_FLAGS.has(flagName) || !flagValue) {
-          problems.push(`${label} options contain disallowed flag or argument "${token.value}"`);
-        }
-        continue;
-      }
-      if (!ALLOWED_CONTAINER_VALUE_FLAGS.has(token.value)) {
-        problems.push(`${label} options contain disallowed flag or argument "${token.value}"`);
-        continue;
-      }
-      const nextToken = event.tokens[index + 1];
-      if (!nextToken || nextToken.hadDynamicExpansion || nextToken.value.startsWith("-")) {
-        problems.push(`${label} options flag "${token.value}" requires a static non-flag value`);
-        return;
-      }
-      index += 1;
-    }
-  }
-}
 
 function checkContainerSpecification(
   rawContainer: unknown,

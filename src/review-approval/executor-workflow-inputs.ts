@@ -1,4 +1,4 @@
-import { isPlainRecord } from "./executor-markdownlint-config.ts";
+import { isPlainRecord } from "./executor-yaml.ts";
 import { findBalancedExpressionEnd } from "./executor-workflow-expressions.ts";
 
 const CODE_EVALUATING_INPUT_KEYS = new Set([
