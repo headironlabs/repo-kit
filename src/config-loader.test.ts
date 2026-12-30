@@ -178,7 +178,9 @@ describe("runGuardrailsCli", () => {
       ["--unknown"],
       ["--config"],
       ["--workspace-root", "--write-baseline"],
+      ["--workspace-root", "--init-baseline"],
       ["--write-baseline", "--write-baseline"],
+      ["--init-baseline", "--init-baseline"],
       ["unexpected-positional"],
     ];
     for (const argumentList of badArgumentSets) {
@@ -186,6 +188,20 @@ describe("runGuardrailsCli", () => {
       assert.equal(await runGuardrailsCli(argumentList, captured.io), 2);
       assert.equal(captured.stdout.length, 0);
       assert.ok(captured.stderr.join("").trim().length > 0);
+      assert.doesNotMatch(captured.stderr.join(""), /\n\s+at /);
+    }
+  });
+
+  it("exits 2 when combining --init-baseline and --write-baseline", async () => {
+    for (const argumentList of [
+      ["--init-baseline", "--write-baseline"],
+      ["--write-baseline", "--init-baseline"],
+    ]) {
+      const captured = createMemoryIo();
+      assert.equal(await runGuardrailsCli(argumentList, captured.io), 2);
+      assert.equal(captured.stdout.length, 0);
+      assert.match(captured.stderr.join(""), /Cannot combine --init-baseline and --write-baseline/);
+      assert.doesNotMatch(captured.stderr.join(""), /\n\s+at /);
     }
   });
 
@@ -203,6 +219,37 @@ describe("runGuardrailsCli", () => {
         assert.equal(captured.stdout.length, 0);
         assert.match(captured.stderr.join(""), /plain RepoKitConfig/);
         assert.doesNotMatch(captured.stderr.join(""), /\n\s+at /);
+      },
+      true,
+    ));
+
+  it("passes --init-baseline through to create a missing ratchet baseline", () =>
+    withTempDirectory(
+      "repo-kit-cli-init-baseline-",
+      async (root) => {
+        const configContent = validConfigSource().replace(
+          'limits: { mode: "zero-debt" },',
+          'limits: { mode: "ratchet", maxFileLines: 5, fileSizeBaselinePath: "baseline.json" },',
+        );
+        writeFileSync(join(root, "repo-kit.config.ts"), configContent, "utf8");
+        writeFileSync(
+          join(root, "sample.ts"),
+          "export const first = 1;\nexport const second = 2;\nexport const third = 3;\nexport const fourth = 4;\nexport const fifth = 5;\nexport const sixth = 6;\n",
+          "utf8",
+        );
+        execFileSync("git", ["add", "."], { cwd: root });
+        const captured = createMemoryIo();
+        assert.equal(
+          await runGuardrailsCli(["--workspace-root", root, "--init-baseline"], captured.io),
+          0,
+        );
+        assert.match(captured.stdout.join(""), /0 violations/);
+        assert.equal(captured.stderr.length, 0);
+        const created = JSON.parse(readFileSync(join(root, "baseline.json"), "utf8")) as {
+          baseline: Record<string, number>;
+          exempt: Record<string, unknown>;
+        };
+        assert.deepEqual(created, { baseline: { "sample.ts": 6 }, exempt: {} });
       },
       true,
     ));

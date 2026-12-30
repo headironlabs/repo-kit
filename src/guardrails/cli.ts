@@ -18,6 +18,7 @@ interface ParsedCliArguments {
   readonly workspaceRoot: string;
   readonly configPath: string;
   readonly writeBaseline: boolean;
+  readonly initBaseline: boolean;
 }
 
 const DEFAULT_CLI_IO: CliIo = {
@@ -46,6 +47,7 @@ function parseCliArguments(argumentsList: readonly string[]): ParsedCliArguments
   let workspaceRoot = process.cwd();
   let configPath = "repo-kit.config.ts";
   let writeBaseline = false;
+  let initBaseline = false;
   const seenFlags = new Set<string>();
   for (let index = 0; index < argumentsList.length; index += 1) {
     const token = argumentsList[index];
@@ -60,11 +62,18 @@ function parseCliArguments(argumentsList: readonly string[]): ParsedCliArguments
       if (seenFlags.has(token)) throw new Error("Duplicate flag: --write-baseline");
       seenFlags.add(token);
       writeBaseline = true;
+    } else if (token === "--init-baseline") {
+      if (seenFlags.has(token)) throw new Error("Duplicate flag: --init-baseline");
+      seenFlags.add(token);
+      initBaseline = true;
     } else {
       throw new Error(`Unknown or unexpected argument: ${String(token)}`);
     }
   }
-  return { workspaceRoot, configPath, writeBaseline };
+  if (initBaseline && writeBaseline) {
+    throw new Error("Cannot combine --init-baseline and --write-baseline.");
+  }
+  return { workspaceRoot, configPath, writeBaseline, initBaseline };
 }
 
 function unwrapExpression(expression: ts.Expression): ts.Expression {
@@ -217,6 +226,7 @@ export async function runGuardrailsCli(
     const violations = evaluateCoreGuardrails(files, scanConfig, {
       repoRoot: files.repoRoot,
       writeBaseline: parsed.writeBaseline,
+      initBaseline: parsed.initBaseline,
     });
     if (forbiddenTerms.length > 0) {
       const maskedFiles = maskConfigForbiddenTerms(
