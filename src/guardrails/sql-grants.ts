@@ -14,7 +14,7 @@ const DEFAULT_PRIVILEGE_NON_TABLE =
   /^(?:SEQUENCES|FUNCTIONS|PROCEDURES|ROUTINES|TYPES|SCHEMAS|LARGE\s+OBJECTS)\b/i;
 const DIRECT_GRANT_NON_TABLE =
   /^(?:ALL\s+(?:SEQUENCES|FUNCTIONS|PROCEDURES|ROUTINES)\s+IN\s+SCHEMA\b|(?:SCHEMA|DATABASE|SEQUENCE|FUNCTION|PROCEDURE|ROUTINE|TYPE|DOMAIN|EXTENSION|LANGUAGE|TABLESPACE|FOREIGN\s+DATA\s+WRAPPER|FOREIGN\s+SERVER|PARAMETER|LARGE\s+OBJECT)\b(?:\s+|$))/i;
-const FORMAT_PLACEHOLDER_PATTERN = /^%(?:[1-9][0-9]*\$)?[-+]?[0-9]*[Is]$/;
+const EMBEDDED_FORMAT_PLACEHOLDER_PATTERN = /%(?:[1-9][0-9]*\$)?[-+]?[0-9]*[Is]/;
 
 export interface GrantCheckOptions {
   readonly runtimeGrantees: ReadonlySet<string>;
@@ -37,8 +37,16 @@ function hasBlanketUpdatePrivilege(privilegesSlice: string): boolean {
   });
 }
 
+function containsFormatPlaceholder(token: string): boolean {
+  const raw =
+    token.length >= 2 && token.startsWith('"') && token.endsWith('"')
+      ? token.slice(1, -1).replaceAll('""', '"')
+      : token;
+  return EMBEDDED_FORMAT_PLACEHOLDER_PATTERN.test(raw.replaceAll("%%", ""));
+}
+
 function isRuntimeGranteeToken(token: string, options: GrantCheckOptions): boolean {
-  if (options.matchFormatPlaceholders && FORMAT_PLACEHOLDER_PATTERN.test(token)) {
+  if (options.matchFormatPlaceholders && containsFormatPlaceholder(token)) {
     return true;
   }
   if (!token.startsWith('"') && token.toLowerCase() === "public") {

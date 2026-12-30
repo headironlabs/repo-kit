@@ -398,19 +398,6 @@ function collectRoutineBodies(
   return bodies;
 }
 
-function isQuoteIdentCall(tokens: readonly SqlToken[], startIndex: number): boolean {
-  let cursor = startIndex;
-  if (
-    isTokenAt(tokens, cursor, "word", "pg_catalog") &&
-    isTokenAt(tokens, cursor + 1, "punct", ".")
-  ) {
-    cursor += 2;
-  }
-  return (
-    isTokenAt(tokens, cursor, "word", "quote_ident") && isTokenAt(tokens, cursor + 1, "punct", "(")
-  );
-}
-
 function scanRoutineBody(
   body: Extract<SqlToken, { kind: "string" }>,
   depth: number,
@@ -432,7 +419,9 @@ function scanRoutineBody(
       isTokenAt(tokens, formatCursor, "word", "format") &&
       isTokenAt(tokens, formatCursor + 1, "punct", "(")
     ) {
-      const argument = tokens[formatCursor + 2];
+      let argCursor = formatCursor + 2;
+      while (isTokenAt(tokens, argCursor, "punct", "(")) argCursor += 1;
+      const argument = tokens[argCursor];
       if (argument?.kind === "string") {
         templates.push({
           text: argument.text,
@@ -444,11 +433,16 @@ function scanRoutineBody(
     }
     const direct = tokens[cursor];
     if (direct?.kind !== "string") continue;
-    if (tokens[cursor + 1]?.kind === "concat" && isQuoteIdentCall(tokens, cursor + 2)) {
+    if (tokens[cursor + 1]?.kind === "concat") {
       const trailingLine = direct.charLines[direct.charLines.length - 1] ?? 1;
+      const quoteCount = direct.text.split('"').length - 1;
+      const suffix = quoteCount % 2 === 1 ? '%s"' : "%I";
       templates.push({
-        text: `${direct.text}%I`,
-        charLines: [...direct.charLines, trailingLine, trailingLine],
+        text: `${direct.text}${suffix}`,
+        charLines: [
+          ...direct.charLines,
+          ...Array.from({ length: suffix.length }, () => trailingLine),
+        ],
         matchFormatPlaceholders: true,
       });
     } else {

@@ -241,6 +241,9 @@ test("allowDynamicRuntimeGrants checks executable EXECUTE format GRANT templates
     "  EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA ledger GRANT UPDATE ON TABLES TO %I', runtime_user);",
     "  EXECUTE format($tpl$GRANT UPDATE ON ledger.entries TO %s$tpl$, runtime_user);",
     "  EXECUTE 'GRANT UPDATE ' || 'ON ledger.entries TO ' || pg_catalog.quote_ident(runtime_user);",
+    "  EXECUTE format('GRANT SELECT, UPDATE (status) ON ledger.entries TO \"%s\"', runtime_user);",
+    "  EXECUTE format('GRANT UPDATE ON ledger.entries TO \"%s\"', runtime_user);",
+    "  EXECUTE 'GRANT UPDATE ON ledger.entries TO \"' || runtime_user || '\"';",
     "END $$;",
     "DO E'BEGIN\\n  EXECUTE format(E\\'GRANT UPDATE ON ledger.entries TO %I\\', runtime_user);\\nEND;';",
     "CREATE FUNCTION ledger.grant_entries() RETURNS void AS $$",
@@ -260,7 +263,9 @@ test("allowDynamicRuntimeGrants checks executable EXECUTE format GRANT templates
       [18, "sql-blanket-update-grant"],
       [19, "sql-blanket-update-grant"],
       [21, "sql-blanket-update-grant"],
+      [22, "sql-blanket-update-grant"],
       [24, "sql-blanket-update-grant"],
+      [27, "sql-blanket-update-grant"],
     ],
   );
   assert.deepEqual(checkSqlFile("migrations/dynamic.sql", sql, { allowedSchemas: ["ledger"] }), []);
