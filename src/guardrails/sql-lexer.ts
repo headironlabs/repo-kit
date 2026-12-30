@@ -10,11 +10,11 @@ export interface SqlTextSlice {
   readonly offset: number;
 }
 
-function isSqlIdentChar(ch: string | undefined): boolean {
+export function isSqlIdentChar(ch: string | undefined): boolean {
   return ch !== undefined && /[A-Za-z0-9_$\x80-\uffff]/.test(ch);
 }
 
-function isSqlIdentStart(ch: string | undefined): boolean {
+export function isSqlIdentStart(ch: string | undefined): boolean {
   return ch !== undefined && /[A-Za-z_\x80-\uffff]/.test(ch);
 }
 
@@ -35,7 +35,7 @@ export function skipSqlDoubleQuoted(text: string, quoteStart: number): number {
   return text.length;
 }
 
-function matchDollarQuoteTagEnd(source: string, dollarIndex: number): number {
+export function matchDollarQuoteTagEnd(source: string, dollarIndex: number): number {
   if (isSqlIdentChar(source[dollarIndex - 1])) return -1;
   const next = source[dollarIndex + 1];
   if (next === "$") return dollarIndex + 2;
