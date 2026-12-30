@@ -24,6 +24,12 @@ Domain-neutral deterministic engineering guardrails and review-admission engine.
 - `repo-kit-check-executor-freeze` — validate executor-freeze policy, workflows, manifests, and transitive imports
 - `repo-kit-approve-pr` — dispatch and verify the review-approval workflow for an eligible pull request
 
+## PostgreSQL Fixture Prerequisites
+
+- `resolvePostgresBinaries` and `startPostgresFixture` validate the full `realpath` ancestor directory chain to `/` for `binDir`, sibling `lib`, symlinked library targets' parent directories, and each resolved executable's parent directory (`postgres`, `initdb`, `pg_ctl`, `psql`). Every directory must be a non-symlink directory owned by `root` (`uid 0`) or the current POSIX `uid` without group or world write bits (`0o022`), except non-leaf sticky `root` directories (`0:0` with `0o1000`, such as `/tmp` or `/private/tmp`).
+- `startPostgresFixture` and `cleanupStaleFixtureDirs` enforce the same chain on `baseDir`, also permitting a sticky `root` leaf directory such as `/tmp`.
+- When staging binaries under `/opt` or custom prefixes in container or runner images (for example via `buildah copy` or multi-stage copies), preserve `0:0` `0755` on ancestor directories rather than leaking host build-user UIDs or `0775` umasks.
+
 ## Local Verification
 
 ```sh
