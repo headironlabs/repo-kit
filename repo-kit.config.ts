@@ -70,7 +70,6 @@ export default defineRepoKitConfig({
       ],
       prefixes: [".github/", "scripts/", "src/"],
       allowedBareImports: ["typescript", "yaml"],
-      allowedDynamicImportFiles: ["src/config-loader.ts"],
       frozenPackageJsonScripts: [
         "build",
         "check:node",

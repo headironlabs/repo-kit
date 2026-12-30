@@ -24,3 +24,10 @@ export {
   type ReviewApprovalConfig,
   type ReviewProvidersConfig,
 } from "./config.ts";
+export {
+  loadRepoKitConfig,
+  readStaticRepoKitConfig,
+  readStaticRepoKitConfigWithSpans,
+  type LoadedStaticRepoKitConfig,
+  type StaticConfigSourceSpan,
+} from "./config-loader.ts";
