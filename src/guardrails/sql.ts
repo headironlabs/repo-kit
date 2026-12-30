@@ -345,6 +345,10 @@ export function checkSqlFile(
     forbidBooleanPrefix: config.forbidBooleanColumnPrefixes ?? true,
     enforceLockOrder: config.enforceLockOrderBy ?? true,
   };
+  const grantOptions = {
+    runtimeGrantees: ctx.runtimeGrantees,
+    checkPublicGrantee: ctx.runtimeGrantees.size > 0 || config.allowDynamicRuntimeGrants === true,
+  };
   const violations: GuardrailViolation[] = [];
   checkCreateTableStatements(ctx, violations);
   for (const stmt of splitSqlStatements(ctx.stripped)) {
@@ -366,10 +370,10 @@ export function checkSqlFile(
         }
       }
     }
-    checkGrantStatement(ctx.filePath, ctx.stripped, ctx.runtimeGrantees, stmt, violations);
+    checkGrantStatement(ctx.filePath, ctx.stripped, stmt, grantOptions, violations);
   }
   if (config.allowDynamicRuntimeGrants === true) {
-    checkDynamicGrantTemplates(ctx.filePath, content, violations);
+    checkDynamicGrantTemplates(ctx.filePath, content, grantOptions, violations);
   }
   return violations.sort(compareViolations);
 }

@@ -2,7 +2,9 @@ import { lineNumberAt, type GuardrailViolation } from "./scanners.ts";
 import {
   findSqlCloseParen,
   maskSqlQuotesAndParens,
+  splitSqlStatements,
   splitTopLevelSqlItems,
+  stripSqlCommentsAndStrings,
   unquoteSqlIdentifier,
   type SqlStatementSlice,
 } from "./sql-lexer.ts";
@@ -11,8 +13,14 @@ const DEFAULT_PRIVILEGE_NON_TABLE =
   /^(?:SEQUENCES|FUNCTIONS|PROCEDURES|ROUTINES|TYPES|SCHEMAS|LARGE\s+OBJECTS)\b/i;
 const DIRECT_GRANT_NON_TABLE =
   /^(?:ALL\s+(?:SEQUENCES|FUNCTIONS|PROCEDURES|ROUTINES)\s+IN\s+SCHEMA\b|(?:SCHEMA|DATABASE|SEQUENCE|FUNCTION|PROCEDURE|ROUTINE|TYPE|DOMAIN|EXTENSION|LANGUAGE|TABLESPACE|FOREIGN\s+DATA\s+WRAPPER|FOREIGN\s+SERVER|PARAMETER|LARGE\s+OBJECT)\b(?:\s+|$))/i;
-const DYNAMIC_GRANT_PATTERN =
-  /\b(?:ALTER\s+DEFAULT\s+PRIVILEGES\b[^;']*?\s+)?GRANT\s+([^;']+?)\s+ON\s+([^;']+?)\s+TO\s+%(?:I|s)\b/gi;
+const FORMAT_PLACEHOLDER_PATTERN = /^%(?:[1-9][0-9]*\$)?[Is]$/;
+const EXECUTE_FORMAT_HEADER_PATTERN = /\bEXECUTE\s+format\s*\(/gi;
+
+export interface GrantCheckOptions {
+  readonly runtimeGrantees: ReadonlySet<string>;
+  readonly checkPublicGrantee: boolean;
+  readonly matchFormatPlaceholders?: boolean;
+}
 
 function hasExplicitPrivilegeColumnList(text: string, prefixPattern: RegExp): boolean {
   if (!prefixPattern.test(text) || !text.endsWith(")")) return false;
@@ -68,12 +76,61 @@ function stripSqlCommentsOnly(source: string): string {
   return out;
 }
 
+function readSingleQuotedSqlLiteral(
+  source: string,
+  startIndex: number,
+): { readonly text: string; readonly contentStart: number } | null {
+  if (source[startIndex] !== "'") return null;
+  let index = startIndex + 1;
+  let value = "";
+  while (index < source.length) {
+    const ch = source[index]!;
+    if (ch === "'") {
+      if (source[index + 1] === "'") {
+        value += "'";
+        index += 2;
+        continue;
+      }
+      return { text: value, contentStart: startIndex + 1 };
+    }
+    value += ch;
+    index += 1;
+  }
+  return null;
+}
+
+function readDollarQuotedSqlLiteral(
+  source: string,
+  startIndex: number,
+): { readonly text: string; readonly contentStart: number } | null {
+  if (source[startIndex] !== "$") return null;
+  let endTag = startIndex + 1;
+  while (endTag < source.length && /[A-Za-z0-9_]/.test(source[endTag]!)) endTag += 1;
+  if (source[endTag] !== "$") return null;
+  const tag = source.slice(startIndex, endTag + 1);
+  const contentStart = endTag + 1;
+  const closingIndex = source.indexOf(tag, contentStart);
+  if (closingIndex === -1) return null;
+  return { text: source.slice(contentStart, closingIndex), contentStart };
+}
+
+function isRuntimeGranteeToken(token: string, options: GrantCheckOptions): boolean {
+  if (options.matchFormatPlaceholders && FORMAT_PLACEHOLDER_PATTERN.test(token)) {
+    return true;
+  }
+  if (!token.startsWith('"') && token.toLowerCase() === "public") {
+    return options.checkPublicGrantee;
+  }
+  return options.runtimeGrantees.has(unquoteSqlIdentifier(token));
+}
+
 export function checkGrantStatement(
   filePath: string,
-  stripped: string,
-  runtimeGrantees: ReadonlySet<string>,
+  lineSource: string,
   stmt: SqlStatementSlice,
+  options: GrantCheckOptions,
   violations: GuardrailViolation[],
+  baseOffset = 0,
 ): void {
   const topMask = maskSqlQuotesAndParens(stmt.text, true);
   let isDefaultPrivileges = false;
@@ -108,19 +165,15 @@ export function checkGrantStatement(
     toEnd,
     optMatch ? toEnd + optMatch.index : stmt.text.length,
   );
-  const targetsRuntime = splitTopLevelSqlItems(granteesSlice).some(({ text }) => {
-    const token = text.replace(/^GROUP\s+/i, "").trim();
-    if (!token.startsWith('"') && token.toLowerCase() === "public") {
-      return runtimeGrantees.size > 0;
-    }
-    return runtimeGrantees.has(unquoteSqlIdentifier(token));
-  });
+  const targetsRuntime = splitTopLevelSqlItems(granteesSlice).some(({ text }) =>
+    isRuntimeGranteeToken(text.replace(/^GROUP\s+/i, "").trim(), options),
+  );
   if (!targetsRuntime) return;
   const privilegesSlice = stmt.text.slice(grantEnd, onStart).trim();
   if (hasBlanketUpdatePrivilege(privilegesSlice)) {
     violations.push({
       file: filePath,
-      line: lineNumberAt(stripped, stmt.startOffset),
+      line: lineNumberAt(lineSource, baseOffset + stmt.startOffset),
       rule: "sql-blanket-update-grant",
       message: "Grants table-level UPDATE without an explicit column list.",
     });
@@ -130,26 +183,33 @@ export function checkGrantStatement(
 export function checkDynamicGrantTemplates(
   filePath: string,
   content: string,
+  options: GrantCheckOptions,
   violations: GuardrailViolation[],
 ): void {
   const commentsRemoved = stripSqlCommentsOnly(content);
-  DYNAMIC_GRANT_PATTERN.lastIndex = 0;
-  for (const match of commentsRemoved.matchAll(DYNAMIC_GRANT_PATTERN)) {
-    const rawMatch = match[0];
-    const isDefaultPrivileges = /^ALTER\s+DEFAULT\s+PRIVILEGES\b/i.test(rawMatch);
-    const privilegesSlice = (match[1] ?? "").trim();
-    const targetSlice = (match[2] ?? "").trim();
-    const nonTablePattern = isDefaultPrivileges
-      ? DEFAULT_PRIVILEGE_NON_TABLE
-      : DIRECT_GRANT_NON_TABLE;
-    if (nonTablePattern.test(targetSlice)) continue;
-    if (hasBlanketUpdatePrivilege(privilegesSlice)) {
-      violations.push({
-        file: filePath,
-        line: lineNumberAt(commentsRemoved, match.index ?? 0),
-        rule: "sql-blanket-update-grant",
-        message: "Grants table-level UPDATE without an explicit column list.",
-      });
+  const templateOptions: GrantCheckOptions = {
+    ...options,
+    matchFormatPlaceholders: true,
+  };
+  EXECUTE_FORMAT_HEADER_PATTERN.lastIndex = 0;
+  for (const match of commentsRemoved.matchAll(EXECUTE_FORMAT_HEADER_PATTERN)) {
+    let cursor = (match.index ?? 0) + match[0].length;
+    while (cursor < commentsRemoved.length && /\s/.test(commentsRemoved[cursor]!)) cursor += 1;
+    const literal =
+      commentsRemoved[cursor] === "'"
+        ? readSingleQuotedSqlLiteral(commentsRemoved, cursor)
+        : readDollarQuotedSqlLiteral(commentsRemoved, cursor);
+    if (!literal) continue;
+    const strippedTemplate = stripSqlCommentsAndStrings(literal.text);
+    for (const stmt of splitSqlStatements(strippedTemplate)) {
+      checkGrantStatement(
+        filePath,
+        commentsRemoved,
+        stmt,
+        templateOptions,
+        violations,
+        literal.contentStart,
+      );
     }
   }
 }
