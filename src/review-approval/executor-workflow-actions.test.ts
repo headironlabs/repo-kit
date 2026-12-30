@@ -261,17 +261,27 @@ describe("GitHub Actions expression folding", () => {
         expectProblems(problems, ["after changing directory"]);
       }
 
-      const trailingCdProblems: string[] = [];
-      assert.equal(
-        foldGitHubExpressions(
-          'node "${{ github.action_path }}/step.ts" && cd tools',
-          "Step",
-          trailingCdProblems,
-          options,
-        ),
-        'node "./.github/actions/verify/step.ts" && cd tools',
-      );
-      assert.deepEqual(trailingCdProblems, []);
+      for (const command of [
+        'echo "Instructions; cd tools" && node "${{ github.action_path }}/step.ts"',
+        '# note; cd tools\nnode "${{ github.action_path }}/step.ts"',
+        'node "${{ github.action_path }}/step.ts" && cd tools',
+      ]) {
+        const trailingCdProblems: string[] = [];
+        assert.equal(
+          foldGitHubExpressions(command, "Step", trailingCdProblems, options),
+          command.replace("${{ github.action_path }}", "./.github/actions/verify"),
+        );
+        assert.deepEqual(trailingCdProblems, []);
+      }
+
+      for (const subCmd of [
+        'echo "$(cd tools)" && node "${{ github.action_path }}/step.ts"',
+        'echo "`cd tools`" && node "${{ github.action_path }}/step.ts"',
+      ]) {
+        const subProblems: string[] = [];
+        assert.equal(foldGitHubExpressions(subCmd, "Step", subProblems, options), null, subCmd);
+        expectProblems(subProblems, ["after changing directory"]);
+      }
 
       const unclosedProblems: string[] = [];
       assert.equal(foldGitHubExpressions('echo "${{ inputs.x"', "Step", unclosedProblems), null);
