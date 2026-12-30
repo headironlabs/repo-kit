@@ -221,6 +221,40 @@ describe("executor-entrypoints command discovery and bypass resistance", () => {
       ]);
     });
   });
+
+  it("ignores built-in test reporters and consumes value operands for Node flags", () => {
+    withTempWorkspace((root) => {
+      writeFile(root, "scripts/suite.test.ts", "export const ok = 1;\n");
+      writeFile(root, "scripts/custom-reporter.ts", "export default function* () {}\n");
+      writeRootManifest(root, { test: "node --test scripts/suite.test.ts" });
+      const config: ExecutorFreezeConfig = {
+        mode: "entrypoint-closure",
+        exactFiles: ["package.json"],
+        prefixes: ["scripts/"],
+        allowedBareImports: [],
+        frozenPackageJsonScripts: ["test"],
+      };
+      const problems: string[] = [];
+      const result = validateManifestsAndCollectEntrypoints(
+        root,
+        config,
+        [
+          {
+            label: "ci",
+            workingDirectory: root,
+            command:
+              "node --test --test-reporter=spec --test-timeout 1000 --test-skip-pattern skip --unhandled-rejections strict scripts/suite.test.ts && node --test --test-reporter=scripts/custom-reporter.ts scripts/suite.test.ts",
+          },
+        ],
+        problems,
+      );
+      assert.deepEqual(problems, []);
+      assert.deepEqual(result.classifiedEntrypoints, [
+        "scripts/custom-reporter.ts",
+        "scripts/suite.test.ts",
+      ]);
+    });
+  });
 });
 
 describe("executor-entrypoints bypass resistance", () => {

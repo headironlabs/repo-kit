@@ -44,8 +44,12 @@ const NODE_VALUE_FLAGS = new Set([
   "--test-name-pattern",
   "--test-reporter-destination",
   "--test-shard",
+  "--test-skip-pattern",
+  "--test-timeout",
   "--title",
+  "--unhandled-rejections",
 ]);
+const BUILTIN_TEST_REPORTERS = new Set(["spec", "tap", "dot", "junit", "lcov"]);
 const NODE_LOADER_FLAGS = new Set([
   "-r",
   "--require",
@@ -316,7 +320,7 @@ function inspectNodeInvocation(
         if (equalIndex === -1) index += 1;
         if (!value || URL_SCHEME_PATTERN.test(value) || value.includes("$")) {
           context.problems.push(`${label} uses disallowed module loader target "${value}"`);
-        } else {
+        } else if (!(flagName === "--test-reporter" && BUILTIN_TEST_REPORTERS.has(value))) {
           recordDiscoveredToken(value, label, workingDirectory, context);
         }
         continue;
