@@ -280,13 +280,6 @@ export function validateReviewApproval(review: ReviewApprovalConfig): void {
         assertPositiveSafeInt(workflow.workflowId, "trustedWorkflows[].workflowId");
       }
     }
-  } else if (review.ciVerification.kind === "native-receipt") {
-    assertNormalizedRelativeFilePath(
-      review.ciVerification.unifiedWorkflow,
-      "ciVerification.unifiedWorkflow",
-    );
-    assertCleanString(review.ciVerification.jobNamePrefix, "ciVerification.jobNamePrefix");
-    assertCleanString(review.ciVerification.receiptMarker, "ciVerification.receiptMarker");
   } else {
     throw new Error(
       `Invalid RepoKitConfig: unsupported ciVerification.kind: ${String((review.ciVerification as { kind?: unknown }).kind)}`,

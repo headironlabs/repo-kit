@@ -296,10 +296,8 @@ test("defineRepoKitConfig validates reviewApproval branch, CI verification, and 
         reviewApproval: {
           ...cfg.reviewApproval!,
           ciVerification: { kind: "unknown" } as unknown as {
-            kind: "native-receipt";
-            unifiedWorkflow: string;
-            jobNamePrefix: string;
-            receiptMarker: string;
+            kind: "ruleset-workflow";
+            trustedWorkflows: ReadonlyArray<{ path: string }>;
           },
         },
       }),
