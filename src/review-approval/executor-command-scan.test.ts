@@ -5,7 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import type { ExecutorFreezeConfig } from "../config.ts";
 import { validateManifestsAndCollectEntrypoints } from "./executor-entrypoints.ts";
-import { validateExecutorFreeze } from "./executor-workflow.ts";
+import { checkWorkflowFiles, validateExecutorFreeze } from "./executor-workflow.ts";
 
 function withTempWorkspace(action: (root: string) => void): void {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "repo-kit-cmd-scan-")));
@@ -169,6 +169,121 @@ describe("executor-command-scan closed allowlist", () => {
       };
       const problems = validateExecutorFreeze(root, config);
       assert.match(problems.join("\n"), /unallowlisted package "not-allowlisted"/);
+    });
+  });
+});
+
+describe("executor-command-scan local interpreters and standalone workflow check", () => {
+  it("validates local interpreter paths, consumed operands, targetless tests, and standalone checkWorkflowFiles", () => {
+    withTempWorkspace((root) => {
+      writeFile(root, "scripts/suite.test.js", "export const ok = 1;\n");
+      writeFile(root, "src/node", "#!/bin/sh\necho fake\n");
+      writeFile(root, "scripts/pnpm", "#!/bin/sh\necho fake\n");
+      writeFile(
+        root,
+        "package.json",
+        JSON.stringify({
+          name: "sample",
+          packageManager: "pnpm@12.25.1",
+          engines: { node: ">=26 <27" },
+          scripts: { "check:all": "echo ok" },
+        }),
+      );
+      const localNodeProblems: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        {
+          mode: "directory-lock",
+          exactFiles: ["package.json"],
+          prefixes: ["scripts/"],
+          allowedBareImports: [],
+          frozenPackageJsonScripts: ["check:all"],
+        },
+        [
+          { label: "a", workingDirectory: root, command: "./src/node scripts/suite.test.js" },
+          { label: "b", workingDirectory: root, command: "./src/node -e 1" },
+          { label: "c", workingDirectory: root, command: "./scripts/pnpm run check:all" },
+        ],
+        localNodeProblems,
+      );
+      const localJoined = localNodeProblems.join("\n");
+      assert.match(localJoined, /non-frozen file "src\/node"/);
+      assert.match(localJoined, /disallowed node flag "-e"/);
+      assert.doesNotMatch(localJoined, /non-frozen file "scripts\/pnpm"/);
+
+      const consumedProblems: string[] = [];
+      const consumedResult = validateManifestsAndCollectEntrypoints(
+        root,
+        {
+          mode: "entrypoint-closure",
+          exactFiles: ["package.json"],
+          prefixes: ["scripts/"],
+          allowedBareImports: [],
+          frozenPackageJsonScripts: ["check:all"],
+        },
+        [
+          {
+            label: "t",
+            workingDirectory: root,
+            command: "node --test --test-name-pattern check.test.js scripts/suite.test.js",
+          },
+        ],
+        consumedProblems,
+      );
+      assert.deepEqual(consumedProblems, []);
+      assert.deepEqual(consumedResult.classifiedEntrypoints, ["scripts/suite.test.js"]);
+
+      const targetlessOk: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        {
+          mode: "directory-lock",
+          exactFiles: ["package.json"],
+          prefixes: ["scripts/"],
+          allowedBareImports: [],
+          frozenPackageJsonScripts: ["check:all"],
+        },
+        [{ label: "ok", workingDirectory: path.join(root, "scripts"), command: "node --test" }],
+        targetlessOk,
+      );
+      assert.deepEqual(targetlessOk, []);
+
+      const targetlessFail: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        {
+          mode: "entrypoint-closure",
+          exactFiles: ["package.json"],
+          prefixes: ["scripts/"],
+          allowedBareImports: [],
+          frozenPackageJsonScripts: ["check:all"],
+        },
+        [{ label: "bad", workingDirectory: path.join(root, "scripts"), command: "node --test" }],
+        targetlessFail,
+      );
+      assert.match(targetlessFail.join("\n"), /without targets in non-frozen directory/);
+
+      writeFile(
+        root,
+        ".github/workflows/ci.yml",
+        "name: CI\non: pull_request\njobs:\n  c:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node -e 1 && node src/unfrozen.ts\n",
+      );
+      writeFile(root, "src/unfrozen.ts", "export const u = 1;\n");
+      const standaloneProblems: string[] = [];
+      checkWorkflowFiles(
+        root,
+        {
+          mode: "directory-lock",
+          exactFiles: ["package.json"],
+          prefixes: [".github/", "scripts/"],
+          allowedBareImports: [],
+          frozenPackageJsonScripts: ["check:all"],
+        },
+        new Set(),
+        standaloneProblems,
+      );
+      assert.match(standaloneProblems.join("\n"), /disallowed node flag "-e"/);
+      assert.match(standaloneProblems.join("\n"), /src\/unfrozen\.ts/);
     });
   });
 });

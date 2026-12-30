@@ -350,11 +350,13 @@ export function checkWorkflowFiles(
     problems,
   );
   if (!workflowsDirectory) return;
+  const standalone = runBlocks === undefined;
+  const collectedRunBlocks = runBlocks ?? [];
   const state: WorkflowScanState = {
     canonicalRoot,
     config,
     explicitEntrypoints,
-    ...(runBlocks !== undefined ? { runBlocks } : {}),
+    runBlocks: collectedRunBlocks,
     activeActions: new Set<string>(),
     visitedActions: new Set<string>(),
     activeWorkflows: new Set<string>(),
@@ -372,6 +374,16 @@ export function checkWorkflowFiles(
   validateConfiguredWorkflowInventory(discoveredWorkflowPaths, config, problems);
   for (const workflowPath of [...discoveredWorkflowPaths].sort(compareDeterministicNames)) {
     inspectWorkflowFile(state, workflowPath);
+  }
+  if (!standalone || collectedRunBlocks.length === 0) return;
+  const entrypoints = validateManifestsAndCollectEntrypoints(
+    canonicalRoot,
+    config,
+    collectedRunBlocks,
+    problems,
+  );
+  for (const filePath of entrypoints.frozenEntrypointFiles) {
+    explicitEntrypoints.add(toPosixRelative(canonicalRoot, filePath));
   }
 }
 

@@ -207,6 +207,7 @@ export function validateManifestsAndCollectEntrypoints(
   const context: CommandEntrypointContext = {
     canonicalRoot,
     rootScripts,
+    freezeConfig: config,
     frozenScriptNames: new Set(config.frozenPackageJsonScripts),
     allowedBareImports: new Set(config.allowedBareImports),
     visitedScripts: new Set<string>(),
@@ -226,6 +227,7 @@ export function validateManifestsAndCollectEntrypoints(
     const workspaceContext: CommandEntrypointContext = {
       canonicalRoot,
       rootScripts: workspace.scripts,
+      freezeConfig: config,
       allowedBareImports: new Set(config.allowedBareImports),
       scriptWorkingDirectory: workspace.manifestDirectory,
       visitedScripts: new Set<string>(),

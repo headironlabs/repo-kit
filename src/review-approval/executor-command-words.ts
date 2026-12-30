@@ -1,5 +1,9 @@
+import { isBuiltin } from "node:module";
+import path from "node:path";
 import { posix } from "node:path";
+import type { ExecutorFreezeConfig } from "../config.ts";
 import { isDangerousWorkflowEnvironmentKey } from "./executor-environment.ts";
+import { extractBarePackageName, hasCanonicalRegularStat } from "./executor-resolver.ts";
 
 export interface ParsedCommandSegment {
   readonly words: readonly string[];
@@ -7,8 +11,28 @@ export interface ParsedCommandSegment {
   readonly hasStdinInput: boolean;
 }
 
+export interface CommandEntrypointContext {
+  readonly canonicalRoot: string;
+  readonly rootScripts: Readonly<Record<string, string>>;
+  readonly freezeConfig?: ExecutorFreezeConfig;
+  readonly frozenScriptNames?: ReadonlySet<string>;
+  readonly allowedBareImports?: ReadonlySet<string>;
+  readonly scriptWorkingDirectory?: string;
+  readonly visitedScripts: Set<string>;
+  readonly discovered: Set<string>;
+  readonly problems: string[];
+}
+
 export const ENV_ASSIGNMENT_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 export const EXPORT_DECLARATION_COMMANDS = new Set(["export", "declare", "typeset", "readonly"]);
+export const SCRIPT_TOKEN_PATTERN =
+  /^[A-Za-z0-9_.*@+-]+(?:\/[A-Za-z0-9_.*@+-]+)*\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|sh)$/i;
+export const FALLBACK_URL_SCHEME_PATTERN = /^(?:file|data):/i;
+
+const TEST_OR_SPEC_PATTERN = /\.(?:test|spec)\.[^/]+$/i;
+const URL_SCHEME_PATTERN = /^(?:file|data|https?):/i;
+const BUILTIN_TEST_REPORTERS = new Set(["spec", "tap", "dot", "junit", "lcov"]);
+const SYSTEM_BINARY_PATH_PATTERN = /^\/(?:usr\/(?:local\/)?)?bin\/[A-Za-z0-9._+-]+$/;
 
 const DISALLOWED_LEADING_COMMANDS = new Set(
   "cd,pushd,popd,source,eval,.,{,},!,then,do,else,elif,builtin,time,nice,nohup,timeout,stdbuf,setsid,python,python2,python3,perl,ruby,php,lua,deno,bun,npx,pnpx,corepack,xargs".split(
@@ -226,4 +250,112 @@ export function unwrapCommandWords(
     }
   }
   return null;
+}
+
+export function isCleanSystemBinary(command: string): boolean {
+  if (!SYSTEM_BINARY_PATH_PATTERN.test(command)) return false;
+  const parts = command.split("/");
+  return !parts.includes("..") && !parts.includes(".");
+}
+
+export function isFrozenTestWorkingDirectory(
+  workingDirectory: string,
+  context: CommandEntrypointContext,
+): boolean {
+  if (!context.freezeConfig || context.freezeConfig.mode !== "directory-lock") return false;
+  const check = hasCanonicalRegularStat(context.canonicalRoot, workingDirectory, "directory");
+  if (!check.ok || !check.relativePath) return false;
+  return context.freezeConfig.prefixes.some((rawPrefix) => {
+    const prefix = rawPrefix.endsWith("/") ? rawPrefix : `${rawPrefix}/`;
+    return check.relativePath === prefix.slice(0, -1) || check.relativePath.startsWith(prefix);
+  });
+}
+
+export function recordDiscoveredToken(
+  rawToken: string,
+  label: string,
+  workingDirectory: string,
+  context: CommandEntrypointContext,
+  disallowExternalCachePaths = false,
+): void {
+  if (!rawToken) return;
+  if (URL_SCHEME_PATTERN.test(rawToken)) {
+    context.problems.push(`${label} uses disallowed URL script target "${rawToken}"`);
+    return;
+  }
+  if (rawToken.includes("$")) {
+    context.problems.push(`${label} uses dynamic script target "${rawToken}"`);
+    return;
+  }
+  const normalizedToken = posix.normalize(rawToken);
+  if (rawToken.includes("*")) {
+    const isSafeTestGlob =
+      TEST_OR_SPEC_PATTERN.test(normalizedToken) &&
+      !path.isAbsolute(normalizedToken) &&
+      !normalizedToken.startsWith("../") &&
+      !normalizedToken.includes("/../");
+    if (!isSafeTestGlob) {
+      context.problems.push(`${label} uses unsupported wildcard script token "${rawToken}"`);
+    }
+    return;
+  }
+  if (normalizedToken.startsWith("node_modules/") || normalizedToken.startsWith(".cache/")) {
+    if (disallowExternalCachePaths) {
+      context.problems.push(`${label} uses disallowed external cache target "${rawToken}"`);
+    }
+    return;
+  }
+  const relativeTarget = path
+    .relative(context.canonicalRoot, path.resolve(workingDirectory, normalizedToken))
+    .split(path.sep)
+    .join("/");
+  if (
+    !relativeTarget ||
+    relativeTarget.startsWith("../") ||
+    relativeTarget === ".." ||
+    path.isAbsolute(relativeTarget)
+  ) {
+    context.problems.push(`${label} references script outside repository root: "${rawToken}"`);
+    return;
+  }
+  context.discovered.add(relativeTarget);
+}
+
+export function validateLoaderOperand(
+  flagName: string,
+  value: string,
+  label: string,
+  workingDirectory: string,
+  context: CommandEntrypointContext,
+): void {
+  if (
+    !value ||
+    value.includes("$") ||
+    URL_SCHEME_PATTERN.test(value) ||
+    value.split(/[\\/]/).includes("..")
+  ) {
+    context.problems.push(`${label} uses disallowed module loader target "${value}"`);
+    return;
+  }
+  if (flagName === "--test-reporter" && BUILTIN_TEST_REPORTERS.has(value)) return;
+  if (value.startsWith("node:")) {
+    if (!isBuiltin(value)) {
+      context.problems.push(`${label} uses unknown node builtin loader "${value}"`);
+    }
+    return;
+  }
+  const isPathLike =
+    value.startsWith("./") ||
+    value.startsWith("../") ||
+    value.startsWith("/") ||
+    value.includes("\\") ||
+    (!value.startsWith("@") && SCRIPT_TOKEN_PATTERN.test(value));
+  if (isPathLike) {
+    recordDiscoveredToken(value, label, workingDirectory, context, true);
+    return;
+  }
+  const packageName = extractBarePackageName(value);
+  if (!packageName || !context.allowedBareImports?.has(packageName)) {
+    context.problems.push(`${label} uses disallowed bare preload module "${value}"`);
+  }
 }
