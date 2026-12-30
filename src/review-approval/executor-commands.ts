@@ -224,7 +224,13 @@ function handlePackageManager(
     if (!resolved) return;
     targetDirectory = resolved;
   }
-  const workspaceFilter = resolveWorkspaceFilterDirectory(manager, targetDirectory, state, label);
+  const workspaceFilter = resolveWorkspaceFilterDirectory(
+    manager,
+    tokens,
+    targetDirectory,
+    state,
+    label,
+  );
   if (!workspaceFilter.ok) return;
   targetDirectory = workspaceFilter.targetDirectory;
   if (manager.unwrappedExecTokens !== null) {

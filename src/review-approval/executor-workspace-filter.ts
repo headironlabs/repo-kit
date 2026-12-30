@@ -2,13 +2,57 @@ import path from "node:path";
 import type { ParsedPackageManagerInvocation } from "./executor-cli-parser.ts";
 import { readManifestObject } from "./executor-manifest.ts";
 import type { CommandValidationState } from "./executor-node-commands.ts";
+import { splitFlag } from "./executor-shell-unwrap.ts";
+import type { ShellToken } from "./executor-shell.ts";
 import { toPosixRelative, verifyCanonicalFrozenDirectory } from "./executor-validator.ts";
 
 const STATIC_PACKAGE_NAME_PATTERN = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 const DISALLOWED_FILTER_CHARACTER_PATTERN = /[\0${}*?]/;
+const READ_ONLY_PNPM_SUBCOMMANDS = new Set([
+  "list",
+  "ls",
+  "ll",
+  "la",
+  "why",
+  "outdated",
+  "audit",
+  "licenses",
+  "licences",
+]);
+const VALUE_BEARING_PNPM_FLAGS = new Set(["--dir", "-C", "--prefix", "--filter", "-F"]);
 
 export type WorkspaceFilterResult =
   { readonly ok: true; readonly targetDirectory: string } | { readonly ok: false };
+
+function isSafeBareFilterNonDelegatingInvocation(tokens: readonly ShellToken[]): boolean {
+  let subcommand: string | null = null;
+  const staticFlags = new Set<string>();
+  for (let index = 1; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (token.value === "--" && !token.hadDynamicExpansion) break;
+    if (token.value.startsWith("-") && token.value !== "-") {
+      if (token.hadDynamicExpansion) return false;
+      const { name, inlineValue } = splitFlag(token.value);
+      staticFlags.add(token.value);
+      staticFlags.add(name);
+      if (inlineValue === null && VALUE_BEARING_PNPM_FLAGS.has(name)) {
+        index += 1;
+      }
+      continue;
+    }
+    if (subcommand === null) {
+      if (token.hadDynamicExpansion) return false;
+      subcommand = token.value;
+    }
+  }
+  if (subcommand === null) return false;
+  if (READ_ONLY_PNPM_SUBCOMMANDS.has(subcommand)) return true;
+  if (subcommand === "fetch") return staticFlags.has("--frozen-lockfile");
+  if (subcommand === "install" || subcommand === "i") {
+    return staticFlags.has("--frozen-lockfile") && staticFlags.has("--ignore-scripts");
+  }
+  return false;
+}
 
 function resolveFrozenDirectorySelector(
   directorySelector: string,
@@ -87,6 +131,7 @@ function resolvePackageNameSelector(
 
 export function resolveWorkspaceFilterDirectory(
   manager: ParsedPackageManagerInvocation,
+  tokens: readonly ShellToken[],
   currentDirectory: string,
   state: CommandValidationState,
   label: string,
@@ -125,17 +170,24 @@ export function resolveWorkspaceFilterDirectory(
     );
   }
   const isDelegating = manager.delegatedScript !== null || manager.unwrappedExecTokens !== null;
-  const hasClosureSuffix = selector.endsWith("...");
-  if (isDelegating && hasClosureSuffix) {
-    problems.push(`${label} unsupported workspace filter "${selector}"`);
+  if (isDelegating) {
+    problems.push(
+      `${label} delegating workspace filter "${selector}" must use an explicit ./<directory> path`,
+    );
     return { ok: false };
   }
+  if (!isSafeBareFilterNonDelegatingInvocation(tokens)) {
+    problems.push(
+      `${label} bare workspace filter "${selector}" requires a read-only subcommand or install with --frozen-lockfile and --ignore-scripts`,
+    );
+    return { ok: false };
+  }
+  const hasClosureSuffix = selector.endsWith("...");
   const packageName = hasClosureSuffix ? selector.slice(0, -3) : selector;
   if (!STATIC_PACKAGE_NAME_PATTERN.test(packageName) || packageName.includes("..")) {
     problems.push(`${label} unsupported workspace filter "${selector}"`);
     return { ok: false };
   }
   const resolvedPackage = resolvePackageNameSelector(packageName, state, label);
-  if (!resolvedPackage.ok) return { ok: false };
-  return isDelegating ? resolvedPackage : { ok: true, targetDirectory: currentDirectory };
+  return resolvedPackage.ok ? { ok: true, targetDirectory: currentDirectory } : { ok: false };
 }

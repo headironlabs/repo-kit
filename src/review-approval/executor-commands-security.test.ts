@@ -393,17 +393,21 @@ describe("workspace filter commands and cargo build subcommands", () => {
         runCommand(root, "pnpm --filter ./packages/web run check:preflight", config),
         [],
       );
-      assert.deepEqual(runCommand(root, "pnpm --filter web run check:preflight", config), []);
       assert.deepEqual(
         runCommand(root, "pnpm install --filter web... --frozen-lockfile --ignore-scripts", config),
         [],
       );
+      assert.deepEqual(runCommand(root, "pnpm list --filter web", config), []);
       for (const blocked of [
+        "pnpm --filter web run check:preflight",
+        "pnpm --filter web exec tsc --noEmit",
         "pnpm --filter packages/web run check:preflight",
         "pnpm --filter packages/other run check:preflight",
         "pnpm --filter ./packages/other run check:preflight",
         "pnpm --filter other run check:preflight",
         "pnpm --filter web... run check:preflight",
+        "pnpm install --filter web...",
+        "pnpm pack --filter web",
         "pnpm install --filter other... --frozen-lockfile --ignore-scripts",
         "pnpm install --filter a...b --frozen-lockfile --ignore-scripts",
         "pnpm --filter web rum extra_arg",
