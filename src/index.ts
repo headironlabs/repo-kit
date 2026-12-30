@@ -16,7 +16,6 @@ export {
   type GuardrailNamingConfig,
   type GuardrailOpenApiConfig,
   type GuardrailOpenApiExemptions,
-  type GuardrailRegistryDocConfig,
   type GuardrailRustConfig,
   type GuardrailSqlConfig,
   type GuardrailsConfig,
