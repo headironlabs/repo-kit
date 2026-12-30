@@ -380,7 +380,9 @@ export function evaluateWorkflowSecurityPolicy(
     }
   } else if (triggers) {
     for (const event of [...triggers].sort()) {
-      if (event !== "pull_request") {
+      const allowedEvent =
+        event === "pull_request" || (callerLabel !== undefined && event === "workflow_call");
+      if (!allowedEvent) {
         problems.push(
           `${workflowLabel} must only use pull_request unless listed in nonPullRequestWorkflows (found "${event}")`,
         );

@@ -29,6 +29,10 @@ import {
   validateRemoteUsesPin,
 } from "./executor-workflow-expressions.ts";
 import { isDisallowedRemoteAction, validateActionInputs } from "./executor-workflow-inputs.ts";
+import {
+  evaluateWorkflowSecurityPolicy,
+  validateConfiguredWorkflowInventory,
+} from "./executor-workflow-secrets.ts";
 
 export { DANGEROUS_WORKFLOW_ENV_KEYS, parseStrictYamlObject, type WorkflowScanState };
 
@@ -361,6 +365,14 @@ function inspectWorkflowFile(
   if (state.visitedWorkflows.has(loaded.fullPath)) return;
   state.activeWorkflows.add(loaded.fullPath);
   try {
+    evaluateWorkflowSecurityPolicy(
+      loaded.document,
+      relativeWorkflow,
+      callerLabel,
+      state.config,
+      workflowLabel,
+      state.problems,
+    );
     checkEnvironmentMapping(loaded.document.env, workflowLabel, state.problems);
     const workflowDefaults = readDefaultsRun(loaded.document, workflowLabel, state.problems);
     validateShellSetting(workflowDefaults?.shell, workflowLabel, state.problems);
@@ -411,9 +423,14 @@ export function checkWorkflowFiles(
   const entries = readdirSync(workflowsDirectory, { withFileTypes: true }).sort((left, right) =>
     compareDeterministicNames(left.name, right.name),
   );
+  const discoveredWorkflowPaths = new Set<string>();
   for (const entry of entries) {
     if (!WORKFLOW_FILE_PATTERN.test(entry.name)) continue;
-    inspectWorkflowFile(state, `.github/workflows/${entry.name}`);
+    discoveredWorkflowPaths.add(`.github/workflows/${entry.name}`);
+  }
+  validateConfiguredWorkflowInventory(discoveredWorkflowPaths, config, problems);
+  for (const workflowPath of [...discoveredWorkflowPaths].sort(compareDeterministicNames)) {
+    inspectWorkflowFile(state, workflowPath);
   }
 }
 

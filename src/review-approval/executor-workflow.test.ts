@@ -77,6 +77,7 @@ describe("workflow environment, volumes, and container options allowlist", () =>
         root,
         ".github/workflows/ci.yml",
         `name: CI
+on: pull_request
 env:
   NODE_OPTIONS: --require ./evil.cjs
 jobs:
@@ -122,6 +123,7 @@ jobs:
         root,
         ".github/workflows/ci.yml",
         `name: CI
+on: pull_request
 jobs:
   allowed:
     runs-on: ubuntu-latest
@@ -176,6 +178,7 @@ describe("working-directory, shell, uses scoping, and composite action rules", (
         root,
         ".github/workflows/ci.yml",
         `name: CI
+on: pull_request
 defaults:
   run:
     working-directory: /etc
@@ -210,15 +213,15 @@ jobs:
       const entries: ReadonlyArray<readonly [string, string]> = [
         [
           ".github/workflows/caller.yml",
-          "name: Caller\njobs:\n  call-reusable:\n    uses: ./.github/workflows/reusable-a.yml\n  run-cycle:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/cycle-a\n",
+          "name: Caller\non: pull_request\njobs:\n  call-reusable:\n    uses: ./.github/workflows/reusable-a.yml\n  run-cycle:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/cycle-a\n",
         ],
         [
           ".github/workflows/reusable-a.yml",
-          "name: A\njobs:\n  next:\n    uses: ./.github/workflows/reusable-b.yml\n",
+          "name: A\non: workflow_call\njobs:\n  next:\n    uses: ./.github/workflows/reusable-b.yml\n",
         ],
         [
           ".github/workflows/reusable-b.yml",
-          "name: B\njobs:\n  loop:\n    uses: ./.github/workflows/reusable-a.yml\n",
+          "name: B\non: workflow_call\njobs:\n  loop:\n    uses: ./.github/workflows/reusable-a.yml\n",
         ],
         [
           ".github/actions/cycle-a/action.yml",
@@ -248,6 +251,7 @@ jobs:
         root,
         ".github/workflows/ci.yml",
         `name: CI
+on: pull_request
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -292,6 +296,7 @@ describe("run expression and immutable remote executor pinning", () => {
         root,
         ".github/workflows/ci.yml",
         `name: CI
+on: pull_request
 jobs:
   unsafe:
     runs-on: ubuntu-latest
@@ -325,6 +330,7 @@ jobs:
         root,
         ".github/workflows/ci.yml",
         `name: CI
+on: pull_request
 jobs:
   pinned:
     runs-on: ubuntu-latest
@@ -386,7 +392,7 @@ describe("validateExecutorFreeze end-to-end", () => {
         writeTextFile(
           root,
           ".github/workflows/ci.yml",
-          "name: CI\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node --run=check:preflight\n",
+          "name: CI\non: pull_request\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node --run=check:preflight\n",
         );
         assert.deepEqual(validateExecutorFreeze(root, configuration), []);
       });
@@ -425,12 +431,40 @@ describe("validateExecutorFreeze end-to-end", () => {
         writeTextFile(
           root,
           ".github/workflows/ci.yml",
-          `name: CI\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node ${scenario.entry}\n`,
+          `name: CI\non: pull_request\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node ${scenario.entry}\n`,
         );
         expectProblems(validateExecutorFreeze(root, configuration), [
           `non-frozen file "${scenario.target}"`,
         ]);
       });
     }
+  });
+
+  it("enforces environment-bound privilegedWorkflowSecrets through validateExecutorFreeze", () => {
+    withTemporaryRepository((root) => {
+      const configuration = createConfiguration({
+        mode: "directory-lock",
+        exactFiles: ["package.json"],
+        nonPullRequestWorkflows: [".github/workflows/admission.yml"],
+        privilegedWorkflowSecrets: { ".github/workflows/admission.yml": ["APP_PRIVATE_KEY"] },
+      });
+      writeTextFile(
+        root,
+        "package.json",
+        JSON.stringify({
+          packageManager: "pnpm@12.25.1",
+          engines: { node: ">=26 <27" },
+          scripts: { "check:preflight": "echo ok" },
+        }),
+      );
+      writeTextFile(
+        root,
+        ".github/workflows/admission.yml",
+        "name: Admission\non: workflow_dispatch\njobs:\n  approve:\n    runs-on: ubuntu-latest\n    steps:\n      - env:\n          KEY: ${{ secrets.APP_PRIVATE_KEY }}\n        run: echo ok\n",
+      );
+      expectProblems(validateExecutorFreeze(root, configuration), [
+        "without a static GitHub environment",
+      ]);
+    });
   });
 });
