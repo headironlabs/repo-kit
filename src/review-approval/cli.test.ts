@@ -105,7 +105,7 @@ function writeMinimalFreezeRepository(root: string, toolSource: string): void {
   writeFileSync(join(root, "tools/check.ts"), toolSource, "utf8");
   writeFileSync(
     join(root, ".github/workflows/ci.yml"),
-    "name: CI\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node --run=check:preflight\n",
+    "name: CI\non: pull_request\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node --run=check:preflight\n",
     "utf8",
   );
 }

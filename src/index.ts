@@ -10,6 +10,7 @@ export {
   type AppIdentityConfig,
   type BranchAdmissionRule,
   type CiVerificationPolicy,
+  type ExecutorEntrypointRule,
   type ExecutorFreezeConfig,
   type GuardrailAllowlistEntry,
   type GuardrailLimitsConfig,

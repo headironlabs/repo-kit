@@ -87,6 +87,10 @@ export default defineRepoKitConfig({
         "check:executor-freeze",
         "check:preflight",
       ],
+      nonPullRequestWorkflows: [
+        ".github/workflows/release.yml",
+        ".github/workflows/review-approval.yml",
+      ],
       privilegedWorkflowSecrets: {
         ".github/workflows/review-approval.yml": ["WARDIRON_PRIVATE_KEY"],
       },

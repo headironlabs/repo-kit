@@ -4,6 +4,7 @@ const ASCII_CONTROL_PATTERN = /[\x00-\x1f\x7f]/;
 const BARE_PACKAGE_PATTERN = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 const ENV_KEY_PATTERN = /^[A-Z][A-Z0-9_]*$/;
 const DOCS_EXTENSION_PATTERN = /^\.[a-z0-9]+$/i;
+const WORKFLOW_PATH_PATTERN = /^\.github\/workflows\/[^/]+\.ya?ml$/i;
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -91,6 +92,95 @@ function assertSingleSegmentName(value: unknown, label: string, forbidLeadingDot
   );
 }
 
+function validateWorkflowFreezePolicies(freeze: ReviewApprovalConfig["executorFreeze"]): void {
+  if (freeze.privilegedWorkflowSecrets !== undefined) {
+    assertValid(
+      isPlainObject(freeze.privilegedWorkflowSecrets),
+      "executorFreeze.privilegedWorkflowSecrets must be an object",
+    );
+    const seenWorkflowKeys = new Set<string>();
+    for (const [workflowPath, secretNames] of Object.entries(freeze.privilegedWorkflowSecrets)) {
+      assertNormalizedRelativeFilePath(workflowPath, "privilegedWorkflowSecrets key");
+      assertValid(
+        WORKFLOW_PATH_PATTERN.test(workflowPath),
+        `privilegedWorkflowSecrets key must be a workflow file under .github/workflows/: ${workflowPath}`,
+      );
+      const foldedWorkflow = workflowPath.toLowerCase();
+      assertValid(
+        !seenWorkflowKeys.has(foldedWorkflow),
+        `duplicate privilegedWorkflowSecrets workflow key: ${workflowPath}`,
+      );
+      seenWorkflowKeys.add(foldedWorkflow);
+      assertNonEmptyStrings(secretNames, `privilegedWorkflowSecrets[${workflowPath}]`);
+      const seenSecrets = new Set<string>();
+      for (const secretName of secretNames) {
+        assertValid(
+          ENV_KEY_PATTERN.test(secretName),
+          `privilegedWorkflowSecrets[${workflowPath}] must use UPPER_SNAKE_CASE: ${secretName}`,
+        );
+        const normalizedSecret = secretName.toUpperCase();
+        assertValid(
+          normalizedSecret !== "GITHUB_TOKEN",
+          `privilegedWorkflowSecrets[${workflowPath}] must not list standard GITHUB_TOKEN`,
+        );
+        assertValid(
+          !seenSecrets.has(normalizedSecret),
+          `duplicate secret "${secretName}" in privilegedWorkflowSecrets[${workflowPath}]`,
+        );
+        seenSecrets.add(normalizedSecret);
+      }
+    }
+  }
+  if (freeze.nonPullRequestWorkflows !== undefined) {
+    assertOptionalStringArray(
+      freeze.nonPullRequestWorkflows,
+      "executorFreeze.nonPullRequestWorkflows",
+    );
+    const seenWorkflows = new Set<string>();
+    for (const workflowPath of freeze.nonPullRequestWorkflows) {
+      assertNormalizedRelativeFilePath(workflowPath, "executorFreeze.nonPullRequestWorkflows[]");
+      assertValid(
+        WORKFLOW_PATH_PATTERN.test(workflowPath),
+        `executorFreeze.nonPullRequestWorkflows entry must be a workflow file under .github/workflows/: ${workflowPath}`,
+      );
+      const folded = workflowPath.toLowerCase();
+      assertValid(
+        !seenWorkflows.has(folded),
+        `duplicate executorFreeze.nonPullRequestWorkflows entry: ${workflowPath}`,
+      );
+      seenWorkflows.add(folded);
+    }
+  }
+  if (freeze.entrypointPolicy !== undefined) {
+    assertValid(
+      isPlainObject(freeze.entrypointPolicy),
+      "executorFreeze.entrypointPolicy must be an object",
+    );
+    const seenEntries = new Set<string>();
+    for (const [entryPath, rule] of Object.entries(freeze.entrypointPolicy)) {
+      assertNormalizedRelativeFilePath(entryPath, "executorFreeze.entrypointPolicy key");
+      const folded = entryPath.toLowerCase();
+      assertValid(
+        !seenEntries.has(folded),
+        `duplicate executorFreeze.entrypointPolicy entry: ${entryPath}`,
+      );
+      seenEntries.add(folded);
+      assertValid(
+        isPlainObject(rule),
+        `executorFreeze.entrypointPolicy[${entryPath}] must be an object`,
+      );
+      if (rule.kind === "frozen-executor") continue;
+      if (rule.kind === "reviewed-check") {
+        assertCleanString(rule.reason, `executorFreeze.entrypointPolicy[${entryPath}].reason`);
+        continue;
+      }
+      throw new Error(
+        `Invalid RepoKitConfig: unsupported entrypointPolicy kind for ${entryPath}: ${String((rule as { kind?: unknown }).kind)}`,
+      );
+    }
+  }
+}
+
 function validateExecutorFreeze(freeze: ReviewApprovalConfig["executorFreeze"]): void {
   assertValid(isPlainObject(freeze), "reviewApproval.executorFreeze must be an object");
   assertValid(
@@ -129,26 +219,22 @@ function validateExecutorFreeze(freeze: ReviewApprovalConfig["executorFreeze"]):
       Array.isArray(freeze.frozenWorkspaceManifests),
       "executorFreeze.frozenWorkspaceManifests must be an array",
     );
+    const seenManifests = new Set<string>();
     for (const manifestPath of freeze.frozenWorkspaceManifests) {
       assertNormalizedRelativeFilePath(manifestPath, "executorFreeze.frozenWorkspaceManifests[]");
+      assertValid(
+        /^[^/].*\/package\.json$/.test(manifestPath),
+        `executorFreeze.frozenWorkspaceManifests entry must be a subdirectory package.json: ${manifestPath}`,
+      );
+      const folded = manifestPath.toLowerCase();
+      assertValid(
+        !seenManifests.has(folded),
+        `duplicate executorFreeze.frozenWorkspaceManifests entry: ${manifestPath}`,
+      );
+      seenManifests.add(folded);
     }
   }
-  if (freeze.privilegedWorkflowSecrets !== undefined) {
-    assertValid(
-      isPlainObject(freeze.privilegedWorkflowSecrets),
-      "executorFreeze.privilegedWorkflowSecrets must be an object",
-    );
-    for (const [workflowPath, secretNames] of Object.entries(freeze.privilegedWorkflowSecrets)) {
-      assertNormalizedRelativeFilePath(workflowPath, "privilegedWorkflowSecrets key");
-      assertNonEmptyStrings(secretNames, `privilegedWorkflowSecrets[${workflowPath}]`);
-      for (const secretName of secretNames) {
-        assertValid(
-          ENV_KEY_PATTERN.test(secretName),
-          `privilegedWorkflowSecrets[${workflowPath}] must use UPPER_SNAKE_CASE: ${secretName}`,
-        );
-      }
-    }
-  }
+  validateWorkflowFreezePolicies(freeze);
   if (freeze.frozenPackageJsonFields !== undefined) {
     assertNonEmptyStrings(freeze.frozenPackageJsonFields, "executorFreeze.frozenPackageJsonFields");
   }
