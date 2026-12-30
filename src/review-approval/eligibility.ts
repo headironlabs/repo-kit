@@ -173,10 +173,12 @@ function evaluateBranchTargetPolicy(
         `Pull requests targeting ${baseRef} must originate from a non-protected branch (found "${headRefName || "empty"}")`,
       );
     } else {
-      const bad = rule.allowedHeads.forbiddenPrefixes?.find((p) => headRefName.startsWith(p));
-      if (bad !== undefined)
+      const forbiddenPrefix = rule.allowedHeads.forbiddenPrefixes?.find((prefix) =>
+        headRefName.startsWith(prefix),
+      );
+      if (forbiddenPrefix !== undefined)
         reasons.push(
-          `Head branch "${headRefName}" uses forbidden prefix "${bad}" for base "${baseRef}"`,
+          `Head branch "${headRefName}" uses forbidden prefix "${forbiddenPrefix}" for base "${baseRef}"`,
         );
       else matched.push(rule);
     }
@@ -184,7 +186,7 @@ function evaluateBranchTargetPolicy(
   if (matched.length === 0) return { reasons, requireProviderReview: true };
   return {
     reasons: [],
-    requireProviderReview: !matched.every((r) => r.requireProviderReview === false),
+    requireProviderReview: !matched.every((rule) => rule.requireProviderReview === false),
   };
 }
 
