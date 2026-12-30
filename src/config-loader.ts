@@ -23,16 +23,15 @@ const ASCII_CONTROL_PATTERN = /[\x00-\x1f\x7f]/;
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:/;
 const MAX_CONFIG_BYTES = 256 * 1024;
 const MAX_CONFIG_AST_DEPTH = 64;
+const MAX_EVALUATED_AST_NODES = 10_000;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 interface StaticEvalContext {
   readonly sourceFile: ts.SourceFile;
   readonly label: string;
-  readonly constants: Map<
-    string,
-    { readonly value: unknown; readonly termSpans: StaticConfigSourceSpan[] }
-  >;
+  readonly constants: Map<string, ts.Expression>;
+  readonly budget: { count: number };
 }
 
 interface StaticEvalResult {
@@ -196,6 +195,10 @@ function evaluateStaticExpression(
   captureTermSpans: boolean,
 ): StaticEvalResult {
   const { label, sourceFile } = context;
+  context.budget.count += 1;
+  if (context.budget.count > MAX_EVALUATED_AST_NODES) {
+    throw new Error(`Config file "${label}" exceeds maximum evaluated AST node budget`);
+  }
   if (depth > MAX_CONFIG_AST_DEPTH) {
     throw new Error(`Config file "${label}" exceeds maximum nesting depth`);
   }
@@ -203,10 +206,7 @@ function evaluateStaticExpression(
   if (ts.isIdentifier(node)) {
     const binding = context.constants.get(node.text);
     if (binding !== undefined) {
-      return {
-        value: structuredClone(binding.value),
-        termSpans: captureTermSpans ? [...binding.termSpans] : [],
-      };
+      return evaluateStaticExpression(binding, context, depth + 1, pathSegments, captureTermSpans);
     }
     throw new Error(`Config file "${label}" contains disallowed identifier "${node.text}"`);
   }
@@ -299,9 +299,23 @@ function registerConstDeclaration(
     if (name === "defineRepoKitConfig" || FORBIDDEN_KEYS.has(name) || context.constants.has(name)) {
       throw new Error(`Config file "${label}" contains invalid or duplicate const "${name}"`);
     }
-    const evaluated = evaluateStaticExpression(declaration.initializer, context, 0, [], true);
-    context.constants.set(name, evaluated);
+    evaluateStaticExpression(declaration.initializer, context, 0, [], false);
+    context.constants.set(name, declaration.initializer);
   }
+}
+
+function deduplicateSourceSpans(
+  spans: readonly StaticConfigSourceSpan[],
+): StaticConfigSourceSpan[] {
+  const seen = new Set<string>();
+  const unique: StaticConfigSourceSpan[] = [];
+  for (const span of spans) {
+    const key = `${span.start}:${span.end}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(span);
+  }
+  return unique;
 }
 
 function parseStaticConfigObject(
@@ -327,6 +341,7 @@ function parseStaticConfigObject(
     sourceFile,
     label: configRelativePath,
     constants: new Map(),
+    budget: { count: 0 },
   };
   let importedDefineHelper = false;
   let exportAssignment: ts.ExportAssignment | undefined;
@@ -383,7 +398,9 @@ function parseStaticConfigObject(
           .map((item) => item.toLowerCase())
       : [],
   );
-  const directTermSpans = rootEval.termSpans.filter((span) => termSet.has(span.text.toLowerCase()));
+  const directTermSpans = deduplicateSourceSpans(
+    rootEval.termSpans.filter((span) => termSet.has(span.text.toLowerCase())),
+  );
   return { parsedObject: rootEval.value, forbiddenRepoTermSpans: directTermSpans };
 }
 

@@ -370,6 +370,40 @@ describe("runGuardrailsCli policy declarations and entrypoint", () => {
       true,
     ));
 
+  it("masks inline forbiddenRepoTerms on exported const config without masking other fields", () =>
+    withTempDirectory(
+      "repo-kit-cli-const-policy-",
+      async (root) => {
+        const cleanConstConfig = [
+          "const config = {",
+          '  identity: { repository: "acme/ledger", repositoryId: 101, organizationId: 202, operatorActorIds: [303], app: { id: 1, slug: "bot", displayName: "clean", botLogin: "bot[bot]" } },',
+          '  guardrails: { limits: { mode: "zero-debt" }, naming: { forbiddenRepoTerms: ["disallowed-term"] } },',
+          "};",
+          "export default config;",
+          "",
+        ].join("\n");
+        writeFileSync(join(root, "repo-kit.config.ts"), cleanConstConfig, "utf8");
+        writeFileSync(join(root, "index.ts"), "export const ok = 1;\n", "utf8");
+        execFileSync("git", ["add", "."], { cwd: root });
+
+        const cleanCapture = createMemoryIo();
+        assert.equal(await runGuardrailsCli(["--workspace-root", root], cleanCapture.io), 0);
+        assert.match(cleanCapture.stdout.join(""), /0 violations/);
+
+        const dirtyConstConfig = cleanConstConfig.replace(
+          'displayName: "clean"',
+          'displayName: "disallowed-term"',
+        );
+        writeFileSync(join(root, "repo-kit.config.ts"), dirtyConstConfig, "utf8");
+        execFileSync("git", ["add", "repo-kit.config.ts"], { cwd: root });
+
+        const dirtyCapture = createMemoryIo();
+        assert.equal(await runGuardrailsCli(["--workspace-root", root], dirtyCapture.io), 1);
+        assert.match(dirtyCapture.stdout.join(""), /repo-kit\.config\.ts/);
+      },
+      true,
+    ));
+
   it("executes when invoked directly through a symlinked entrypoint", () =>
     withTempDirectory("repo-kit-cli-symlink-", async (root) => {
       if (process.platform === "win32") return;
