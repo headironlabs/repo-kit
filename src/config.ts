@@ -100,6 +100,7 @@ export interface BranchAdmissionRule {
         readonly forbiddenPrefixes?: readonly string[];
       }
     | { readonly kind: "exact"; readonly branch: string };
+  readonly requireProviderReview?: boolean;
 }
 
 export interface ReviewProvidersConfig {

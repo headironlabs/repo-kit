@@ -38,6 +38,7 @@ export default defineRepoKitConfig({
       {
         base: "main",
         allowedHeads: { kind: "exact", branch: "dev" },
+        requireProviderReview: false,
       },
     ],
     reviewProviders: {
