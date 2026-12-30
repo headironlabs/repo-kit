@@ -1,4 +1,5 @@
 import type { BranchAdmissionRule, RepoKitConfig } from "../config.ts";
+import { parseStrictIsoTimestamp } from "./approval-intent.ts";
 import {
   GITHUB_ACTIONS_APP_ID,
   evaluateRequiredChecks,
@@ -29,7 +30,7 @@ export {
   type WorkflowRunSummary,
 };
 
-export type ApprovalMode = "verify" | "approve";
+export type ApprovalMode = "verify" | "intent" | "approve" | "invalidate";
 
 const HEX_COMMIT_SHA_PATTERN = /^[a-f0-9]{40}$/;
 
@@ -223,8 +224,22 @@ export function evaluateEligibility(
   if (!HEX_COMMIT_SHA_PATTERN.test(input.headSha)) {
     reasons.push(`Invalid pull request head SHA: ${input.headSha}`);
   }
-  if (input.mode === "approve" && input.confirmedHead !== input.headSha) {
-    reasons.push(`Approve requires confirmed_head matching current head ${input.headSha}`);
+  switch (input.mode) {
+    case "approve":
+      if (input.confirmedHead !== input.headSha) {
+        reasons.push(`Approve requires confirmed_head matching current head ${input.headSha}`);
+      }
+      break;
+    case "intent":
+      if (input.confirmedHead !== undefined && input.confirmedHead !== input.headSha) {
+        reasons.push(`Intent requires confirmed_head matching current head ${input.headSha}`);
+      }
+      break;
+    case "invalidate":
+      reasons.push(
+        'Mode "invalidate" withdraws stale approvals rather than evaluating eligibility',
+      );
+      break;
   }
   if (!input.dismissStaleReviewsOnPush) {
     reasons.push(
@@ -335,34 +350,42 @@ export interface LiveBotApproval {
   readonly commitId: string;
 }
 
-const ISO_TIMESTAMP_PATTERN =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+interface ParsedBotReview {
+  readonly id: number;
+  readonly state: string;
+  readonly commitId: string;
+  readonly timestamp: number;
+}
 
-function parseStrictIsoTimestamp(value: unknown, label: string): number {
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new Error(`Invalid ${label}: missing or empty timestamp`);
+const POSITIVE_INTEGER_PATTERN = /^[1-9][0-9]*$/;
+
+function collectBotReviews(
+  reviews: readonly unknown[],
+  botLogin: string,
+  excludedStates: ReadonlySet<string>,
+  approvedOnly = false,
+): ParsedBotReview[] {
+  const targetLogin = botLogin.trim().toLowerCase();
+  const parsed: ParsedBotReview[] = [];
+  for (const rawReview of reviews) {
+    const review = asObject(rawReview);
+    const user = asObject(review?.user);
+    if (!review || !user || user.type !== "Bot") continue;
+    const login = typeof user.login === "string" ? user.login.trim().toLowerCase() : "";
+    const state = typeof review.state === "string" ? review.state.toUpperCase() : "";
+    if (
+      login !== targetLogin ||
+      excludedStates.has(state) ||
+      (approvedOnly && state !== "APPROVED")
+    )
+      continue;
+    if (typeof review.id !== "number" || !Number.isSafeInteger(review.id) || review.id <= 0) {
+      throw new Error(`Invalid bot review ID for ${botLogin}: ${String(review.id)}`);
+    }
+    const timestamp = parseStrictIsoTimestamp(review.submitted_at, "bot review submitted_at");
+    const commitId = typeof review.commit_id === "string" ? review.commit_id : "";
+    parsed.push({ id: review.id, state, commitId, timestamp });
   }
-  const trimmed = value.trim();
-  const match = ISO_TIMESTAMP_PATTERN.exec(trimmed);
-  if (!match) throw new Error(`Invalid ${label}: malformed ISO timestamp "${trimmed}"`);
-  const [year, month, day, hour, minute, second] = match.slice(1, 7).map(Number);
-  const offsetHours = match[7] ? Number(match[8]) : 0;
-  const offsetMinutes = match[7] ? Number(match[9]) : 0;
-  const utcDate = new Date(Date.UTC(year!, month! - 1, day!, hour!, minute!, second!));
-  if (
-    utcDate.getUTCFullYear() !== year ||
-    utcDate.getUTCMonth() !== month! - 1 ||
-    utcDate.getUTCDate() !== day ||
-    utcDate.getUTCHours() !== hour ||
-    utcDate.getUTCMinutes() !== minute ||
-    utcDate.getUTCSeconds() !== second ||
-    offsetHours > 23 ||
-    offsetMinutes > 59
-  ) {
-    throw new Error(`Invalid ${label}: out-of-range ISO timestamp "${trimmed}"`);
-  }
-  const parsed = Date.parse(trimmed);
-  if (!Number.isFinite(parsed)) throw new Error(`Invalid ${label}: unparseable "${trimmed}"`);
   return parsed;
 }
 
@@ -372,27 +395,7 @@ export function findFreshBotApproval(
   headSha: string,
   latestBaseChangeAt: string | null = null,
 ): LiveBotApproval | null {
-  const targetLogin = botLogin.trim().toLowerCase();
-  const decisive: Array<{
-    readonly timestamp: number;
-    readonly id: number;
-    readonly state: string;
-    readonly commitId: string;
-  }> = [];
-  for (const rawReview of reviews) {
-    const review = asObject(rawReview);
-    const user = asObject(review?.user);
-    if (!review || !user || user.type !== "Bot") continue;
-    const login = typeof user.login === "string" ? user.login.trim().toLowerCase() : "";
-    const state = typeof review.state === "string" ? review.state.toUpperCase() : "";
-    if (login !== targetLogin || state === "COMMENTED" || state === "PENDING") continue;
-    if (typeof review.id !== "number" || !Number.isSafeInteger(review.id) || review.id <= 0) {
-      throw new Error(`Invalid bot review ID for ${botLogin}: ${String(review.id)}`);
-    }
-    const timestamp = parseStrictIsoTimestamp(review.submitted_at, "bot review submitted_at");
-    const commitId = typeof review.commit_id === "string" ? review.commit_id : "";
-    decisive.push({ timestamp, id: review.id, state, commitId });
-  }
+  const decisive = collectBotReviews(reviews, botLogin, new Set(["COMMENTED", "PENDING"]));
   decisive.sort((left, right) => left.timestamp - right.timestamp || left.id - right.id);
   const latest = decisive.at(-1);
   if (!latest || latest.state !== "APPROVED" || latest.commitId !== headSha) return null;
@@ -403,4 +406,87 @@ export function findFreshBotApproval(
     return null;
   }
   return { id: latest.id, commitId: latest.commitId };
+}
+
+export function findStaleBotApprovals(
+  reviews: readonly unknown[],
+  botLogin: string,
+  headSha: string,
+  latestBaseChangeAt: string | null = null,
+): LiveBotApproval[] {
+  const baseMs =
+    latestBaseChangeAt === null
+      ? null
+      : parseStrictIsoTimestamp(latestBaseChangeAt, "latestBaseChangeAt");
+  return collectBotReviews(reviews, botLogin, new Set(["COMMENTED", "PENDING"]), true)
+    .filter((r) => r.commitId !== headSha || (baseMs !== null && r.timestamp <= baseMs))
+    .map(({ id, commitId }) => ({ id, commitId }));
+}
+
+function parsePositiveSafeInteger(rawValue: string | number | undefined, label: string): number {
+  const parsed =
+    typeof rawValue === "number"
+      ? rawValue
+      : typeof rawValue === "string" && POSITIVE_INTEGER_PATTERN.test(rawValue)
+        ? Number(rawValue)
+        : Number.NaN;
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) throw new Error(`Invalid or missing ${label}`);
+  return parsed;
+}
+
+function isGitHubActionsEnvironment(env: Readonly<Record<string, string | undefined>>): boolean {
+  const rawFlag = env.GITHUB_ACTIONS;
+  if (rawFlag === undefined || rawFlag === "" || rawFlag === "false") return false;
+  if (rawFlag === "true") return true;
+  throw new Error(`Invalid GITHUB_ACTIONS value "${rawFlag}" (expected "true", "false", or empty)`);
+}
+
+function assertEnvironmentInteger(
+  env: Readonly<Record<string, string | undefined>>,
+  key: string,
+  expected: number,
+): void {
+  const actual = parsePositiveSafeInteger(env[key], key);
+  if (actual !== expected) throw new Error(`${key} ${actual} does not match ${expected}`);
+}
+
+export function validateWorkflowContext(
+  config: Readonly<RepoKitConfig>,
+  environment: Readonly<Record<string, string | undefined>>,
+  actorIdOverride?: number | string,
+): number {
+  const allowedActors = new Set(config.identity.operatorActorIds);
+  const envActorRaw = environment.GITHUB_ACTOR_ID;
+  if (actorIdOverride === undefined && envActorRaw === undefined)
+    throw new Error("Missing operator actor identifier (GITHUB_ACTOR_ID)");
+  const envActor =
+    envActorRaw === undefined
+      ? undefined
+      : parsePositiveSafeInteger(envActorRaw, "GITHUB_ACTOR_ID");
+  const explicit =
+    actorIdOverride === undefined
+      ? undefined
+      : parsePositiveSafeInteger(actorIdOverride, "actorId");
+  if (envActor !== undefined && explicit !== undefined && envActor !== explicit)
+    throw new Error("Configured actorId does not match GITHUB_ACTOR_ID");
+  const resolvedActorId = explicit ?? envActor!;
+  if (!allowedActors.has(resolvedActorId))
+    throw new Error(`Operator actor ID ${resolvedActorId} is not allowed for this repository`);
+  if (!isGitHubActionsEnvironment(environment)) return resolvedActorId;
+  if (environment.GITHUB_REPOSITORY !== config.identity.repository)
+    throw new Error(
+      `GITHUB_REPOSITORY "${environment.GITHUB_REPOSITORY ?? ""}" does not match "${config.identity.repository}"`,
+    );
+  assertEnvironmentInteger(environment, "GITHUB_REPOSITORY_ID", config.identity.repositoryId);
+  assertEnvironmentInteger(
+    environment,
+    "GITHUB_REPOSITORY_OWNER_ID",
+    config.identity.organizationId,
+  );
+  const controlBranch = config.reviewApproval?.controlBranch;
+  if (!controlBranch) throw new Error("reviewApproval.controlBranch is required in GitHub Actions");
+  const expectedRef = `refs/heads/${controlBranch}`;
+  if (environment.GITHUB_REF !== expectedRef)
+    throw new Error(`GITHUB_REF "${environment.GITHUB_REF ?? ""}" does not match "${expectedRef}"`);
+  return resolvedActorId;
 }

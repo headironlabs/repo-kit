@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import * as primitives from "./primitives.ts";
 
 const MODULE_DIRECTORY = dirname(fileURLToPath(import.meta.url));
-const RELATIVE_SPECIFIER_PATTERN = /(?:import|export)\s+[\s\S]*?\s+from\s+["'](\.[^"']+)["']/g;
 const FORBIDDEN_MODULES = [
   "executor-",
   "workflow-runner",
@@ -22,10 +22,11 @@ function collectTransitiveLocalImports(entryPath: string): string[] {
     const current = queue.shift()!;
     if (visited.has(current)) continue;
     visited.add(current);
-    const source = readFileSync(current, "utf8");
-    for (const match of source.matchAll(RELATIVE_SPECIFIER_PATTERN)) {
-      const target = resolve(dirname(current), match[1]!);
-      if (!visited.has(target)) queue.push(target);
+    const info = ts.preProcessFile(readFileSync(current, "utf8"), true, true);
+    for (const entry of info.importedFiles) {
+      if (!entry.fileName.startsWith(".")) continue;
+      const target = resolve(dirname(current), entry.fileName);
+      if (existsSync(target) && !visited.has(target)) queue.push(target);
     }
   }
   return [...visited].sort();
@@ -51,11 +52,28 @@ describe("review-approval primitives barrel", () => {
       "evaluateRequiredChecks",
       "verifyCubicReviewPublication",
       "fetchProviderEvidence",
+      "serializeApprovalIntent",
+      "parseApprovalIntent",
+      "readApprovalIntentFile",
+      "writeApprovalIntentFile",
+      "assertApprovalIntentMatches",
     ]) {
       assert.equal(
         typeof (primitives as Record<string, unknown>)[exportName],
         "function",
         `Expected primitives export "${exportName}" to be a function`,
+      );
+    }
+
+    for (const forbiddenExport of [
+      "dismissBotReview",
+      "dismissStaleBotReviews",
+      "withInstallationToken",
+    ]) {
+      assert.equal(
+        forbiddenExport in primitives,
+        false,
+        `Expected primitives barrel to omit write helper "${forbiddenExport}"`,
       );
     }
 
