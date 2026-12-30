@@ -53,29 +53,36 @@ function isTrustedWorkflow(
   );
 }
 
-function hasProvidedTimestampPredatingBase(
+function evaluateAttemptFreshness(
   run: CheckRunSummary,
   workflow: WorkflowRunSummary | undefined,
   baseChangeMs: number,
-  requireTimestamp: boolean,
-): "fresh" | "missing" | "stale" {
-  const candidates: string[] = [];
-  if (run.startedAt !== undefined && run.startedAt !== null) {
-    candidates.push(run.startedAt);
+): boolean {
+  const attemptTimestamp =
+    run.startedAt !== undefined && run.startedAt !== null
+      ? run.startedAt
+      : workflow?.createdAt !== undefined && workflow.createdAt !== null
+        ? workflow.createdAt
+        : null;
+  if (attemptTimestamp === null) return false;
+  const parsed = Date.parse(attemptTimestamp);
+  return Number.isFinite(parsed) && parsed > baseChangeMs;
+}
+
+function selectLatestAuthoritativeRun(
+  matchingRuns: readonly CheckRunSummary[],
+): CheckRunSummary | null {
+  if (matchingRuns.length === 1) return matchingRuns[0]!;
+  if (
+    !matchingRuns.every(
+      (run) => typeof run.id === "number" && Number.isSafeInteger(run.id) && run.id > 0,
+    )
+  ) {
+    return null;
   }
-  if (workflow?.createdAt !== undefined && workflow.createdAt !== null) {
-    candidates.push(workflow.createdAt);
-  }
-  if (candidates.length === 0) {
-    return requireTimestamp ? "missing" : "fresh";
-  }
-  for (const rawTimestamp of candidates) {
-    const parsed = Date.parse(rawTimestamp);
-    if (!Number.isFinite(parsed) || parsed <= baseChangeMs) {
-      return "stale";
-    }
-  }
-  return "fresh";
+  const uniqueIds = new Set(matchingRuns.map((run) => run.id!));
+  if (uniqueIds.size !== matchingRuns.length) return null;
+  return matchingRuns.reduce((latest, current) => (current.id! > latest.id! ? current : latest));
 }
 
 function evaluateTrailingSuccessOrSkippedRuns(
@@ -132,6 +139,13 @@ function evaluateTrailingSuccessOrSkippedRuns(
   }
   const latestSuccessWorkflow = matchedWorkflows.get(latestSuccessRun);
   if (matchedWorkflows.size > 0) {
+    const allWorkflowIdsValid = [...matchedWorkflows.values()].every(
+      (run) => Number.isSafeInteger(run.id) && run.id > 0,
+    );
+    if (!allWorkflowIdsValid) {
+      reasons.push(`Required Actions check "${required.context}" has invalid workflow run IDs`);
+      return;
+    }
     const uniqueWorkflowDefinitions = new Set(
       [...matchedWorkflows.values()].map((run) => `${run.workflowId ?? "null"}:${run.path ?? ""}`),
     );
@@ -179,18 +193,13 @@ function evaluateTrailingSuccessOrSkippedRuns(
       }
     }
   }
-  if (baseChangeMs !== null) {
-    const freshness = hasProvidedTimestampPredatingBase(
-      latestSuccessRun,
-      latestSuccessWorkflow,
-      baseChangeMs,
-      trailingRuns.length > 0,
+  if (
+    baseChangeMs !== null &&
+    !evaluateAttemptFreshness(latestSuccessRun, latestSuccessWorkflow, baseChangeMs)
+  ) {
+    reasons.push(
+      `Required check "${required.context}"${appSuffix} predates latest pull request base-branch change`,
     );
-    if (freshness !== "fresh") {
-      reasons.push(
-        `Required check "${required.context}"${appSuffix} predates latest pull request base-branch change`,
-      );
-    }
   }
 }
 
@@ -280,12 +289,13 @@ function evaluateSingleRequiredCheck(
   );
   if (allSucceeded) {
     if (baseChangeMs !== null) {
-      const stale = matchingRuns.some(
-        (run) =>
-          hasProvidedTimestampPredatingBase(run, matchedWorkflows.get(run), baseChangeMs, false) !==
-          "fresh",
-      );
-      if (stale) {
+      const latestPassing = selectLatestAuthoritativeRun(matchingRuns);
+      const isFresh = latestPassing
+        ? evaluateAttemptFreshness(latestPassing, matchedWorkflows.get(latestPassing), baseChangeMs)
+        : matchingRuns.every((run) =>
+            evaluateAttemptFreshness(run, matchedWorkflows.get(run), baseChangeMs),
+          );
+      if (!isFresh) {
         reasons.push(
           `Required check "${required.context}"${appSuffix} predates latest pull request base-branch change`,
         );

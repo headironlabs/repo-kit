@@ -184,7 +184,9 @@ describe("evaluateRequiredChecks trailing skipped runs", () => {
     );
     assert.ok(onlySkipped.some((reason) => reason.includes("not passing")));
   });
+});
 
+describe("evaluateRequiredChecks freshness and workflow IDs", () => {
   it("rejects invalid base-branch change timestamp and stale passing runs", () => {
     const invalidBase = evaluateRequiredChecks(
       BASE_CONFIG,
@@ -201,5 +203,59 @@ describe("evaluateRequiredChecks trailing skipped runs", () => {
       ),
     );
     assert.ok(staleSuccess.some((reason) => reason.includes("predates")));
+
+    const rerunAfterBaseChange = evaluateRequiredChecks(
+      BASE_CONFIG,
+      makeInput(
+        [makeCheckRun(10, 100, "SUCCESS", "2026-01-01T00:10:00Z")],
+        [makeWorkflowRun(1000, 100, "SUCCESS", "2026-01-01T00:01:00Z")],
+        "2026-01-01T00:05:00Z",
+      ),
+    );
+    assert.deepEqual(rerunAfterBaseChange, []);
+
+    const historicalThenFreshSuccess = evaluateRequiredChecks(
+      BASE_CONFIG,
+      makeInput(
+        [
+          makeCheckRun(10, 100, "SUCCESS", "2026-01-01T00:01:00Z"),
+          makeCheckRun(11, 101, "SUCCESS", "2026-01-01T00:10:00Z"),
+        ],
+        [
+          makeWorkflowRun(1000, 100, "SUCCESS", "2026-01-01T00:01:00Z"),
+          makeWorkflowRun(1001, 101, "SUCCESS", "2026-01-01T00:10:00Z"),
+        ],
+        "2026-01-01T00:05:00Z",
+      ),
+    );
+    assert.deepEqual(historicalThenFreshSuccess, []);
+
+    const missingSuccessTimestamp = evaluateRequiredChecks(
+      BASE_CONFIG,
+      makeInput(
+        [
+          {
+            id: 10,
+            name: "CI",
+            appId: GITHUB_ACTIONS_APP_ID,
+            checkSuiteId: 100,
+            status: "COMPLETED",
+            conclusion: "SUCCESS",
+          },
+        ],
+        [{ ...makeWorkflowRun(1000, 100, "SUCCESS"), createdAt: null }],
+        "2026-01-01T00:05:00Z",
+      ),
+    );
+    assert.ok(missingSuccessTimestamp.some((reason) => reason.includes("predates")));
+
+    const zeroWorkflowId = evaluateRequiredChecks(
+      BASE_CONFIG,
+      makeInput(
+        [makeCheckRun(10, 100, "SUCCESS"), makeCheckRun(11, 101, "SKIPPED")],
+        [makeWorkflowRun(0, 100, "SUCCESS"), makeWorkflowRun(1001, 101, "SKIPPED")],
+      ),
+    );
+    assert.ok(zeroWorkflowId.some((reason) => reason.includes("invalid workflow run IDs")));
   });
 });

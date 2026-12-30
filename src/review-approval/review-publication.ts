@@ -25,7 +25,7 @@ export interface ProviderEvidenceSnapshot {
 
 const CODEX_LOGINS = new Set(["chatgpt-codex-connector", "chatgpt-codex-connector[bot]"]);
 const CUBIC_LOGINS = new Set(["cubic-dev-ai", "cubic-dev-ai[bot]"]);
-const REVIEW_PROVENANCE_QUERY = `query($id:ID!){node(id:$id){__typename ... on PullRequestReview{id fullDatabaseId state body submittedAt createdAt publishedAt updatedAt lastEditedAt includesCreatedEdit commit{oid} author{__typename login ... on Bot{databaseId} ... on User{databaseId}} editor{__typename login ... on Bot{databaseId} ... on User{databaseId}}}}}`;
+const REVIEW_PROVENANCE_QUERY = `query($id:ID!){node(id:$id){__typename ... on PullRequestReview{id fullDatabaseId state body submittedAt createdAt publishedAt updatedAt lastEditedAt includesCreatedEdit commit{oid} author{__typename login ... on Bot{databaseId} ... on User{databaseId}} editor{__typename login ... on Bot{databaseId} ... on User{databaseId}} userContentEdits(first:100){totalCount pageInfo{hasNextPage} nodes{editedAt editor{__typename login ... on Bot{databaseId} ... on User{databaseId}}}}}}}`;
 
 const str = (value: unknown): string | null => (typeof value === "string" ? value : null);
 
@@ -43,6 +43,80 @@ function isBot(user: unknown, knownId: number, logins: ReadonlySet<string>): boo
 function isCubicGraphqlBot(actor: unknown): boolean {
   const record = gh.asObject(actor);
   return record?.__typename === "Bot" && record.databaseId === CUBIC_BOT_USER_ID;
+}
+
+function readOptionalIso(
+  record: JsonObject,
+  key: string,
+):
+  | { readonly ok: true; readonly iso: string | null; readonly ms: number | null }
+  | { readonly ok: false } {
+  const value = record[key];
+  if (value === null || value === undefined) return { ok: true, iso: null, ms: null };
+  if (typeof value !== "string") return { ok: false };
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return { ok: false };
+  return { ok: true, iso: value, ms: parsed };
+}
+
+function readRequiredIso(
+  value: unknown,
+): { readonly ok: true; readonly iso: string; readonly ms: number } | { readonly ok: false } {
+  if (typeof value !== "string") return { ok: false };
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return { ok: false };
+  return { ok: true, iso: value, ms: parsed };
+}
+
+function verifyEditHistory(
+  node: JsonObject,
+  createdMs: number | null,
+  updatedMs: number,
+  editDetected: boolean,
+): { readonly valid: boolean; readonly latestEditIso: string | null } {
+  const editsConnection = gh.asObject(node.userContentEdits);
+  if (!editsConnection) {
+    return { valid: !editDetected, latestEditIso: null };
+  }
+  const pageInfo = gh.asObject(editsConnection.pageInfo);
+  const totalCount = editsConnection.totalCount;
+  const nodes = editsConnection.nodes;
+  if (
+    typeof totalCount !== "number" ||
+    !Number.isSafeInteger(totalCount) ||
+    totalCount < 0 ||
+    pageInfo?.hasNextPage !== false ||
+    !Array.isArray(nodes) ||
+    nodes.length !== totalCount
+  ) {
+    return { valid: false, latestEditIso: null };
+  }
+  const anyEdit = editDetected || totalCount > 0;
+  if (anyEdit && !isCubicGraphqlBot(node.editor)) {
+    return { valid: false, latestEditIso: null };
+  }
+  if (anyEdit && totalCount === 0) {
+    return { valid: false, latestEditIso: null };
+  }
+  let latestEditIso: string | null = null;
+  let latestEditMs = Number.NEGATIVE_INFINITY;
+  for (const rawEdit of nodes) {
+    const edit = gh.asObject(rawEdit);
+    if (!edit || !isCubicGraphqlBot(edit.editor)) return { valid: false, latestEditIso: null };
+    const editedAt = readRequiredIso(edit.editedAt);
+    if (
+      !editedAt.ok ||
+      editedAt.ms > updatedMs ||
+      (createdMs !== null && editedAt.ms < createdMs)
+    ) {
+      return { valid: false, latestEditIso: null };
+    }
+    if (editedAt.ms >= latestEditMs) {
+      latestEditMs = editedAt.ms;
+      latestEditIso = editedAt.iso;
+    }
+  }
+  return { valid: true, latestEditIso };
 }
 
 function selectReceipt(
@@ -79,17 +153,18 @@ export async function verifyCubicReviewPublication(
   headSha: string,
   options: Options,
 ): Promise<CubicReviewReportEvidence> {
-  const submittedAt = str(latestCubic.submitted_at);
+  const restSubmitted = readRequiredIso(latestCubic.submitted_at);
   const baseReport: CubicReviewReportEvidence = {
     commitSha: String(latestCubic.commit_id),
     state: String(latestCubic.state ?? ""),
     body: String(latestCubic.body),
-    submittedAt,
-    effectivePublishedAt: submittedAt,
+    submittedAt: restSubmitted.ok ? restSubmitted.iso : null,
+    effectivePublishedAt: restSubmitted.ok ? restSubmitted.iso : null,
   };
   const nodeId = str(latestCubic.node_id);
   const reviewId = latestCubic.id;
   if (
+    !restSubmitted.ok ||
     !nodeId ||
     nodeId.trim().length === 0 ||
     typeof reviewId !== "number" ||
@@ -109,59 +184,77 @@ export async function verifyCubicReviewPublication(
   }
   const commitRecord = gh.asObject(node.commit);
   if (
+    (typeof node.id === "string" && node.id !== nodeId) ||
     String(node.fullDatabaseId ?? "") !== String(reviewId) ||
     commitRecord?.oid !== headSha ||
     node.body !== baseReport.body ||
     String(node.state ?? "").toUpperCase() !== baseReport.state.toUpperCase() ||
-    !isCubicGraphqlBot(node.author)
+    !isCubicGraphqlBot(node.author) ||
+    typeof node.includesCreatedEdit !== "boolean"
   ) {
     return { ...baseReport, tampered: true };
   }
-  const nodeSubmittedAt = str(node.submittedAt);
-  const nodeCreatedAt = str(node.createdAt);
-  const nodePublishedAt = str(node.publishedAt);
-  const nodeUpdatedAt = str(node.updatedAt);
-  const nodeLastEditedAt = str(node.lastEditedAt);
-  const submittedMs = nodeSubmittedAt ? Date.parse(nodeSubmittedAt) : Number.NaN;
-  const updatedMs = nodeUpdatedAt ? Date.parse(nodeUpdatedAt) : Number.NaN;
-  if (!Number.isFinite(submittedMs) || !Number.isFinite(updatedMs) || submittedMs > updatedMs) {
+  const nodeSubmitted = readRequiredIso(node.submittedAt);
+  const nodeUpdated = readRequiredIso(node.updatedAt);
+  const nodeCreated = readOptionalIso(node, "createdAt");
+  const nodePublished = readOptionalIso(node, "publishedAt");
+  const nodeLastEdited = readOptionalIso(node, "lastEditedAt");
+  if (
+    !nodeSubmitted.ok ||
+    !nodeUpdated.ok ||
+    !nodeCreated.ok ||
+    !nodePublished.ok ||
+    !nodeLastEdited.ok ||
+    restSubmitted.ms !== nodeSubmitted.ms ||
+    nodeSubmitted.ms > nodeUpdated.ms
+  ) {
     return { ...baseReport, tampered: true };
   }
-  let createdMs: number | null = null;
-  if (nodeCreatedAt !== null) {
-    createdMs = Date.parse(nodeCreatedAt);
-    if (!Number.isFinite(createdMs) || createdMs > submittedMs) {
-      return { ...baseReport, tampered: true };
-    }
-  }
-  if (nodePublishedAt !== null) {
-    const publishedMs = Date.parse(nodePublishedAt);
-    if (
-      !Number.isFinite(publishedMs) ||
-      publishedMs > submittedMs ||
-      (createdMs !== null && createdMs > publishedMs)
-    ) {
-      return { ...baseReport, tampered: true };
-    }
-  }
-  const hasEdit =
-    node.includesCreatedEdit === true || nodeLastEditedAt !== null || updatedMs > submittedMs;
-  if (hasEdit && !isCubicGraphqlBot(node.editor)) {
+  if (nodeCreated.ms !== null && nodeCreated.ms > nodeUpdated.ms) {
     return { ...baseReport, tampered: true };
   }
-  if (nodeLastEditedAt !== null && !Number.isFinite(Date.parse(nodeLastEditedAt))) {
+  if (
+    nodePublished.ms !== null &&
+    (nodePublished.ms > nodeUpdated.ms ||
+      (nodeCreated.ms !== null && nodeCreated.ms > nodePublished.ms))
+  ) {
     return { ...baseReport, tampered: true };
+  }
+  const originFloorMs = Math.min(
+    nodeSubmitted.ms,
+    ...(nodeCreated.ms !== null ? [nodeCreated.ms] : []),
+  );
+  const initialCeilingMs = Math.max(
+    nodeSubmitted.ms,
+    nodeCreated.ms ?? nodeSubmitted.ms,
+    nodePublished.ms ?? nodeSubmitted.ms,
+  );
+  if (
+    nodeLastEdited.ms !== null &&
+    (nodeLastEdited.ms < originFloorMs || nodeLastEdited.ms > nodeUpdated.ms)
+  ) {
+    return { ...baseReport, tampered: true };
+  }
+  const editDetected =
+    node.includesCreatedEdit ||
+    nodeLastEdited.iso !== null ||
+    node.editor !== null ||
+    nodeUpdated.ms > initialCeilingMs;
+  const history = verifyEditHistory(node, originFloorMs, nodeUpdated.ms, editDetected);
+  if (!history.valid) {
+    return { ...baseReport, submittedAt: nodeSubmitted.iso, tampered: true };
   }
   const effectivePublishedAt =
     pickLatestIsoTimestamp([
-      submittedAt,
-      nodeSubmittedAt,
-      nodePublishedAt,
-      nodeLastEditedAt,
-      nodeUpdatedAt,
-    ]) ?? submittedAt;
+      nodeSubmitted.iso,
+      nodePublished.iso,
+      nodeLastEdited.iso,
+      history.latestEditIso,
+      nodeUpdated.iso,
+    ]) ?? nodeSubmitted.iso;
   return {
     ...baseReport,
+    submittedAt: nodeSubmitted.iso,
     effectivePublishedAt,
     tampered: false,
   };

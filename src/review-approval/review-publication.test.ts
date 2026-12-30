@@ -44,6 +44,7 @@ function makeNode(overrides: Record<string, unknown> = {}): Record<string, unkno
     commit: { oid: HEAD_SHA },
     author: { __typename: "Bot", databaseId: CUBIC_BOT_USER_ID, login: "cubic-dev-ai" },
     editor: null,
+    userContentEdits: { totalCount: 0, pageInfo: { hasNextPage: false }, nodes: [] },
     ...overrides,
   };
 }
@@ -89,11 +90,48 @@ describe("verifyCubicReviewPublication", () => {
           lastEditedAt: "2026-01-01T00:09:00Z",
           updatedAt: "2026-01-01T00:09:00Z",
           editor: { __typename: "Bot", databaseId: CUBIC_BOT_USER_ID, login: "cubic-dev-ai" },
+          userContentEdits: {
+            totalCount: 1,
+            pageInfo: { hasNextPage: false },
+            nodes: [
+              {
+                editedAt: "2026-01-01T00:09:00Z",
+                editor: { __typename: "Bot", databaseId: CUBIC_BOT_USER_ID, login: "cubic-dev-ai" },
+              },
+            ],
+          },
         }),
       ),
     });
     assert.equal(selfEdited.tampered, false);
     assert.equal(selfEdited.effectivePublishedAt, "2026-01-01T00:09:00Z");
+
+    const humanThenBotEdit = await verifyCubicReviewPublication(makeReview(), HEAD_SHA, {
+      token: "tok",
+      fetchImpl: makeGraphqlFetch(
+        makeNode({
+          includesCreatedEdit: true,
+          lastEditedAt: "2026-01-01T00:09:00Z",
+          updatedAt: "2026-01-01T00:09:00Z",
+          editor: { __typename: "Bot", databaseId: CUBIC_BOT_USER_ID, login: "cubic-dev-ai" },
+          userContentEdits: {
+            totalCount: 2,
+            pageInfo: { hasNextPage: false },
+            nodes: [
+              {
+                editedAt: "2026-01-01T00:07:00Z",
+                editor: { __typename: "User", databaseId: 9999, login: "editor-user" },
+              },
+              {
+                editedAt: "2026-01-01T00:09:00Z",
+                editor: { __typename: "Bot", databaseId: CUBIC_BOT_USER_ID, login: "cubic-dev-ai" },
+              },
+            ],
+          },
+        }),
+      ),
+    });
+    assert.equal(humanThenBotEdit.tampered, true);
   });
 
   it("rejects body mismatches and non-monotonic timestamps", async () => {
@@ -103,16 +141,60 @@ describe("verifyCubicReviewPublication", () => {
     });
     assert.equal(bodyMismatch.tampered, true);
 
+    const skewedUnedited = await verifyCubicReviewPublication(makeReview(), HEAD_SHA, {
+      token: "tok",
+      fetchImpl: makeGraphqlFetch(
+        makeNode({
+          submittedAt: "2026-01-01T00:05:20Z",
+          createdAt: "2026-01-01T00:05:21Z",
+          publishedAt: "2026-01-01T00:05:21Z",
+          updatedAt: "2026-01-01T00:05:21Z",
+          lastEditedAt: null,
+          includesCreatedEdit: false,
+          editor: null,
+          userContentEdits: { totalCount: 0, pageInfo: { hasNextPage: false }, nodes: [] },
+        }),
+      ),
+    });
+    assert.equal(skewedUnedited.tampered, false);
+
     const badTimestamps = await verifyCubicReviewPublication(makeReview(), HEAD_SHA, {
       token: "tok",
       fetchImpl: makeGraphqlFetch(
         makeNode({
-          publishedAt: "2026-01-01T00:06:00Z",
-          submittedAt: "2026-01-01T00:05:20Z",
+          createdAt: "2026-01-01T00:05:25Z",
+          publishedAt: "2026-01-01T00:05:20Z",
+          updatedAt: "2026-01-01T00:05:30Z",
         }),
       ),
     });
     assert.equal(badTimestamps.tampered, true);
+
+    const restMismatch = await verifyCubicReviewPublication(
+      makeReview({ submitted_at: "2026-01-01T00:09:59Z" }),
+      HEAD_SHA,
+      { token: "tok", fetchImpl: makeGraphqlFetch(makeNode()) },
+    );
+    assert.equal(restMismatch.tampered, true);
+
+    const missingBoolean = await verifyCubicReviewPublication(makeReview(), HEAD_SHA, {
+      token: "tok",
+      fetchImpl: makeGraphqlFetch(makeNode({ includesCreatedEdit: undefined })),
+    });
+    assert.equal(missingBoolean.tampered, true);
+
+    const badLastEdited = await verifyCubicReviewPublication(makeReview(), HEAD_SHA, {
+      token: "tok",
+      fetchImpl: makeGraphqlFetch(
+        makeNode({
+          includesCreatedEdit: true,
+          lastEditedAt: "2026-01-01T00:10:00Z",
+          updatedAt: "2026-01-01T00:08:00Z",
+          editor: { __typename: "Bot", databaseId: CUBIC_BOT_USER_ID, login: "cubic-dev-ai" },
+        }),
+      ),
+    });
+    assert.equal(badLastEdited.tampered, true);
   });
 });
 
