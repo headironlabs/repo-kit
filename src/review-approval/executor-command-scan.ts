@@ -1,12 +1,21 @@
+import { isBuiltin } from "node:module";
 import path from "node:path";
 import { posix } from "node:path";
-import { splitCommandSegments, type ParsedCommandSegment } from "./executor-command-words.ts";
-import { isDangerousWorkflowEnvironmentKey } from "./executor-environment.ts";
+import {
+  ENV_ASSIGNMENT_PATTERN,
+  EXPORT_DECLARATION_COMMANDS,
+  checkInlineEnvAssignment,
+  splitCommandSegments,
+  unwrapCommandWords,
+  type ParsedCommandSegment,
+} from "./executor-command-words.ts";
+import { extractBarePackageName } from "./executor-resolver.ts";
 
 export interface CommandEntrypointContext {
   readonly canonicalRoot: string;
   readonly rootScripts: Readonly<Record<string, string>>;
   readonly frozenScriptNames?: ReadonlySet<string>;
+  readonly allowedBareImports?: ReadonlySet<string>;
   readonly scriptWorkingDirectory?: string;
   readonly visitedScripts: Set<string>;
   readonly discovered: Set<string>;
@@ -16,40 +25,37 @@ export interface CommandEntrypointContext {
 const SCRIPT_TOKEN_PATTERN =
   /^[A-Za-z0-9_.*@+-]+(?:\/[A-Za-z0-9_.*@+-]+)*\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|sh)$/i;
 const TEST_OR_SPEC_PATTERN = /\.(?:test|spec)\.[^/]+$/i;
-const ENV_ASSIGNMENT_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const DISALLOWED_LEADING_COMMANDS = new Set(
-  "cd,pushd,popd,source,eval,.,{,},!,then,do,else,elif,time,nice,nohup,timeout,stdbuf,setsid".split(
-    ",",
-  ),
-);
-const WRAPPER_COMMANDS = new Set(["builtin", "command", "exec", "env"]);
-const SAFE_ENV_BOOLEAN_FLAGS = new Set(["-i", "--ignore-environment", "-0", "--null"]);
-const SAFE_ENV_VALUE_FLAGS = new Set(["-u", "--unset"]);
 const NODE_EXECUTABLES = new Set(["node", "tsx"]);
 const SHELL_EXECUTABLES = new Set(["bash", "sh", "zsh", "dash"]);
 const PACKAGE_MANAGERS = new Set(["pnpm", "npm"]);
 const URL_SCHEME_PATTERN = /^(?:file|data|https?):/i;
 const FALLBACK_URL_SCHEME_PATTERN = /^(?:file|data):/i;
-const SHORT_SHELL_EVAL_PATTERN = /^-(?!-)[A-Za-z]*[cs]/;
-const SHORT_NODE_EVAL_PATTERN = /^-[ep]/i;
-const NODE_INLINE_EVAL_CLUSTER = /^-[A-Za-z]*[ep][A-Za-z]*$/;
+const SHELL_FLAG_TOKEN_PATTERN = /^[+-][A-Za-z]+$/;
+const SHELL_OPTION_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
+const SHELL_BOOLEAN_CHARS = new Set(["e", "u", "x", "f", "C", "v", "n"]);
+const NODE_BOOLEAN_FLAGS = new Set([
+  "--test",
+  "--no-warnings",
+  "--preserve-symlinks",
+  "--preserve-symlinks-main",
+  "--enable-source-maps",
+  "--experimental-strip-types",
+  "--experimental-transform-types",
+  "--no-deprecation",
+  "--trace-warnings",
+  "--trace-uncaught",
+  "--check",
+  "-c",
+]);
 const NODE_VALUE_FLAGS = new Set([
-  "--conditions",
-  "-C",
-  "--env-file",
-  "--env-file-if-exists",
-  "--input-type",
-  "--max-old-space-size",
   "--test-concurrency",
   "--test-name-pattern",
-  "--test-reporter-destination",
-  "--test-shard",
   "--test-skip-pattern",
   "--test-timeout",
-  "--title",
+  "--conditions",
+  "-C",
   "--unhandled-rejections",
 ]);
-const BUILTIN_TEST_REPORTERS = new Set(["spec", "tap", "dot", "junit", "lcov"]);
 const NODE_LOADER_FLAGS = new Set([
   "-r",
   "--require",
@@ -58,52 +64,16 @@ const NODE_LOADER_FLAGS = new Set([
   "--experimental-loader",
   "--test-reporter",
 ]);
-const PM_SCRIPT_REDIRECT_FLAGS = new Set([
-  "-C",
-  "--dir",
-  "--prefix",
-  "--filter",
-  "--filter-prod",
-  "-F",
-  "--workspace",
-  "--workspaces",
-  "-r",
-  "--recursive",
+const BUILTIN_TEST_REPORTERS = new Set(["spec", "tap", "dot", "junit", "lcov"]);
+const PM_SAFE_BOOLEAN_FLAGS = new Set([
+  "-s",
+  "--silent",
+  "-q",
+  "--quiet",
+  "--frozen-lockfile",
+  "--ignore-scripts",
+  "--ignore-pnpmfile",
 ]);
-const PM_COMMON_SAFE_BOOLEAN_FLAGS = new Set(["-s", "--silent", "-q", "--quiet"]);
-const PM_KNOWN_SUBCOMMANDS = new Set([
-  "install",
-  "i",
-  "add",
-  "remove",
-  "rm",
-  "list",
-  "ls",
-  "outdated",
-  "audit",
-  "why",
-  "pack",
-  "publish",
-  "version",
-  "stage",
-  "config",
-  "env",
-  "store",
-  "cache",
-  "view",
-  "info",
-  "ping",
-  "whoami",
-  "link",
-  "unlink",
-  "prune",
-  "dedupe",
-  "patch",
-  "rebuild",
-  "ci",
-  "help",
-]);
-const EXPORT_DECLARATION_COMMANDS = new Set(["export", "declare", "typeset", "readonly"]);
 const SYSTEM_BIN_PREFIXES = ["/usr/bin/", "/usr/local/bin/", "/bin/", "/opt/homebrew/bin/"];
 
 function recordDiscoveredToken(
@@ -128,16 +98,16 @@ function recordDiscoveredToken(
       !path.isAbsolute(normalizedToken) &&
       !normalizedToken.startsWith("../") &&
       !normalizedToken.includes("/../");
-    if (isSafeTestGlob) return;
-    context.problems.push(`${label} uses unsupported wildcard script token "${rawToken}"`);
+    if (!isSafeTestGlob) {
+      context.problems.push(`${label} uses unsupported wildcard script token "${rawToken}"`);
+    }
     return;
   }
   if (normalizedToken.startsWith("node_modules/") || normalizedToken.startsWith(".cache/")) {
     return;
   }
-  const absoluteTarget = path.resolve(workingDirectory, normalizedToken);
   const relativeTarget = path
-    .relative(context.canonicalRoot, absoluteTarget)
+    .relative(context.canonicalRoot, path.resolve(workingDirectory, normalizedToken))
     .split(path.sep)
     .join("/");
   if (
@@ -150,6 +120,40 @@ function recordDiscoveredToken(
     return;
   }
   context.discovered.add(relativeTarget);
+}
+
+function validateLoaderOperand(
+  flagName: string,
+  value: string,
+  label: string,
+  workingDirectory: string,
+  context: CommandEntrypointContext,
+): void {
+  if (!value || value.includes("$") || URL_SCHEME_PATTERN.test(value)) {
+    context.problems.push(`${label} uses disallowed module loader target "${value}"`);
+    return;
+  }
+  if (flagName === "--test-reporter" && BUILTIN_TEST_REPORTERS.has(value)) return;
+  if (value.startsWith("node:")) {
+    if (!isBuiltin(value)) {
+      context.problems.push(`${label} uses unknown node builtin loader "${value}"`);
+    }
+    return;
+  }
+  const isPathLike =
+    value.startsWith("./") ||
+    value.startsWith("../") ||
+    value.startsWith("/") ||
+    value.includes("\\") ||
+    (!value.startsWith("@") && SCRIPT_TOKEN_PATTERN.test(value));
+  if (isPathLike) {
+    recordDiscoveredToken(value, label, workingDirectory, context);
+    return;
+  }
+  const packageName = extractBarePackageName(value);
+  if (!packageName || !context.allowedBareImports?.has(packageName)) {
+    context.problems.push(`${label} uses disallowed bare preload module "${value}"`);
+  }
 }
 
 function expandPackageScript(
@@ -176,94 +180,21 @@ function expandPackageScript(
   }
   for (const hookPrefix of ["pre", "post"] as const) {
     const hookName = `${hookPrefix}${scriptName}`;
-    if (Object.hasOwn(context.rootScripts, hookName)) {
-      context.problems.push(`${label} triggers forbidden lifecycle hook "${hookName}"`);
-      if (!context.visitedScripts.has(hookName)) {
-        context.visitedScripts.add(hookName);
-        collectCommandEntrypoints(
-          context.rootScripts[hookName]!,
-          `package.json script "${hookName}"`,
-          scriptDirectory,
-          context,
-        );
-      }
+    if (!Object.hasOwn(context.rootScripts, hookName)) continue;
+    context.problems.push(`${label} triggers forbidden lifecycle hook "${hookName}"`);
+    if (!context.visitedScripts.has(hookName)) {
+      context.visitedScripts.add(hookName);
+      collectCommandEntrypoints(
+        context.rootScripts[hookName]!,
+        `package.json script "${hookName}"`,
+        scriptDirectory,
+        context,
+      );
     }
   }
   if (context.visitedScripts.has(scriptName)) return;
   context.visitedScripts.add(scriptName);
   collectCommandEntrypoints(body, `package.json script "${scriptName}"`, scriptDirectory, context);
-}
-
-function checkInlineEnvAssignment(word: string, label: string, problems: string[]): boolean {
-  const key = word.slice(0, word.indexOf("="));
-  if (!isDangerousWorkflowEnvironmentKey(key)) return true;
-  problems.push(`${label} sets dangerous environment variable "${key}"`);
-  return false;
-}
-
-function unwrapCommandWords(
-  words: readonly string[],
-  label: string,
-  problems: string[],
-): readonly string[] | null {
-  let index = 0;
-  while (index < words.length) {
-    const word = words[index]!;
-    if (ENV_ASSIGNMENT_PATTERN.test(word)) {
-      if (!checkInlineEnvAssignment(word, label, problems)) return null;
-      index += 1;
-      continue;
-    }
-    const base = posix.basename(word).toLowerCase();
-    if (word.includes("$")) {
-      problems.push(`${label} uses dynamic command name "${word}"`);
-      return null;
-    }
-    if (DISALLOWED_LEADING_COMMANDS.has(base)) {
-      problems.push(`${label} uses disallowed command "${word}"`);
-      return null;
-    }
-    if (!WRAPPER_COMMANDS.has(base)) return words.slice(index);
-    index += 1;
-    if (base === "env") {
-      while (index < words.length) {
-        const flag = words[index]!;
-        if (flag === "--") {
-          index += 1;
-          break;
-        }
-        if (ENV_ASSIGNMENT_PATTERN.test(flag)) {
-          if (!checkInlineEnvAssignment(flag, label, problems)) return null;
-          index += 1;
-          continue;
-        }
-        if (SAFE_ENV_BOOLEAN_FLAGS.has(flag)) {
-          index += 1;
-          continue;
-        }
-        if (SAFE_ENV_VALUE_FLAGS.has(flag)) {
-          index += 2;
-          continue;
-        }
-        if (flag.startsWith("--unset=")) {
-          index += 1;
-          continue;
-        }
-        if (flag.startsWith("-")) {
-          problems.push(`${label} uses disallowed env flag "${flag}"`);
-          return null;
-        }
-        break;
-      }
-    } else {
-      while (index < words.length && words[index]!.startsWith("-")) {
-        const flag = words[index]!;
-        index += 1;
-        if (flag === "--") break;
-      }
-    }
-  }
-  return null;
 }
 
 function inspectNodeInvocation(
@@ -276,65 +207,62 @@ function inspectNodeInvocation(
   if (segment.pipedIn || segment.hasStdinInput) {
     context.problems.push(`${label} uses disallowed stdin script evaluation`);
   }
-  let afterSeparator = false;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
-    if (!afterSeparator && arg === "--") {
-      afterSeparator = true;
-      continue;
+    if (arg === "--") {
+      const target = args[index + 1];
+      if (!target || target === "-") {
+        context.problems.push(`${label} uses disallowed node script target "${target ?? ""}"`);
+      } else {
+        recordDiscoveredToken(target, label, workingDirectory, context);
+      }
+      return;
     }
-    if (!afterSeparator && arg.startsWith("-")) {
-      if (arg === "-") {
-        context.problems.push(`${label} uses disallowed stdin script evaluation`);
-        return;
-      }
-      if (arg === "--run" || arg.startsWith("--run=")) {
-        const script = arg === "--run" ? (args[index + 1] ?? "") : arg.slice("--run=".length);
-        expandPackageScript(script, label, context);
-        return;
-      }
-      if (
-        arg === "--eval" ||
-        arg === "--print" ||
-        arg.startsWith("--eval=") ||
-        arg.startsWith("--print=") ||
-        SHORT_NODE_EVAL_PATTERN.test(arg) ||
-        NODE_INLINE_EVAL_CLUSTER.test(arg)
-      ) {
-        context.problems.push(`${label} uses disallowed inline script evaluation`);
-        return;
-      }
-      if (arg.startsWith("-r") && arg.length > 2) {
-        const value = arg.slice(2);
-        if (URL_SCHEME_PATTERN.test(value) || value.includes("$")) {
-          context.problems.push(`${label} uses disallowed module loader target "${value}"`);
-        } else {
-          recordDiscoveredToken(value, label, workingDirectory, context);
-        }
-        continue;
-      }
-      const equalIndex = arg.indexOf("=");
-      const flagName = equalIndex === -1 ? arg : arg.slice(0, equalIndex);
-      if (NODE_LOADER_FLAGS.has(flagName)) {
-        const value = equalIndex === -1 ? (args[index + 1] ?? "") : arg.slice(equalIndex + 1);
-        if (equalIndex === -1) index += 1;
-        if (!value || URL_SCHEME_PATTERN.test(value) || value.includes("$")) {
-          context.problems.push(`${label} uses disallowed module loader target "${value}"`);
-        } else if (!(flagName === "--test-reporter" && BUILTIN_TEST_REPORTERS.has(value))) {
-          recordDiscoveredToken(value, label, workingDirectory, context);
-        }
-        continue;
-      }
-      if (equalIndex === -1 && NODE_VALUE_FLAGS.has(flagName)) index += 1;
-      continue;
+    if (!arg.startsWith("-")) {
+      recordDiscoveredToken(arg, label, workingDirectory, context);
+      return;
     }
     if (arg === "-") {
       context.problems.push(`${label} uses disallowed stdin script evaluation`);
       return;
     }
-    recordDiscoveredToken(arg, label, workingDirectory, context);
+    if (arg === "--run" || arg.startsWith("--run=")) {
+      expandPackageScript(
+        arg === "--run" ? (args[index + 1] ?? "") : arg.slice("--run=".length),
+        label,
+        context,
+      );
+      return;
+    }
+    if (NODE_BOOLEAN_FLAGS.has(arg)) continue;
+    if (arg.startsWith("--max-old-space-size=")) {
+      if (!arg.slice("--max-old-space-size=".length)) {
+        context.problems.push(`${label} uses disallowed node flag "${arg}"`);
+      }
+      continue;
+    }
+    if (arg.startsWith("-r") && arg.length > 2) {
+      validateLoaderOperand("-r", arg.slice(2), label, workingDirectory, context);
+      continue;
+    }
+    const equalIndex = arg.indexOf("=");
+    const flagName = equalIndex === -1 ? arg : arg.slice(0, equalIndex);
+    if (NODE_LOADER_FLAGS.has(flagName)) {
+      const value = equalIndex === -1 ? (args[index + 1] ?? "") : arg.slice(equalIndex + 1);
+      if (equalIndex === -1) index += 1;
+      validateLoaderOperand(flagName, value, label, workingDirectory, context);
+      continue;
+    }
+    if (NODE_VALUE_FLAGS.has(flagName)) {
+      const value = equalIndex === -1 ? (args[index + 1] ?? "") : arg.slice(equalIndex + 1);
+      if (equalIndex === -1) index += 1;
+      if (!value) context.problems.push(`${label} node flag "${flagName}" requires an operand`);
+      continue;
+    }
+    context.problems.push(`${label} uses disallowed node flag "${arg}"`);
     return;
   }
+  context.problems.push(`${label} node invocation requires a script target`);
 }
 
 function inspectShellInvocation(
@@ -347,25 +275,52 @@ function inspectShellInvocation(
   if (segment.pipedIn || segment.hasStdinInput) {
     context.problems.push(`${label} uses disallowed stdin shell evaluation`);
   }
-  for (let index = 0; index < args.length; index += 1) {
+  let index = 0;
+  while (index < args.length) {
     const arg = args[index]!;
     if (arg === "--") {
-      const target = args[index + 1];
-      if (target) recordDiscoveredToken(target, label, workingDirectory, context);
+      index += 1;
+      break;
+    }
+    if (arg.startsWith("--")) {
+      context.problems.push(`${label} uses disallowed shell flag "${arg}"`);
       return;
     }
-    if (arg.startsWith("-")) {
-      if (arg === "-" || SHORT_SHELL_EVAL_PATTERN.test(arg)) {
-        context.problems.push(`${label} uses disallowed inline shell evaluation`);
+    if (!arg.startsWith("-") && !arg.startsWith("+")) break;
+    if (!SHELL_FLAG_TOKEN_PATTERN.test(arg)) {
+      context.problems.push(`${label} uses disallowed shell flag "${arg}"`);
+      return;
+    }
+    const flags = arg.slice(1);
+    for (let pos = 0; pos < flags.length; pos += 1) {
+      const flag = flags[pos]!;
+      if (flag === "o" || flag === "O") {
+        const optionName = args[index + 1];
+        if (
+          pos !== flags.length - 1 ||
+          !optionName ||
+          !SHELL_OPTION_NAME_PATTERN.test(optionName)
+        ) {
+          context.problems.push(`${label} uses disallowed shell flag "${arg}"`);
+          return;
+        }
+        index += 1;
+      } else if (!SHELL_BOOLEAN_CHARS.has(flag)) {
+        context.problems.push(`${label} uses disallowed shell flag "${arg}"`);
         return;
       }
-      continue;
     }
-    recordDiscoveredToken(arg, label, workingDirectory, context);
-    if (args[index + 1] === "run" || args[index + 1] === "run-script") {
-      expandPackageScript(args[index + 2] ?? "", label, context);
-    }
+    index += 1;
+  }
+  const target = args[index];
+  if (!target) {
+    context.problems.push(`${label} shell invocation requires a script target`);
     return;
+  }
+  recordDiscoveredToken(target, label, workingDirectory, context);
+  if (args[index + 1] === "run" || args[index + 1] === "run-script") {
+    const scriptIndex = args[index + 2] === "--if-present" ? index + 3 : index + 2;
+    expandPackageScript(args[scriptIndex] ?? "", label, context);
   }
 }
 
@@ -381,62 +336,72 @@ function inspectPackageManagerInvocation(
   while (index < args.length) {
     const arg = args[index]!;
     if (arg === "--run" || arg.startsWith("--run=")) {
-      const script = arg === "--run" ? (args[index + 1] ?? "") : arg.slice("--run=".length);
-      expandPackageScript(script, label, context);
-      return;
-    }
-    const flagName = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
-    const isTightRedirect =
-      arg.startsWith("-C") ||
-      arg.startsWith("-F") ||
-      (arg.startsWith("-r") && !arg.startsWith("--")) ||
-      (manager === "npm" && (arg.startsWith("-w") || flagName === "--workspace-root"));
-    if (PM_SCRIPT_REDIRECT_FLAGS.has(flagName) || isTightRedirect) {
-      context.problems.push(`${label} uses disallowed package manager redirection flag "${arg}"`);
+      expandPackageScript(
+        arg === "--run" ? (args[index + 1] ?? "") : arg.slice("--run=".length),
+        label,
+        context,
+      );
       return;
     }
     if (
-      PM_COMMON_SAFE_BOOLEAN_FLAGS.has(arg) ||
+      PM_SAFE_BOOLEAN_FLAGS.has(arg) ||
       (manager === "pnpm" && (arg === "-w" || arg === "--workspace-root")) ||
-      arg.startsWith("--loglevel=")
+      (arg.startsWith("--loglevel=") && arg.length > "--loglevel=".length)
     ) {
       index += 1;
       continue;
     }
-    if (arg === "-v" || arg === "--version") return;
     if (arg.startsWith("-")) {
-      index += 1;
-      continue;
+      context.problems.push(`${label} uses disallowed package manager flag "${arg}"`);
+      return;
     }
     break;
   }
   const subcommand = args[index];
-  if (!subcommand) return;
-  if (subcommand === "dlx") {
-    context.problems.push(`${label} uses disallowed package manager subcommand "dlx"`);
+  if (!subcommand) {
+    context.problems.push(`${label} package manager invocation requires a subcommand`);
+    return;
+  }
+  if (subcommand === "install" || subcommand === "i" || subcommand === "ci") return;
+  if (subcommand === "run" || subcommand === "run-script") {
+    const scriptIndex = args[index + 1] === "--if-present" ? index + 2 : index + 1;
+    expandPackageScript(args[scriptIndex] ?? "", label, context);
+    return;
+  }
+  if (
+    subcommand === "test" ||
+    subcommand === "t" ||
+    subcommand === "start" ||
+    subcommand === "stop" ||
+    subcommand === "restart"
+  ) {
+    const canonical = subcommand === "t" ? "test" : subcommand;
+    if (Object.hasOwn(context.rootScripts, canonical)) {
+      expandPackageScript(canonical, label, context);
+    }
     return;
   }
   if (subcommand === "exec") {
     const rest = args[index + 1] === "--" ? args.slice(index + 2) : args.slice(index + 1);
+    const first = rest[0];
+    if (
+      !first ||
+      first === "-c" ||
+      first === "--call" ||
+      first.startsWith("--call=") ||
+      first === "--shell-mode"
+    ) {
+      context.problems.push(`${label} uses disallowed package manager exec invocation`);
+      return;
+    }
     inspectCommandWords(rest, segment, label, workingDirectory, context);
     return;
   }
-  if (subcommand === "run" || subcommand === "run-script") {
-    expandPackageScript(args[index + 1] ?? "", label, context);
+  if (manager === "pnpm" && Object.hasOwn(context.rootScripts, subcommand)) {
+    expandPackageScript(subcommand, label, context);
     return;
   }
-  if (subcommand === "test" || subcommand === "t") {
-    if (Object.hasOwn(context.rootScripts, "test")) expandPackageScript("test", label, context);
-    return;
-  }
-  if (subcommand === "start" || subcommand === "restart" || subcommand === "stop") {
-    if (Object.hasOwn(context.rootScripts, subcommand)) {
-      expandPackageScript(subcommand, label, context);
-    }
-    return;
-  }
-  if (PM_KNOWN_SUBCOMMANDS.has(subcommand)) return;
-  if (manager === "pnpm") expandPackageScript(subcommand, label, context);
+  context.problems.push(`${label} uses disallowed package manager subcommand "${subcommand}"`);
 }
 
 function inspectCommandWords(

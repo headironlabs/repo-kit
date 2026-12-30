@@ -106,7 +106,7 @@ function isNodeShebangLine(firstLine: string): boolean {
   return false;
 }
 
-function hasNodeShebang(filePath: string): boolean {
+export function hasNodeShebang(filePath: string): boolean {
   return isNodeShebangLine(readFirstHeaderLine(filePath));
 }
 

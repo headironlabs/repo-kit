@@ -10,6 +10,7 @@ import {
 } from "./executor-policy.ts";
 import {
   SOURCE_FILE_PATTERN,
+  hasNodeShebang,
   isInsideCanonicalRoot,
   toPosixRelative,
   verifyCanonicalFrozenFile,
@@ -127,7 +128,7 @@ function validateBinaryTarget(
     config,
     problems,
   );
-  if (verified && SOURCE_FILE_PATTERN.test(verified)) {
+  if (verified && (SOURCE_FILE_PATTERN.test(verified) || hasNodeShebang(verified))) {
     binaryEntrypoints.push(verified);
   }
 }

@@ -284,15 +284,15 @@ describe("executor-entrypoints bypass resistance", () => {
       assert.match(checkCommand("node .cache/../tools/evil.ts"), /tools\/evil\.ts/);
       assert.match(checkCommand("node tools/evil.test.ts"), /tools\/evil\.test\.ts/);
       assert.match(checkCommand("node file:///tmp/evil.ts"), /file:\/\//);
-      assert.match(checkCommand('node -e"console.log(1)"'), /inline script evaluation/);
-      assert.match(checkCommand("node -pe 1"), /inline script evaluation/);
-      assert.match(checkCommand("node --no-warnings -e 1"), /inline script evaluation/);
-      assert.match(checkCommand("/usr/bin/node -e 1"), /inline script evaluation/);
-      assert.match(checkCommand("bash -ec id"), /inline shell evaluation/);
-      assert.match(checkCommand("bash -lc id"), /inline shell evaluation/);
-      assert.match(checkCommand('sh -c"id"'), /inline shell evaluation/);
-      assert.match(checkCommand("zsh -c id"), /inline shell evaluation/);
-      assert.match(checkCommand("dash -c id"), /inline shell evaluation/);
+      assert.match(checkCommand('node -e"console.log(1)"'), /disallowed node flag/);
+      assert.match(checkCommand("node -pe 1"), /disallowed node flag/);
+      assert.match(checkCommand("node --no-warnings -e 1"), /disallowed node flag/);
+      assert.match(checkCommand("/usr/bin/node -e 1"), /disallowed node flag/);
+      assert.match(checkCommand("bash -ec id"), /disallowed shell flag/);
+      assert.match(checkCommand("bash -lc id"), /disallowed shell flag/);
+      assert.match(checkCommand('sh -c"id"'), /disallowed shell flag/);
+      assert.match(checkCommand("zsh -c id"), /disallowed shell flag/);
+      assert.match(checkCommand("dash -c id"), /disallowed shell flag/);
       assert.match(checkCommand("node - <<EOF"), /stdin script evaluation/);
       assert.match(checkCommand("echo 1 | node"), /stdin script evaluation/);
       assert.match(
@@ -303,20 +303,26 @@ describe("executor-entrypoints bypass resistance", () => {
       assert.match(checkCommand("cd tools && node evil.ts"), /disallowed command "cd"/);
       assert.match(checkCommand("pushd tools && node evil.ts"), /disallowed command "pushd"/);
       assert.match(checkCommand("env -C tools node evil.ts"), /disallowed env flag "-C"/);
-      assert.match(checkCommand("pnpm --dir apps/web run build"), /redirection flag/);
-      assert.match(checkCommand("pnpm unknown-shorthand"), /unknown root package\.json script/);
+      assert.match(
+        checkCommand("pnpm --dir apps/web run build"),
+        /disallowed package manager flag/,
+      );
+      assert.match(checkCommand("pnpm unknown-shorthand"), /disallowed package manager subcommand/);
       assert.match(checkCommand("pnpm run check:all"), /forbidden lifecycle hook "precheck:all"/);
       assert.match(checkCommand("./tools/evil.ts"), /tools\/evil\.ts/);
       assert.match(checkCommand("env -S 'node -e 1' true"), /disallowed env flag "-S"/);
       assert.match(checkCommand("env -iC tools node evil.ts"), /disallowed env flag "-iC"/);
-      assert.match(checkCommand("npm -w apps/web run build"), /redirection flag/);
-      assert.match(checkCommand("pnpm --filter-prod web run build"), /redirection flag/);
-      assert.match(checkCommand("pnpm -r run build"), /redirection flag/);
+      assert.match(checkCommand("npm -w apps/web run build"), /disallowed package manager flag/);
+      assert.match(
+        checkCommand("pnpm --filter-prod web run build"),
+        /disallowed package manager flag/,
+      );
+      assert.match(checkCommand("pnpm -r run build"), /disallowed package manager flag/);
       assert.match(checkCommand("pnpm dlx evil"), /disallowed package manager subcommand "dlx"/);
-      assert.match(checkCommand("pnpm exec node -e 1"), /inline script evaluation/);
+      assert.match(checkCommand("pnpm exec node -e 1"), /disallowed node flag/);
       assert.match(checkCommand("node -rdata:text/javascript,1"), /module loader target/);
       assert.match(checkCommand("node --test-reporter=data:text/javascript,1"), /module loader/);
-      assert.match(checkCommand("node --use-openssl-ca tools/evil.ts"), /tools\/evil\.ts/);
+      assert.match(checkCommand("node --use-openssl-ca tools/evil.ts"), /disallowed node flag/);
       assert.match(checkCommand("NODE_OPTIONS=--require=/tmp/x.js node"), /dangerous environment/);
       assert.match(checkCommand("node<tools/evil.ts"), /stdin script evaluation/);
       assert.match(checkCommand("echo 1 | (node)"), /disallowed pipeline into group or subshell/);
