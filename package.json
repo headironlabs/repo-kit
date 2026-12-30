@@ -53,6 +53,14 @@
     "./review-approval": {
       "types": "./dist/review-approval/index.d.ts",
       "import": "./dist/review-approval/index.js"
+    },
+    "./review-approval/primitives": {
+      "types": "./dist/review-approval/primitives.d.ts",
+      "import": "./dist/review-approval/primitives.js"
+    },
+    "./executor-freeze": {
+      "types": "./dist/executor-freeze/index.d.ts",
+      "import": "./dist/executor-freeze/index.js"
     }
   },
   "bin": {

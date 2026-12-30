@@ -16,6 +16,7 @@ import {
   fetchPullRequestState,
   findFreshBotApproval,
   validateCorrelationId,
+  type EvaluationHooks,
   type LiveBotApproval,
   type PullRequestStateWithMergeable,
 } from "./pull-request-evaluator.ts";
@@ -40,6 +41,7 @@ export interface WorkflowRunnerOptions {
   readonly admitExecutor?: boolean;
   readonly actorId?: number | string;
   readonly repositoryRoot?: string;
+  readonly hooks?: EvaluationHooks;
   readonly clientId?: string;
   readonly privateKey?: string;
   readonly readToken?: string;
@@ -167,6 +169,7 @@ async function approveAndRevalidate(
   readOptions: GitHubRequestOptions,
   writeOptions: GitHubRequestOptions,
   secrets: readonly (string | undefined)[],
+  hooks?: EvaluationHooks,
 ): Promise<number> {
   const repository = config.identity.repository;
   const botLogin = config.identity.app!.botLogin;
@@ -245,6 +248,7 @@ async function approveAndRevalidate(
         admitExecutor,
         readOptions,
         repositoryRoot,
+        hooks,
       );
       if (!postEvaluation.outcome.eligible) {
         throw new Error(
@@ -344,6 +348,7 @@ async function executeApproveWorkflow(
       readOptions,
       writeOptions,
       secrets,
+      options.hooks,
     );
   } catch (error) {
     primaryError = new Error(toSafeErrorMessage(error, "approval workflow failed", secrets));
@@ -389,9 +394,8 @@ export async function runReviewApprovalWorkflow(
   const correlationId =
     options.correlationId !== undefined ? validateCorrelationId(options.correlationId) : undefined;
   const appConfig = options.config.identity.app;
-  if (!appConfig || !options.config.reviewApproval) {
+  if (!appConfig || !options.config.reviewApproval)
     throw new Error("Configuration requires identity.app and reviewApproval policy");
-  }
   if (options.mode === "approve" && !options.confirmedHead) {
     throw new Error("Approve mode requires an explicit confirmedHead SHA");
   }
@@ -401,6 +405,7 @@ export async function runReviewApprovalWorkflow(
   const admitExecutor = options.admitExecutor === true;
   if (
     !admitExecutor &&
+    !options.hooks?.replaceBuiltInExecutorFreeze &&
     options.config.reviewApproval.executorFreeze.mode === "entrypoint-closure" &&
     !repositoryRoot
   ) {
@@ -412,9 +417,8 @@ export async function runReviewApprovalWorkflow(
     options.readToken !== undefined
       ? options.readToken.trim()
       : environment.GH_TOKEN?.trim() || environment.GITHUB_TOKEN?.trim() || "";
-  if (!readToken) {
+  if (!readToken)
     throw new Error("Read-capable GitHub token is required for eligibility snapshots");
-  }
   const readOptions: GitHubRequestOptions = {
     token: readToken,
     fetchImpl: options.fetchImplementation,
@@ -450,6 +454,7 @@ export async function runReviewApprovalWorkflow(
       admitExecutor,
       readOptions,
       repositoryRoot,
+      options.hooks,
     );
     if (!evaluation.outcome.eligible) {
       throw new Error(

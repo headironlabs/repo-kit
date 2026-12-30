@@ -8,6 +8,7 @@ import {
   type WorkflowRunSummary,
 } from "./ci-verification.ts";
 import { evaluateExecutorChanges, type ExecutorChangeInput } from "./executor-policy.ts";
+import { asObject } from "./github-client.ts";
 import {
   evaluateAcceptedProviders,
   type AcceptedProvidersEvaluationInput,
@@ -327,4 +328,79 @@ export async function submitAndRevalidateApproval(
     );
   }
   return { reviewId: created.id };
+}
+
+export interface LiveBotApproval {
+  readonly id: number;
+  readonly commitId: string;
+}
+
+const ISO_TIMESTAMP_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+
+function parseStrictIsoTimestamp(value: unknown, label: string): number {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`Invalid ${label}: missing or empty timestamp`);
+  }
+  const trimmed = value.trim();
+  const match = ISO_TIMESTAMP_PATTERN.exec(trimmed);
+  if (!match) throw new Error(`Invalid ${label}: malformed ISO timestamp "${trimmed}"`);
+  const [year, month, day, hour, minute, second] = match.slice(1, 7).map(Number);
+  const offsetHours = match[7] ? Number(match[8]) : 0;
+  const offsetMinutes = match[7] ? Number(match[9]) : 0;
+  const utcDate = new Date(Date.UTC(year!, month! - 1, day!, hour!, minute!, second!));
+  if (
+    utcDate.getUTCFullYear() !== year ||
+    utcDate.getUTCMonth() !== month! - 1 ||
+    utcDate.getUTCDate() !== day ||
+    utcDate.getUTCHours() !== hour ||
+    utcDate.getUTCMinutes() !== minute ||
+    utcDate.getUTCSeconds() !== second ||
+    offsetHours > 23 ||
+    offsetMinutes > 59
+  ) {
+    throw new Error(`Invalid ${label}: out-of-range ISO timestamp "${trimmed}"`);
+  }
+  const parsed = Date.parse(trimmed);
+  if (!Number.isFinite(parsed)) throw new Error(`Invalid ${label}: unparseable "${trimmed}"`);
+  return parsed;
+}
+
+export function findFreshBotApproval(
+  reviews: readonly unknown[],
+  botLogin: string,
+  headSha: string,
+  latestBaseChangeAt: string | null = null,
+): LiveBotApproval | null {
+  const targetLogin = botLogin.trim().toLowerCase();
+  const decisive: Array<{
+    readonly timestamp: number;
+    readonly id: number;
+    readonly state: string;
+    readonly commitId: string;
+  }> = [];
+  for (const rawReview of reviews) {
+    const review = asObject(rawReview);
+    const user = asObject(review?.user);
+    if (!review || !user || user.type !== "Bot") continue;
+    const login = typeof user.login === "string" ? user.login.trim().toLowerCase() : "";
+    const state = typeof review.state === "string" ? review.state.toUpperCase() : "";
+    if (login !== targetLogin || state === "COMMENTED" || state === "PENDING") continue;
+    if (typeof review.id !== "number" || !Number.isSafeInteger(review.id) || review.id <= 0) {
+      throw new Error(`Invalid bot review ID for ${botLogin}: ${String(review.id)}`);
+    }
+    const timestamp = parseStrictIsoTimestamp(review.submitted_at, "bot review submitted_at");
+    const commitId = typeof review.commit_id === "string" ? review.commit_id : "";
+    decisive.push({ timestamp, id: review.id, state, commitId });
+  }
+  decisive.sort((left, right) => left.timestamp - right.timestamp || left.id - right.id);
+  const latest = decisive.at(-1);
+  if (!latest || latest.state !== "APPROVED" || latest.commitId !== headSha) return null;
+  if (
+    latestBaseChangeAt !== null &&
+    latest.timestamp <= parseStrictIsoTimestamp(latestBaseChangeAt, "latestBaseChangeAt")
+  ) {
+    return null;
+  }
+  return { id: latest.id, commitId: latest.commitId };
 }
