@@ -58,8 +58,7 @@ export interface GuardrailRustConfig {
 
 export interface GuardrailSqlConfig {
   readonly allowedSchemas: readonly string[];
-  readonly runtimeGrantees?: readonly string[];
-  readonly allowDynamicRuntimeGrants?: boolean;
+  readonly runtimeGrantees: readonly string[];
   readonly enforcePluralTableNames?: boolean;
   readonly forbidBooleanColumnPrefixes?: boolean;
   readonly enforceLockOrderBy?: boolean;
@@ -297,19 +296,11 @@ function validateGuardrails(guardrails: GuardrailsConfig): void {
     for (const schema of guardrails.sql.allowedSchemas) {
       assertValid(SCHEMA_NAME_PATTERN.test(schema), `invalid SQL schema name: ${schema}`);
     }
-    if (
-      guardrails.sql.allowDynamicRuntimeGrants !== undefined &&
-      typeof guardrails.sql.allowDynamicRuntimeGrants !== "boolean"
-    ) {
-      throw new Error(
-        "Invalid RepoKitConfig: guardrails.sql.allowDynamicRuntimeGrants must be a boolean",
-      );
-    }
-    if (guardrails.sql.allowDynamicRuntimeGrants === true) {
-      assertOptionalStringArray(guardrails.sql.runtimeGrantees, "guardrails.sql.runtimeGrantees");
-    } else {
-      assertNonEmptyStrings(guardrails.sql.runtimeGrantees, "guardrails.sql.runtimeGrantees");
-    }
+    assertValid(
+      Array.isArray(guardrails.sql.runtimeGrantees),
+      "guardrails.sql.runtimeGrantees must be an array",
+    );
+    assertOptionalStringArray(guardrails.sql.runtimeGrantees, "guardrails.sql.runtimeGrantees");
   }
   if (guardrails.openapi !== undefined) {
     assertNonEmptyStrings(guardrails.openapi.specGlobs, "guardrails.openapi.specGlobs");

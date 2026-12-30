@@ -216,57 +216,22 @@ test("SQL toggles and naming integration work through evaluateCoreGuardrails", (
   );
 });
 
-test("allowDynamicRuntimeGrants checks executable EXECUTE format GRANT templates and PUBLIC", () => {
-  const dynamicConfig: GuardrailSqlConfig = {
-    allowedSchemas: ["ledger"],
-    allowDynamicRuntimeGrants: true,
-  };
+test("empty runtimeGrantees still enforces top-level PUBLIC table UPDATE and ALL grants", () => {
   const sql = [
-    "SELECT '/*';",
-    "SELECT '--';",
-    "SELECT 'GRANT UPDATE ON ledger.entries TO %I';",
-    "SELECT 'EXECUTE format(''GRANT UPDATE ON ledger.entries TO %I'', runtime_user)';",
     "GRANT UPDATE ON ledger.entries TO PUBLIC;",
-    "DO $$",
-    "DECLARE runtime_user text := current_setting('app.runtime_user');",
-    "BEGIN",
-    "  RAISE NOTICE 'EXECUTE format(''GRANT UPDATE ON ledger.entries TO %I'', runtime_user)';",
-    "  EXECUTE format('GRANT USAGE ON SCHEMA ledger TO %I', runtime_user);",
-    "  EXECUTE format('GRANT SELECT, UPDATE (status) ON ledger.entries TO %I', runtime_user);",
-    "  -- EXECUTE format('GRANT UPDATE ON ledger.entries TO %I', runtime_user);",
-    "  EXECUTE format('GRANT UPDATE ON ledger.\"entries--archive\" TO %I', runtime_user);",
-    "  EXECUTE format(E'GRANT UPDATE ON ledger.entries TO %I', runtime_user);",
-    "  EXECUTE format('GRANT ALL ON %I.%I TO %1$I', 'ledger', 'entries', runtime_user);",
-    "  EXECUTE format('GRANT ALL ON ALL SEQUENCES IN SCHEMA ledger TO %I', runtime_user);",
-    "  EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA ledger GRANT UPDATE ON TABLES TO %I', runtime_user);",
-    "  EXECUTE format($tpl$GRANT UPDATE ON ledger.entries TO %s$tpl$, runtime_user);",
-    "  EXECUTE 'GRANT UPDATE ' || 'ON ledger.entries TO ' || pg_catalog.quote_ident(runtime_user);",
-    "  EXECUTE format('GRANT SELECT, UPDATE (status) ON ledger.entries TO \"%s\"', runtime_user);",
-    "  EXECUTE format('GRANT UPDATE ON ledger.entries TO \"%s\"', runtime_user);",
-    "  EXECUTE 'GRANT UPDATE ON ledger.entries TO \"' || runtime_user || '\"';",
-    "END $$;",
-    "DO E'BEGIN\\n  EXECUTE format(E\\'GRANT UPDATE ON ledger.entries TO %I\\', runtime_user);\\nEND;';",
-    "CREATE FUNCTION ledger.grant_entries() RETURNS void AS $$",
-    "BEGIN",
-    "  EXECUTE pg_catalog.format('GRANT UPDATE ON ledger.entries TO %I', current_user);",
-    "END $$ LANGUAGE plpgsql;",
+    "ALTER DEFAULT PRIVILEGES IN SCHEMA ledger GRANT ALL ON TABLES TO PUBLIC;",
+    "GRANT SELECT, UPDATE (status) ON ledger.entries TO PUBLIC;",
+    "GRANT ALL ON ledger.entries TO ledger_migrator;",
   ].join("\n");
-  const hits = checkSqlFile("migrations/dynamic.sql", sql, dynamicConfig);
+  const hits = checkSqlFile("migrations/public_grants.sql", sql, {
+    allowedSchemas: ["ledger"],
+    runtimeGrantees: [],
+  });
   assert.deepEqual(
     hits.map((item) => [item.line, item.rule]),
     [
-      [5, "sql-blanket-update-grant"],
-      [13, "sql-blanket-update-grant"],
-      [14, "sql-blanket-update-grant"],
-      [15, "sql-blanket-update-grant"],
-      [17, "sql-blanket-update-grant"],
-      [18, "sql-blanket-update-grant"],
-      [19, "sql-blanket-update-grant"],
-      [21, "sql-blanket-update-grant"],
-      [22, "sql-blanket-update-grant"],
-      [24, "sql-blanket-update-grant"],
-      [27, "sql-blanket-update-grant"],
+      [1, "sql-blanket-update-grant"],
+      [2, "sql-blanket-update-grant"],
     ],
   );
-  assert.deepEqual(checkSqlFile("migrations/dynamic.sql", sql, { allowedSchemas: ["ledger"] }), []);
 });

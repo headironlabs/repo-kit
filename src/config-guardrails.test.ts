@@ -44,28 +44,36 @@ test("defineRepoKitConfig validates guardrails.binaryAssetPaths", () => {
   );
 });
 
-test("defineRepoKitConfig allows empty runtimeGrantees only with allowDynamicRuntimeGrants", () => {
+test("defineRepoKitConfig accepts explicit empty runtimeGrantees array and rejects invalid shapes", () => {
+  const dynamic = defineRepoKitConfig({
+    identity: BASE_IDENTITY,
+    guardrails: {
+      limits: { mode: "zero-debt" },
+      sql: { allowedSchemas: ["ledger"], runtimeGrantees: [] },
+    },
+  });
+  assert.deepEqual(dynamic.guardrails.sql?.runtimeGrantees, []);
+
+  const staticConfig = defineRepoKitConfig({
+    identity: BASE_IDENTITY,
+    guardrails: {
+      limits: { mode: "zero-debt" },
+      sql: { allowedSchemas: ["ledger"], runtimeGrantees: ["ledger_app"] },
+    },
+  });
+  assert.deepEqual(staticConfig.guardrails.sql?.runtimeGrantees, ["ledger_app"]);
+
   assert.throws(
     () =>
       defineRepoKitConfig({
         identity: BASE_IDENTITY,
         guardrails: {
           limits: { mode: "zero-debt" },
-          sql: { allowedSchemas: ["ledger"] },
+          sql: { allowedSchemas: ["ledger"], runtimeGrantees: [""] },
         },
       }),
-    /runtimeGrantees must be a non-empty array/,
+    /runtimeGrantees/,
   );
-
-  const dynamicOnly = defineRepoKitConfig({
-    identity: BASE_IDENTITY,
-    guardrails: {
-      limits: { mode: "zero-debt" },
-      sql: { allowedSchemas: ["ledger"], allowDynamicRuntimeGrants: true },
-    },
-  });
-  assert.equal(dynamicOnly.guardrails.sql?.allowDynamicRuntimeGrants, true);
-  assert.equal(dynamicOnly.guardrails.sql?.runtimeGrantees, undefined);
 
   assert.throws(
     () =>
@@ -75,10 +83,10 @@ test("defineRepoKitConfig allows empty runtimeGrantees only with allowDynamicRun
           limits: { mode: "zero-debt" },
           sql: {
             allowedSchemas: ["ledger"],
-            allowDynamicRuntimeGrants: "yes" as unknown as boolean,
+            runtimeGrantees: "ledger_app" as unknown as readonly string[],
           },
         },
       }),
-    /allowDynamicRuntimeGrants must be a boolean/,
+    /runtimeGrantees must be an array/,
   );
 });
