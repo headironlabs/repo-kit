@@ -104,6 +104,10 @@ export type CiVerificationPolicy = {
   }>;
 };
 
+export type ExecutorEntrypointRule =
+  | { readonly kind: "frozen-executor" }
+  | { readonly kind: "reviewed-check"; readonly reason: string };
+
 export interface ExecutorFreezeConfig {
   readonly mode: "directory-lock" | "entrypoint-closure";
   readonly exactFiles: readonly string[];
@@ -112,6 +116,8 @@ export interface ExecutorFreezeConfig {
   readonly frozenPackageJsonScripts: readonly string[];
   readonly frozenWorkspaceManifests?: readonly string[];
   readonly privilegedWorkflowSecrets?: Readonly<Record<string, readonly string[]>>;
+  readonly nonPullRequestWorkflows?: readonly string[];
+  readonly entrypointPolicy?: Readonly<Record<string, ExecutorEntrypointRule>>;
   readonly allowedRootFiles?: readonly string[];
   readonly allowedSubdirectoryRoots?: readonly string[];
   readonly protectedRootExact?: readonly string[];
