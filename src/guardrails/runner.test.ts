@@ -325,6 +325,8 @@ test("runCoreGuardrails applies scanRoots to code checks and excludePaths unifor
     mkdirSync(join(root, "fixture"), { recursive: true });
     mkdirSync(join(root, "migrations"), { recursive: true });
     writeFileSync(join(root, "src/big.ts"), "export const value = 1;\n".repeat(12), "utf8");
+    writeFileSync(join(root, "src/lib.rs"), "pub fn ready() -> bool { true }\n", "utf8");
+    writeFileSync(join(root, "clippy.toml"), "too-many-lines-threshold = 150\n", "utf8");
     writeFileSync(join(root, "fixture/big.ts"), "export const value = 1;\n".repeat(12), "utf8");
     writeFileSync(join(root, "fixture/binary.dat"), Buffer.from([0x01, 0x00, 0x02]));
     writeFileSync(

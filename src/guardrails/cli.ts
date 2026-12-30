@@ -5,7 +5,11 @@ import { pathToFileURL } from "node:url";
 import type { RepoKitConfig } from "../config.ts";
 import { readStaticRepoKitConfigWithSpans, type StaticConfigSourceSpan } from "../config-loader.ts";
 import { checkForbiddenRepoTerms, type TrackedRawFile } from "./naming.ts";
-import { collectTrackedRepositoryFiles, evaluateCoreGuardrails } from "./runner.ts";
+import {
+  collectTrackedRepositoryFiles,
+  evaluateCoreGuardrails,
+  matchesAnyScopePrefix,
+} from "./runner.ts";
 import { compareViolations, formatViolations } from "./scanners.ts";
 
 export interface CliIo {
@@ -136,8 +140,13 @@ export async function runGuardrailsCli(
       initBaseline: parsed.initBaseline,
     });
     if (forbiddenTerms.length > 0) {
+      const excludePaths = config.guardrails.excludePaths ?? [];
+      const termScanFiles =
+        excludePaths.length > 0
+          ? files.rawFiles.filter((file) => !matchesAnyScopePrefix(file.path, excludePaths))
+          : files.rawFiles;
       const maskedFiles = maskConfigForbiddenTerms(
-        files.rawFiles,
+        termScanFiles,
         parsed.configPath,
         loaded.sourceText,
         loaded.forbiddenRepoTermSpans,

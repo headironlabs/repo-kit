@@ -242,7 +242,7 @@ export function collectTrackedRepositoryFiles(repoRoot: string): TrackedReposito
   return { repoRoot: resolvedRoot, rawFiles, textFiles };
 }
 
-function matchesAnyScopePrefix(relPath: string, prefixes: readonly string[]): boolean {
+export function matchesAnyScopePrefix(relPath: string, prefixes: readonly string[]): boolean {
   for (const rawPrefix of prefixes) {
     const prefix = rawPrefix.endsWith("/") ? rawPrefix.slice(0, -1) : rawPrefix;
     if (relPath === prefix || relPath.startsWith(`${prefix}/`)) return true;
@@ -335,10 +335,16 @@ export function evaluateCoreGuardrails(
     scanRoots !== undefined
       ? scannedTextFiles.filter((file) => matchesAnyScopePrefix(file.path, scanRoots))
       : scannedTextFiles;
+  const clippyTextFiles =
+    scanRoots !== undefined
+      ? scannedTextFiles.filter(
+          (file) => matchesAnyScopePrefix(file.path, scanRoots) || file.path === "clippy.toml",
+        )
+      : scannedTextFiles;
   violations.push(
     ...checkFileLineLimits(codeTextFiles, guardrails.limits, effectiveOptions),
     ...checkFunctionLineLimits(codeTextFiles, guardrails.limits, effectiveOptions),
-    ...checkClippyThreshold(codeTextFiles, guardrails.limits.maxFunctionLines),
+    ...checkClippyThreshold(clippyTextFiles, guardrails.limits.maxFunctionLines),
     ...checkIdentifierNaming(codeTextFiles, guardrails.naming),
   );
   if (guardrails.naming?.forbiddenRepoTerms && guardrails.naming.forbiddenRepoTerms.length > 0) {
