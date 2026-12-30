@@ -16,12 +16,9 @@ import {
   fetchAllWorkflowRuns,
   fetchChangedFilesAndPackageJsonDiff,
   fetchLatestBaseChangeAt,
-  fetchProviderEvidence,
   fetchRepositoryBlob,
   fetchReviewThreads,
 } from "./github-snapshot.ts";
-import { evaluateCodexReviewEvidence } from "./provider-codex.ts";
-import { CODEX_BOT_USER_ID, CUBIC_APP_ID, CUBIC_BOT_USER_ID } from "./thread-policy.ts";
 
 const HEAD_SHA = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
 const SECRET_TOKEN = "ghs_super_secret_token_value_12345";
@@ -273,87 +270,6 @@ describe("github-snapshot pull request evidence loaders", () => {
     assert.equal(result.threads.length, 1);
     assert.equal(result.threads[0]?.resolvedBy?.databaseId, 42);
     assert.equal(result.threads[0]?.comments.length, 2);
-  });
-});
-
-describe("github-snapshot provider evidence", () => {
-  it("flags edited Codex receipt comments and maps Cubic evidence", async () => {
-    const stateBody = [
-      `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: HEAD_SHA, status: "completed", has_any_findings: true, has_unresolved_findings: false } })} -->`,
-      `**Code Review** | ✅ **Completed** <relative-time datetime="2026-01-01T00:05:00Z">now</relative-time>`,
-    ].join("\n");
-    const editedReceipt = [
-      "<!-- codex-review-receipt:v1 -->",
-      "Codex Review: Didn't find any major issues.",
-      `**Reviewed commit:** \`${HEAD_SHA.slice(0, 12)}\``,
-    ].join("\n");
-    const fetchImpl: typeof fetch = async (input) => {
-      const requestUrl = String(input);
-      if (requestUrl.includes("/issues/7/comments")) {
-        return jsonResponse([
-          {
-            user: { id: CODEX_BOT_USER_ID, type: "Bot", login: "chatgpt-codex-connector[bot]" },
-            body: stateBody,
-            created_at: "2026-01-01T00:05:00Z",
-            updated_at: "2026-01-01T00:05:00Z",
-          },
-          {
-            user: { id: CODEX_BOT_USER_ID, type: "Bot", login: "chatgpt-codex-connector[bot]" },
-            body: editedReceipt,
-            created_at: "2026-01-01T00:05:10Z",
-            updated_at: "2026-01-01T00:06:10Z",
-          },
-        ]);
-      }
-      if (requestUrl.includes("/pulls/7/reviews")) {
-        return jsonResponse([
-          {
-            user: { id: CUBIC_BOT_USER_ID, type: "Bot", login: "cubic-dev-ai[bot]" },
-            commit_id: HEAD_SHA,
-            state: "COMMENTED",
-            body: "clean",
-            submitted_at: "2026-01-01T00:05:20Z",
-          },
-        ]);
-      }
-      return jsonResponse({
-        total_count: 1,
-        check_runs: [
-          {
-            id: 99,
-            name: "cubic · AI code reviewer",
-            app: { id: CUBIC_APP_ID },
-            check_suite: { id: 12 },
-            head_sha: HEAD_SHA,
-            status: "completed",
-            conclusion: "success",
-            started_at: "2026-01-01T00:05:00Z",
-            completed_at: "2026-01-01T00:06:00Z",
-            output: {
-              title: "AI review completed",
-              summary: "ok",
-              text: null,
-              annotations_count: 0,
-            },
-          },
-        ],
-      });
-    };
-    const evidence = await fetchProviderEvidence("acme/ledger", 7, HEAD_SHA, {
-      token: "tok",
-      fetchImpl,
-    });
-    assert.equal(evidence.codex.codeReceipt?.edited, true);
-    const verdict = evaluateCodexReviewEvidence({
-      headSha: HEAD_SHA,
-      commentBody: evidence.codex.commentBody,
-      codeReceipt: evidence.codex.codeReceipt,
-      latestBaseChangeAt: null,
-      unresolvedThreadCount: 0,
-    });
-    assert.ok(verdict.reasons.some((reason) => reason.includes("edited")));
-    assert.equal(evidence.cubic.checkRun?.output?.annotationsCount, 0);
-    assert.equal(evidence.cubic.reviewReport?.commitSha, HEAD_SHA);
   });
 });
 

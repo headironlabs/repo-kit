@@ -24,8 +24,10 @@ export {
   type EligibilityOutcome,
   type LivePullRequestState,
   type RequiredCheck,
+  type RequiredChecksInput,
   type WorkflowRunSummary,
 } from "./eligibility.ts";
+export { verifyCubicReviewPublication } from "./review-publication.ts";
 export * from "./executor-policy.ts";
 export {
   SOURCE_FILE_PATTERN,

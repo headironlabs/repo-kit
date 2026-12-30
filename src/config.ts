@@ -110,20 +110,13 @@ export interface ReviewProvidersConfig {
   readonly enforceSecurityReviewWhenPresent?: boolean;
 }
 
-export type CiVerificationPolicy =
-  | {
-      readonly kind: "ruleset-workflow";
-      readonly trustedWorkflows: ReadonlyArray<{
-        readonly path: string;
-        readonly workflowId?: number;
-      }>;
-    }
-  | {
-      readonly kind: "native-receipt";
-      readonly unifiedWorkflow: string;
-      readonly jobNamePrefix: string;
-      readonly receiptMarker: string;
-    };
+export type CiVerificationPolicy = {
+  readonly kind: "ruleset-workflow";
+  readonly trustedWorkflows: ReadonlyArray<{
+    readonly path: string;
+    readonly workflowId?: number;
+  }>;
+};
 
 export interface ExecutorFreezeConfig {
   readonly mode: "directory-lock" | "entrypoint-closure";
