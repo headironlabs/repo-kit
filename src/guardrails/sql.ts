@@ -378,7 +378,7 @@ function checkGrantStatement(
   const targetsRuntime = splitTopLevelSqlItems(granteesSlice).some(({ text }) => {
     const token = text.replace(/^GROUP\s+/i, "").trim();
     if (!token.startsWith('"') && token.toLowerCase() === "public") {
-      return ctx.runtimeGrantees.size > 0;
+      return true;
     }
     return ctx.runtimeGrantees.has(unquoteSqlIdentifier(token));
   });

@@ -276,6 +276,37 @@ test("runCoreGuardrails enforces NUL/UTF-8 checks and rejects source paths in bi
       ],
     );
 
+    const configWithAssets = defineRepoKitConfig({
+      identity: {
+        repository: "acme/ledger",
+        repositoryId: 1,
+        organizationId: 2,
+        operatorActorIds: [3],
+      },
+      guardrails: {
+        limits: { mode: "zero-debt" },
+        binaryAssetPaths: ["assets/fixture.bin"],
+        naming: { forbiddenRepoTerms: ["secret-word"] },
+        rust: { enforceModuleLayout: true },
+      },
+    });
+    const combinedViolations = runCoreGuardrails({
+      repoRoot: root,
+      config: configWithAssets,
+      binaryAssetPaths: ["assets/non-utf8.bin"],
+    });
+    assert.deepEqual(
+      combinedViolations.map((item) => [item.file, item.rule]),
+      [
+        [".dockerignore", "nul-byte-in-source"],
+        ["README.md", "nul-byte-in-source"],
+        ["bad-encoding.ts", "invalid-utf8-in-source"],
+        ["lib.rs", "nul-byte-in-source"],
+        ["notes.txt", "nul-byte-in-source"],
+        ["payload.dat", "nul-byte-in-source"],
+      ],
+    );
+
     for (const invalid of ["../escape.bin", "lib.rs", ".dockerignore"]) {
       assert.throws(
         () => runCoreGuardrails({ repoRoot: root, config, binaryAssetPaths: [invalid] }),

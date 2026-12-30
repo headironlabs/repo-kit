@@ -215,3 +215,23 @@ test("SQL toggles and naming integration work through evaluateCoreGuardrails", (
     ],
   );
 });
+
+test("empty runtimeGrantees still enforces top-level PUBLIC table UPDATE and ALL grants", () => {
+  const sql = [
+    "GRANT UPDATE ON ledger.entries TO PUBLIC;",
+    "ALTER DEFAULT PRIVILEGES IN SCHEMA ledger GRANT ALL ON TABLES TO PUBLIC;",
+    "GRANT SELECT, UPDATE (status) ON ledger.entries TO PUBLIC;",
+    "GRANT ALL ON ledger.entries TO ledger_migrator;",
+  ].join("\n");
+  const hits = checkSqlFile("migrations/public_grants.sql", sql, {
+    allowedSchemas: ["ledger"],
+    runtimeGrantees: [],
+  });
+  assert.deepEqual(
+    hits.map((item) => [item.line, item.rule]),
+    [
+      [1, "sql-blanket-update-grant"],
+      [2, "sql-blanket-update-grant"],
+    ],
+  );
+});
