@@ -322,6 +322,7 @@ export async function runRelease(dependencies: ReleaseDependencies): Promise<Rel
     execFile(
       "npm",
       [
+        "stage",
         "publish",
         tarballPath,
         "--provenance",

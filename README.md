@@ -2,7 +2,7 @@
 
 Domain-neutral deterministic engineering guardrails and review-admission engine.
 
-- Published to the npm registry via GitHub Actions OIDC Trusted Publishing (`--provenance`), with matching GitHub Release `.tgz` and `.tgz.sha256` assets verified by SHA-512 lockfile integrity.
+- Staged to the npm registry via GitHub Actions OIDC Trusted Publishing (`npm stage publish --provenance`, finalized by maintainer 2FA approval), with matching GitHub Release `.tgz` and `.tgz.sha256` assets verified by SHA-512 lockfile integrity.
 - Licensed under the [MIT License](LICENSE).
 
 ## Exports
