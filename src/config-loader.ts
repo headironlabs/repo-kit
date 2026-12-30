@@ -1,21 +1,44 @@
-import {
-  closeSync,
-  constants,
-  fstatSync,
-  lstatSync,
-  openSync,
-  realpathSync,
-  type Stats,
-} from "node:fs";
+import { lstatSync, realpathSync, type Stats } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
+import ts from "typescript";
 import { defineRepoKitConfig, type RepoKitConfig } from "./config.ts";
 import { isPlainObject } from "./config-validators.ts";
+import { readRegularFileBytesNoFollow } from "./fs-security.ts";
 
 export { defineRepoKitConfig, type RepoKitConfig } from "./config.ts";
 
+export interface StaticConfigSourceSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly text: string;
+}
+
+export interface LoadedStaticRepoKitConfig {
+  readonly config: Readonly<RepoKitConfig>;
+  readonly sourceText: string;
+  readonly forbiddenRepoTermSpans: readonly StaticConfigSourceSpan[];
+}
+
 const ASCII_CONTROL_PATTERN = /[\x00-\x1f\x7f]/;
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:/;
+const MAX_CONFIG_BYTES = 256 * 1024;
+const MAX_CONFIG_AST_DEPTH = 64;
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+interface StaticEvalContext {
+  readonly sourceFile: ts.SourceFile;
+  readonly label: string;
+  readonly constants: Map<
+    string,
+    { readonly value: unknown; readonly termSpans: StaticConfigSourceSpan[] }
+  >;
+}
+
+interface StaticEvalResult {
+  readonly value: unknown;
+  readonly termSpans: StaticConfigSourceSpan[];
+}
 
 function assertValidConfigRelativePath(configRelativePath: string): readonly string[] {
   const invalidPrefix =
@@ -28,13 +51,14 @@ function assertValidConfigRelativePath(configRelativePath: string): readonly str
     posix.isAbsolute(configRelativePath) ||
     WINDOWS_DRIVE_PREFIX_PATTERN.test(configRelativePath) ||
     configRelativePath.endsWith("/");
-  if (invalidPrefix)
+  if (invalidPrefix) {
     throw new Error(`Invalid config relative path: ${JSON.stringify(configRelativePath)}`);
+  }
   const segments = configRelativePath.split("/");
-  const hasBadSegment = segments.some(
+  const hasInvalidSegment = segments.some(
     (segment) => segment.length === 0 || segment === "." || segment === "..",
   );
-  if (hasBadSegment || posix.normalize(configRelativePath) !== configRelativePath) {
+  if (hasInvalidSegment || posix.normalize(configRelativePath) !== configRelativePath) {
     throw new Error(`Invalid normalized config relative path: ${configRelativePath}`);
   }
   return segments;
@@ -62,22 +86,7 @@ function resolveCanonicalWorkspaceRoot(workspaceRoot: string): string {
   return canonicalRoot;
 }
 
-function assertRegularFileUnchanged(filePath: string, expectedStatus: Stats): void {
-  const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
-  const descriptor = openSync(filePath, openFlags);
-  try {
-    const openedStatus = fstatSync(descriptor);
-    const unchanged =
-      openedStatus.isFile() &&
-      openedStatus.dev === expectedStatus.dev &&
-      openedStatus.ino === expectedStatus.ino;
-    if (!unchanged) throw new Error(`Config file changed or is not a regular file: ${filePath}`);
-  } finally {
-    closeSync(descriptor);
-  }
-}
-
-function resolveSafeConfigFilePath(
+function readSafeConfigSourceText(
   canonicalRoot: string,
   segments: readonly string[],
   configRelativePath: string,
@@ -91,8 +100,8 @@ function resolveSafeConfigFilePath(
       throw new Error(`Config path must not traverse symlinks: ${configRelativePath}`);
     }
     const isLeaf = index === segments.length - 1;
-    if (isLeaf && !entryStatus.isFile()) {
-      throw new Error(`Config path must point to a regular file: ${configRelativePath}`);
+    if (isLeaf && (!entryStatus.isFile() || entryStatus.nlink > 1)) {
+      throw new Error(`Config path must point to a regular unlinked file: ${configRelativePath}`);
     }
     if (!isLeaf && !entryStatus.isDirectory()) {
       throw new Error(`Config parent path must be a regular directory: ${configRelativePath}`);
@@ -110,39 +119,311 @@ function resolveSafeConfigFilePath(
   if (leafStatus === undefined || escapesRoot) {
     throw new Error(`Config path escapes workspace root: ${configRelativePath}`);
   }
-  assertRegularFileUnchanged(realCandidate, leafStatus);
-  return realCandidate;
+  const rawBuffer = readRegularFileBytesNoFollow(realCandidate, {
+    maxBytes: MAX_CONFIG_BYTES,
+    disallowHardLinks: true,
+    label: configRelativePath,
+  });
+  if (rawBuffer.includes(0)) {
+    throw new Error(`Config file contains binary NUL byte: ${configRelativePath}`);
+  }
+  try {
+    return STRICT_UTF8_DECODER.decode(rawBuffer);
+  } catch {
+    throw new Error(`Config file is not valid UTF-8: ${configRelativePath}`);
+  }
 }
 
-function validateLoadedConfigExport(
-  defaultExport: unknown,
+function unwrapStaticAssertion(expression: ts.Expression): ts.Expression {
+  let current = expression;
+  while (
+    ts.isParenthesizedExpression(current) ||
+    ts.isSatisfiesExpression(current) ||
+    ts.isAsExpression(current)
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function validateImportStatement(statement: ts.ImportDeclaration, label: string): boolean {
+  const clause = statement.importClause;
+  if (!clause) {
+    throw new Error(`Config file "${label}" must not contain side-effect imports`);
+  }
+  if (clause.isTypeOnly) return false;
+  if (clause.name !== undefined) {
+    throw new Error(`Config file "${label}" must not use runtime default imports`);
+  }
+  const bindings = clause.namedBindings;
+  if (!bindings || ts.isNamespaceImport(bindings)) {
+    throw new Error(`Config file "${label}" must not use runtime namespace imports`);
+  }
+  let importedDefineHelper = false;
+  for (const element of bindings.elements) {
+    if (element.isTypeOnly) continue;
+    if (element.propertyName !== undefined || element.name.text !== "defineRepoKitConfig") {
+      throw new Error(
+        `Config file "${label}" contains disallowed runtime import "${element.name.text}"`,
+      );
+    }
+    importedDefineHelper = true;
+  }
+  return importedDefineHelper;
+}
+
+function readObjectKey(name: ts.PropertyName, label: string): string {
+  if (ts.isIdentifier(name)) return name.text;
+  if (ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) return name.text;
+  if (ts.isNumericLiteral(name)) return name.text;
+  throw new Error(`Config file "${label}" contains disallowed computed property key`);
+}
+
+function isForbiddenTermsPath(pathSegments: readonly string[]): boolean {
+  return (
+    pathSegments.length === 3 &&
+    pathSegments[0] === "guardrails" &&
+    pathSegments[1] === "naming" &&
+    pathSegments[2] === "forbiddenRepoTerms"
+  );
+}
+
+function evaluateStaticExpression(
+  expression: ts.Expression,
+  context: StaticEvalContext,
+  depth: number,
+  pathSegments: readonly string[],
+  captureTermSpans: boolean,
+): StaticEvalResult {
+  const { label, sourceFile } = context;
+  if (depth > MAX_CONFIG_AST_DEPTH) {
+    throw new Error(`Config file "${label}" exceeds maximum nesting depth`);
+  }
+  const node = unwrapStaticAssertion(expression);
+  if (ts.isIdentifier(node)) {
+    const binding = context.constants.get(node.text);
+    if (binding !== undefined) {
+      return {
+        value: structuredClone(binding.value),
+        termSpans: captureTermSpans ? [...binding.termSpans] : [],
+      };
+    }
+    throw new Error(`Config file "${label}" contains disallowed identifier "${node.text}"`);
+  }
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    const termSpans = captureTermSpans
+      ? [{ start: node.getStart(sourceFile), end: node.getEnd(), text: node.text }]
+      : [];
+    return { value: node.text, termSpans };
+  }
+  if (ts.isNumericLiteral(node)) {
+    const value = Number(node.text);
+    if (!Number.isFinite(value)) throw new Error(`Config file "${label}" has non-finite number`);
+    return { value, termSpans: [] };
+  }
+  if (
+    ts.isPrefixUnaryExpression(node) &&
+    node.operator === ts.SyntaxKind.MinusToken &&
+    ts.isNumericLiteral(unwrapStaticAssertion(node.operand))
+  ) {
+    const value = -Number((unwrapStaticAssertion(node.operand) as ts.NumericLiteral).text);
+    if (!Number.isFinite(value)) throw new Error(`Config file "${label}" has non-finite number`);
+    return { value, termSpans: [] };
+  }
+  if (node.kind === ts.SyntaxKind.TrueKeyword) return { value: true, termSpans: [] };
+  if (node.kind === ts.SyntaxKind.FalseKeyword) return { value: false, termSpans: [] };
+  if (node.kind === ts.SyntaxKind.NullKeyword) return { value: null, termSpans: [] };
+  if (ts.isArrayLiteralExpression(node)) {
+    const collectedSpans: StaticConfigSourceSpan[] = [];
+    const values = node.elements.map((element) => {
+      if (ts.isSpreadElement(element) || ts.isOmittedExpression(element)) {
+        throw new Error(`Config file "${label}" contains disallowed array element syntax`);
+      }
+      const item = evaluateStaticExpression(element, context, depth + 1, [], captureTermSpans);
+      if (item.termSpans.length > 0) collectedSpans.push(...item.termSpans);
+      return item.value;
+    });
+    return { value: values, termSpans: collectedSpans };
+  }
+  if (ts.isObjectLiteralExpression(node)) {
+    const record: Record<string, unknown> = {};
+    const seenKeys = new Set<string>();
+    const collectedSpans: StaticConfigSourceSpan[] = [];
+    for (const property of node.properties) {
+      if (!ts.isPropertyAssignment(property)) {
+        throw new Error(`Config file "${label}" contains disallowed object property syntax`);
+      }
+      const key = readObjectKey(property.name, label);
+      if (FORBIDDEN_KEYS.has(key)) {
+        throw new Error(`Config file "${label}" contains forbidden object key "${key}"`);
+      }
+      if (seenKeys.has(key)) {
+        throw new Error(`Config file "${label}" contains duplicate object key "${key}"`);
+      }
+      seenKeys.add(key);
+      const nextPath = [...pathSegments, key];
+      const nextCapture = captureTermSpans || isForbiddenTermsPath(nextPath);
+      const entry = evaluateStaticExpression(
+        property.initializer,
+        context,
+        depth + 1,
+        nextPath,
+        nextCapture,
+      );
+      if (entry.termSpans.length > 0) collectedSpans.push(...entry.termSpans);
+      Object.defineProperty(record, key, {
+        value: entry.value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return { value: record, termSpans: collectedSpans };
+  }
+  throw new Error(`Config file "${label}" contains disallowed non-literal expression`);
+}
+
+function registerConstDeclaration(
+  statement: ts.VariableStatement,
+  context: StaticEvalContext,
+): void {
+  const { label } = context;
+  if ((statement.declarationList.flags & ts.NodeFlags.Const) === 0) {
+    throw new Error(`Config file "${label}" only permits const variable declarations`);
+  }
+  for (const declaration of statement.declarationList.declarations) {
+    if (!ts.isIdentifier(declaration.name) || declaration.initializer === undefined) {
+      throw new Error(`Config file "${label}" contains unsupported const declaration`);
+    }
+    const name = declaration.name.text;
+    if (name === "defineRepoKitConfig" || FORBIDDEN_KEYS.has(name) || context.constants.has(name)) {
+      throw new Error(`Config file "${label}" contains invalid or duplicate const "${name}"`);
+    }
+    const evaluated = evaluateStaticExpression(declaration.initializer, context, 0, [], true);
+    context.constants.set(name, evaluated);
+  }
+}
+
+function parseStaticConfigObject(
+  sourceText: string,
   configRelativePath: string,
-): Readonly<RepoKitConfig> {
-  if (!isPlainObject(defaultExport)) {
+): {
+  readonly parsedObject: Record<string, unknown>;
+  readonly forbiddenRepoTermSpans: readonly StaticConfigSourceSpan[];
+} {
+  const sourceFile = ts.createSourceFile(
+    configRelativePath,
+    sourceText,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  const parseDiagnostics =
+    (sourceFile as { readonly parseDiagnostics?: readonly ts.Diagnostic[] }).parseDiagnostics ?? [];
+  if (parseDiagnostics.length > 0) {
+    throw new Error(`Config file "${configRelativePath}" contains syntax errors`);
+  }
+  const context: StaticEvalContext = {
+    sourceFile,
+    label: configRelativePath,
+    constants: new Map(),
+  };
+  let importedDefineHelper = false;
+  let exportAssignment: ts.ExportAssignment | undefined;
+  for (const statement of sourceFile.statements) {
+    if (ts.isImportDeclaration(statement)) {
+      if (validateImportStatement(statement, configRelativePath)) importedDefineHelper = true;
+      continue;
+    }
+    if (ts.isVariableStatement(statement)) {
+      registerConstDeclaration(statement, context);
+      continue;
+    }
+    if (ts.isExportAssignment(statement) && !statement.isExportEquals) {
+      if (exportAssignment !== undefined) {
+        throw new Error(`Config file "${configRelativePath}" must contain only one default export`);
+      }
+      exportAssignment = statement;
+      continue;
+    }
+    throw new Error(`Config file "${configRelativePath}" contains disallowed top-level statement`);
+  }
+  if (exportAssignment === undefined) {
+    throw new Error(`Config file "${configRelativePath}" must have a default export`);
+  }
+  const exported = unwrapStaticAssertion(exportAssignment.expression);
+  let targetExpression = exported;
+  if (ts.isCallExpression(exported)) {
+    const validCall =
+      importedDefineHelper &&
+      exported.questionDotToken === undefined &&
+      exported.typeArguments === undefined &&
+      ts.isIdentifier(exported.expression) &&
+      exported.expression.text === "defineRepoKitConfig" &&
+      exported.arguments.length === 1 &&
+      !ts.isSpreadElement(exported.arguments[0]!);
+    if (!validCall) {
+      throw new Error(
+        `Config file "${configRelativePath}" contains disallowed default export call`,
+      );
+    }
+    targetExpression = unwrapStaticAssertion(exported.arguments[0]!);
+  }
+  const rootEval = evaluateStaticExpression(targetExpression, context, 0, [], false);
+  if (!isPlainObject(rootEval.value)) {
     throw new Error(`Config file "${configRelativePath}" must export a plain RepoKitConfig object`);
   }
+  const forbiddenTerms = (
+    rootEval.value.guardrails as { naming?: { forbiddenRepoTerms?: unknown } } | undefined
+  )?.naming?.forbiddenRepoTerms;
+  const termSet = new Set(
+    Array.isArray(forbiddenTerms)
+      ? forbiddenTerms
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.toLowerCase())
+      : [],
+  );
+  const directTermSpans = rootEval.termSpans.filter((span) => termSet.has(span.text.toLowerCase()));
+  return { parsedObject: rootEval.value, forbiddenRepoTermSpans: directTermSpans };
+}
+
+export function readStaticRepoKitConfigWithSpans(
+  workspaceRoot: string,
+  configRelativePath = "repo-kit.config.ts",
+): LoadedStaticRepoKitConfig {
+  const segments = assertValidConfigRelativePath(configRelativePath);
+  const canonicalRoot = resolveCanonicalWorkspaceRoot(workspaceRoot);
+  const sourceText = readSafeConfigSourceText(canonicalRoot, segments, configRelativePath);
+  const { parsedObject, forbiddenRepoTermSpans } = parseStaticConfigObject(
+    sourceText,
+    configRelativePath,
+  );
   const hasSections =
-    isPlainObject(defaultExport.identity) &&
-    isPlainObject(defaultExport.guardrails) &&
-    isPlainObject(defaultExport.guardrails.limits);
+    isPlainObject(parsedObject.identity) &&
+    isPlainObject(parsedObject.guardrails) &&
+    isPlainObject(parsedObject.guardrails.limits);
   if (!hasSections) {
     throw new Error(
       `Config file "${configRelativePath}" must include identity, guardrails, and limits objects`,
     );
   }
-  return defineRepoKitConfig(defaultExport as unknown as RepoKitConfig);
+  return {
+    config: defineRepoKitConfig(parsedObject as unknown as RepoKitConfig),
+    sourceText,
+    forbiddenRepoTermSpans,
+  };
+}
+
+export function readStaticRepoKitConfig(
+  workspaceRoot: string,
+  configRelativePath = "repo-kit.config.ts",
+): Readonly<RepoKitConfig> {
+  return readStaticRepoKitConfigWithSpans(workspaceRoot, configRelativePath).config;
 }
 
 export async function loadRepoKitConfig(
   workspaceRoot: string,
   configRelativePath = "repo-kit.config.ts",
 ): Promise<Readonly<RepoKitConfig>> {
-  const segments = assertValidConfigRelativePath(configRelativePath);
-  const canonicalRoot = resolveCanonicalWorkspaceRoot(workspaceRoot);
-  const configFilePath = resolveSafeConfigFilePath(canonicalRoot, segments, configRelativePath);
-  const moduleNamespace = (await import(pathToFileURL(configFilePath).href)) as Record<
-    string,
-    unknown
-  >;
-  return validateLoadedConfigExport(moduleNamespace.default, configRelativePath);
+  return readStaticRepoKitConfig(workspaceRoot, configRelativePath);
 }

@@ -11,7 +11,7 @@ import {
   runCheckExecutorFreezeCli,
   type ExecutorFreezeCliIo,
 } from "./check-executor-freeze-cli.ts";
-import { readStaticRepoKitConfig } from "./static-config-loader.ts";
+import { readStaticRepoKitConfig } from "../config-loader.ts";
 
 const PINNED_HEAD_SHA = "0123456789abcdef0123456789abcdef01234567";
 

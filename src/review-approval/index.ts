@@ -93,6 +93,7 @@ export {
   type PullRequestStateWithMergeable,
 } from "./pull-request-evaluator.ts";
 export { redactSecrets, toSafeErrorMessage } from "./secret-redaction.ts";
+export { readStaticRepoKitConfig } from "../config-loader.ts";
 export * from "./thread-policy.ts";
 export {
   pollDispatchedRun,
