@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import type { ExecutorFreezeConfig } from "../config.ts";
+import { validateExecutorFreeze } from "./executor-workflow.ts";
 import {
   evaluateWorkflowSecurityPolicy,
   validateConfiguredWorkflowInventory,
@@ -163,5 +167,62 @@ describe("executor-workflow-secrets", () => {
     );
     assert.match(problems.join("\n"), /case-colliding/);
     assert.match(problems.join("\n"), /admission\.yml.*does not exist/);
+  });
+});
+
+describe("executor-workflow-secrets sort-order independence", () => {
+  it("validates reusable and non-PR workflow calls independently of filename sort order", () => {
+    const root = realpathSync(mkdtempSync(path.join(tmpdir(), "repo-kit-wf-order-")));
+    try {
+      mkdirSync(path.join(root, ".github/workflows"), { recursive: true });
+      writeFileSync(
+        path.join(root, "package.json"),
+        JSON.stringify({
+          packageManager: "pnpm@12.25.1",
+          engines: { node: ">=26 <27" },
+          scripts: { "check:preflight": "echo ok" },
+        }),
+        "utf8",
+      );
+      writeFileSync(
+        path.join(root, ".github/workflows/a-reusable.yml"),
+        "name: Reusable\non: workflow_call\njobs:\n  run:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+        "utf8",
+      );
+      writeFileSync(
+        path.join(root, ".github/workflows/z-caller.yml"),
+        "name: Caller\non: pull_request\njobs:\n  call:\n    uses: ./.github/workflows/a-reusable.yml\n",
+        "utf8",
+      );
+      const okConfig: ExecutorFreezeConfig = {
+        mode: "directory-lock",
+        exactFiles: ["package.json"],
+        prefixes: [".github/"],
+        allowedBareImports: [],
+        frozenPackageJsonScripts: ["check:preflight"],
+      };
+      assert.deepEqual(validateExecutorFreeze(root, okConfig), []);
+
+      writeFileSync(
+        path.join(root, ".github/workflows/a-release.yml"),
+        "name: Release\non: workflow_dispatch\njobs:\n  pub:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+        "utf8",
+      );
+      writeFileSync(
+        path.join(root, ".github/workflows/z-caller.yml"),
+        "name: Caller\non: pull_request\njobs:\n  call:\n    uses: ./.github/workflows/a-release.yml\n",
+        "utf8",
+      );
+      const restrictedConfig: ExecutorFreezeConfig = {
+        ...okConfig,
+        nonPullRequestWorkflows: [".github/workflows/a-release.yml"],
+      };
+      assert.match(
+        validateExecutorFreeze(root, restrictedConfig).join("\n"),
+        /must not be invoked as a local reusable workflow/,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

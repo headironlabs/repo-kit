@@ -284,6 +284,18 @@ function inspectJobSecretsMapping(
   return sawDisallowed;
 }
 
+function findConfiguredSecretNames(
+  map: Readonly<Record<string, readonly string[]>> | undefined,
+  relativeWorkflow: string,
+): readonly string[] {
+  if (!map) return [];
+  const folded = relativeWorkflow.toLowerCase();
+  for (const [key, names] of Object.entries(map)) {
+    if (key.toLowerCase() === folded) return names;
+  }
+  return [];
+}
+
 export function validateWorkflowPrivilegedSecrets(
   workflowDocument: Record<string, unknown>,
   relativeWorkflow: string,
@@ -292,9 +304,10 @@ export function validateWorkflowPrivilegedSecrets(
 ): void {
   const workflowLabel = `Workflow "${relativeWorkflow}"`;
   validateWorkflowTriggerTopLevelKeys(workflowDocument, workflowLabel, problems);
-  const configuredSecrets = Object.hasOwn(config.privilegedWorkflowSecrets ?? {}, relativeWorkflow)
-    ? config.privilegedWorkflowSecrets![relativeWorkflow]!
-    : [];
+  const configuredSecrets = findConfiguredSecretNames(
+    config.privilegedWorkflowSecrets,
+    relativeWorkflow,
+  );
   const allowedSecrets = new Set(configuredSecrets.map((name) => name.toUpperCase()));
 
   const topLevelWithoutJobs: Record<string, unknown> = { ...workflowDocument };
@@ -352,7 +365,8 @@ export function isConfiguredNonPullRequestWorkflow(
   relativeWorkflow: string,
   config: ExecutorFreezeConfig,
 ): boolean {
-  return (config.nonPullRequestWorkflows ?? []).includes(relativeWorkflow);
+  const folded = relativeWorkflow.toLowerCase();
+  return (config.nonPullRequestWorkflows ?? []).some((entry) => entry.toLowerCase() === folded);
 }
 
 export function evaluateWorkflowSecurityPolicy(
@@ -380,11 +394,9 @@ export function evaluateWorkflowSecurityPolicy(
     }
   } else if (triggers) {
     for (const event of [...triggers].sort()) {
-      const allowedEvent =
-        event === "pull_request" || (callerLabel !== undefined && event === "workflow_call");
-      if (!allowedEvent) {
+      if (event !== "pull_request" && event !== "workflow_call") {
         problems.push(
-          `${workflowLabel} must only use pull_request unless listed in nonPullRequestWorkflows (found "${event}")`,
+          `${workflowLabel} must only use pull_request or workflow_call unless listed in nonPullRequestWorkflows (found "${event}")`,
         );
       }
     }

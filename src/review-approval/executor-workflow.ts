@@ -31,6 +31,7 @@ import {
 import { isDisallowedRemoteAction, validateActionInputs } from "./executor-workflow-inputs.ts";
 import {
   evaluateWorkflowSecurityPolicy,
+  isConfiguredNonPullRequestWorkflow,
   validateConfiguredWorkflowInventory,
 } from "./executor-workflow-secrets.ts";
 
@@ -360,6 +361,13 @@ function inspectWorkflowFile(
   if (!loaded) return;
   if (state.activeWorkflows.has(loaded.fullPath)) {
     state.problems.push(`${workflowLabel} contains a cyclic reference`);
+    return;
+  }
+  if (
+    callerLabel !== undefined &&
+    isConfiguredNonPullRequestWorkflow(relativeWorkflow, state.config)
+  ) {
+    state.problems.push(`${workflowLabel} must not be invoked as a local reusable workflow`);
     return;
   }
   if (state.visitedWorkflows.has(loaded.fullPath)) return;
