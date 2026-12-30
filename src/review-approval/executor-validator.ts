@@ -80,9 +80,10 @@ function readFileHeader(filePath: string): string {
 
 function readFirstHeaderLine(filePath: string): string {
   const header = readFileHeader(filePath);
-  if (!header || header.includes("\0")) return "";
+  if (!header) return "";
   const newlineIndex = header.search(/[\r\n]/);
-  return newlineIndex === -1 ? header : header.slice(0, newlineIndex);
+  const firstLine = newlineIndex === -1 ? header : header.slice(0, newlineIndex);
+  return firstLine.includes("\0") ? "" : firstLine;
 }
 
 function isNodeShebangLine(firstLine: string): boolean {

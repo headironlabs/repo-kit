@@ -6,6 +6,11 @@ import { describe, it } from "node:test";
 import type { ExecutorFreezeConfig } from "../config.ts";
 import { validateManifestsAndCollectEntrypoints } from "./executor-entrypoints.ts";
 
+const STANDARD_MANIFEST_FIELDS = {
+  packageManager: "pnpm@12.25.1",
+  engines: { node: ">=26 <27" },
+};
+
 function withTempWorkspace(action: (root: string) => void): void {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "repo-kit-entrypoints-")));
   try {
@@ -15,25 +20,34 @@ function withTempWorkspace(action: (root: string) => void): void {
   }
 }
 
-describe("executor-entrypoints", () => {
-  it("supports two-tier frozen-executor and reviewed-check classification", () => {
+function writeFile(root: string, relativePath: string, content: string): void {
+  const fullPath = path.join(root, relativePath);
+  mkdirSync(path.dirname(fullPath), { recursive: true });
+  writeFileSync(fullPath, content, "utf8");
+}
+
+function writeRootManifest(
+  root: string,
+  scripts: Readonly<Record<string, string>>,
+  extra: Readonly<Record<string, unknown>> = {},
+): void {
+  writeFile(
+    root,
+    "package.json",
+    JSON.stringify({ name: "sample", ...STANDARD_MANIFEST_FIELDS, scripts, ...extra }),
+  );
+}
+
+describe("executor-entrypoints two-tier classification and policy matching", () => {
+  it("supports frozen-executor and reviewed-check classification", () => {
     withTempWorkspace((root) => {
-      mkdirSync(path.join(root, "scripts"), { recursive: true });
-      mkdirSync(path.join(root, "tools"), { recursive: true });
-      writeFileSync(path.join(root, "scripts/core.ts"), "export const core = true;\n", "utf8");
-      writeFileSync(path.join(root, "tools/lint-doc.ts"), "export const lint = true;\n", "utf8");
-      writeFileSync(
-        path.join(root, "package.json"),
-        JSON.stringify({
-          name: "sample",
-          scripts: {
-            "check:core": "node scripts/core.ts",
-            "check:docs": "node tools/lint-doc.ts",
-            "check:all": "node --run check:core && node --run check:docs",
-          },
-        }),
-        "utf8",
-      );
+      writeFile(root, "scripts/core.ts", "export const core = true;\n");
+      writeFile(root, "tools/lint-doc.ts", "export const lint = true;\n");
+      writeRootManifest(root, {
+        "check:core": "node scripts/core.ts",
+        "check:docs": "node tools/lint-doc.ts",
+        "check:all": "node --run check:core && node --run check:docs",
+      });
       const config: ExecutorFreezeConfig = {
         mode: "entrypoint-closure",
         exactFiles: ["package.json", "scripts/core.ts"],
@@ -61,24 +75,110 @@ describe("executor-entrypoints", () => {
     });
   });
 
-  it("expands --run=<script> calls for node, pnpm, and npm", () => {
+  it("rejects duplicate folded keys and case-mismatched reviewed-check entries", () => {
     withTempWorkspace((root) => {
-      mkdirSync(path.join(root, "scripts"), { recursive: true });
-      writeFileSync(path.join(root, "scripts/a.ts"), "export const a = 1;\n", "utf8");
-      writeFileSync(path.join(root, "scripts/b.ts"), "export const b = 2;\n", "utf8");
-      writeFileSync(path.join(root, "scripts/c.ts"), "export const c = 3;\n", "utf8");
-      writeFileSync(
-        path.join(root, "package.json"),
-        JSON.stringify({
-          name: "sample",
-          scripts: {
-            "check:alpha": "node scripts/a.ts",
-            "check:beta": "node scripts/b.ts",
-            "check:gamma": "node scripts/c.ts",
+      writeFile(root, "scripts/core.ts", "export const core = true;\n");
+      writeFile(root, "tools/check.ts", "export const check = true;\n");
+      writeRootManifest(root, {
+        "check:all": "node scripts/core.ts && node tools/check.ts",
+      });
+      const base: ExecutorFreezeConfig = {
+        mode: "entrypoint-closure",
+        exactFiles: ["package.json", "scripts/core.ts"],
+        prefixes: [],
+        allowedBareImports: [],
+        frozenPackageJsonScripts: ["check:all"],
+      };
+      const exactNormalizedProblems: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        {
+          ...base,
+          entrypointPolicy: {
+            "./scripts/core.ts": { kind: "frozen-executor" },
+            "tools//check.ts": { kind: "reviewed-check", reason: "Normalized match." },
           },
-        }),
-        "utf8",
+        },
+        [{ label: "ci", workingDirectory: root, command: "node --run=check:all" }],
+        exactNormalizedProblems,
       );
+      assert.deepEqual(exactNormalizedProblems, []);
+
+      const mismatchProblems: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        {
+          ...base,
+          entrypointPolicy: {
+            "scripts/core.ts": { kind: "frozen-executor" },
+            "tools/Check.ts": { kind: "reviewed-check", reason: "Wrong case." },
+          },
+        },
+        [{ label: "ci", workingDirectory: root, command: "node --run=check:all" }],
+        mismatchProblems,
+      );
+      assert.match(mismatchProblems.join("\n"), /casing does not match discovered entrypoint/);
+
+      const duplicateProblems: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        {
+          ...base,
+          entrypointPolicy: {
+            "scripts/core.ts": { kind: "frozen-executor" },
+            "./Scripts/Core.ts": { kind: "frozen-executor" },
+            "tools/check.ts": { kind: "reviewed-check", reason: "Check." },
+          },
+        },
+        [{ label: "ci", workingDirectory: root, command: "node --run=check:all" }],
+        duplicateProblems,
+      );
+      assert.match(duplicateProblems.join("\n"), /Duplicate executorFreeze\.entrypointPolicy/);
+    });
+  });
+
+  it("rejects unclassified and obsolete entrypointPolicy entries", () => {
+    withTempWorkspace((root) => {
+      writeFile(root, "tools/extra.ts", "export const extra = 1;\n");
+      writeRootManifest(root, { postinstall: "echo bad", "check:all": "node tools/extra.ts" });
+      const problems: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        {
+          mode: "entrypoint-closure",
+          exactFiles: ["package.json"],
+          prefixes: [],
+          allowedBareImports: [],
+          frozenPackageJsonScripts: ["check:all"],
+          entrypointPolicy: {
+            "tools/stale.ts": { kind: "reviewed-check", reason: "No longer invoked." },
+          },
+        },
+        [{ label: "ci", workingDirectory: root, command: "node --run missing-script" }],
+        problems,
+      );
+      const joined = problems.join("\n");
+      assert.match(joined, /forbids lifecycle script "postinstall"/);
+      assert.match(joined, /unknown root package\.json script "missing-script"/);
+      assert.match(joined, /missing from executorFreeze\.entrypointPolicy/);
+      assert.match(joined, /Obsolete executorFreeze\.entrypointPolicy entry "tools\/stale\.ts"/);
+    });
+  });
+});
+
+describe("executor-entrypoints command discovery and bypass resistance", () => {
+  it("expands --run=<script>, quoted/dotted names, run-script, test, and pnpm shorthand", () => {
+    withTempWorkspace((root) => {
+      for (const name of ["a.ts", "b.jsx", "c.TS", "d@v+1", "e.test.ts"]) {
+        writeFile(root, `scripts/${name}`, "export const ok = 1;\n");
+      }
+      writeRootManifest(root, {
+        "check:alpha": "node --no-warnings scripts/a.ts",
+        "check.beta": "node -- scripts/b.jsx",
+        "check:gamma": "/usr/bin/node 'scripts/'\"c.TS\"",
+        "check:delta": "bash scripts/d@v+1",
+        test: "node scripts/e.test.ts",
+      });
       const config: ExecutorFreezeConfig = {
         mode: "entrypoint-closure",
         exactFiles: ["package.json"],
@@ -94,7 +194,13 @@ describe("executor-entrypoints", () => {
           {
             label: "ci",
             workingDirectory: root,
-            command: "node --run=check:alpha && pnpm --run=check:beta && npm --run=check:gamma",
+            command: [
+              'node --run="check:alpha"',
+              "pnpm run check.beta",
+              "npm run-script check:gamma",
+              "pnpm check:delta",
+              "npm test",
+            ].join(" && "),
           },
         ],
         problems,
@@ -102,153 +208,133 @@ describe("executor-entrypoints", () => {
       assert.deepEqual(problems, []);
       assert.deepEqual(result.classifiedEntrypoints, [
         "scripts/a.ts",
-        "scripts/b.ts",
-        "scripts/c.ts",
-      ]);
-      assert.deepEqual(result.frozenEntrypointFiles, [
-        path.join(root, "scripts/a.ts"),
-        path.join(root, "scripts/b.ts"),
-        path.join(root, "scripts/c.ts"),
+        "scripts/b.jsx",
+        "scripts/c.TS",
+        "scripts/d@v+1",
+        "scripts/e.test.ts",
       ]);
     });
   });
 
-  it("matches entrypointPolicy keys using case-folded normalized paths and flags duplicates", () => {
+  it("catches normalized traversal, concrete test files, file URLs, inline eval, and dir changes", () => {
     withTempWorkspace((root) => {
-      mkdirSync(path.join(root, "scripts"), { recursive: true });
-      mkdirSync(path.join(root, "tools"), { recursive: true });
-      writeFileSync(path.join(root, "scripts/core.ts"), "export const core = true;\n", "utf8");
-      writeFileSync(path.join(root, "tools/lint-doc.ts"), "export const lint = true;\n", "utf8");
-      writeFileSync(
-        path.join(root, "package.json"),
-        JSON.stringify({
-          name: "sample",
-          scripts: {
-            "check:all": "node scripts/core.ts && node tools/lint-doc.ts",
-          },
-        }),
-        "utf8",
-      );
-      const config: ExecutorFreezeConfig = {
-        mode: "entrypoint-closure",
-        exactFiles: ["package.json", "scripts/core.ts"],
-        prefixes: [],
-        allowedBareImports: [],
-        frozenPackageJsonScripts: ["check:all"],
-        entrypointPolicy: {
-          "./Scripts/Core.ts": { kind: "frozen-executor" },
-          "TOOLS//lint-doc.ts": {
-            kind: "reviewed-check",
-            reason: "Read-only documentation check reviewed in PR diff.",
-          },
-        },
-      };
-      const problems: string[] = [];
-      const result = validateManifestsAndCollectEntrypoints(
-        root,
-        config,
-        [{ label: "ci", workingDirectory: root, command: "node --run=check:all" }],
-        problems,
-      );
-      assert.deepEqual(problems, []);
-      assert.deepEqual(result.frozenEntrypointFiles, [path.join(root, "scripts/core.ts")]);
-
-      const duplicateProblems: string[] = [];
-      validateManifestsAndCollectEntrypoints(
-        root,
-        {
-          ...config,
-          entrypointPolicy: {
-            "scripts/core.ts": { kind: "frozen-executor" },
-            "./Scripts/Core.ts": { kind: "frozen-executor" },
-            "tools/lint-doc.ts": { kind: "reviewed-check", reason: "Check." },
-          },
-        },
-        [{ label: "ci", workingDirectory: root, command: "node --run=check:all" }],
-        duplicateProblems,
-      );
-      assert.match(duplicateProblems.join("\n"), /Duplicate executorFreeze\.entrypointPolicy/);
-    });
-  });
-
-  it("rejects unclassified, obsolete, missing scripts, lifecycle hooks, and inline eval", () => {
-    withTempWorkspace((root) => {
-      mkdirSync(path.join(root, "tools"), { recursive: true });
-      writeFileSync(path.join(root, "tools/extra.ts"), "export const extra = 1;\n", "utf8");
-      writeFileSync(
-        path.join(root, "package.json"),
-        JSON.stringify({
-          name: "sample",
-          scripts: {
-            postinstall: "echo bad",
-            "check:all": "node tools/extra.ts",
-            precheck: "echo hook",
-          },
-        }),
-        "utf8",
-      );
+      writeFile(root, "tools/evil.ts", "export const evil = 1;\n");
+      writeFile(root, "tools/evil.test.ts", "export const evil = 2;\n");
+      writeRootManifest(root, { "check:all": "echo ok", "precheck:all": "echo hook" });
       const config: ExecutorFreezeConfig = {
         mode: "entrypoint-closure",
         exactFiles: ["package.json"],
         prefixes: [],
         allowedBareImports: [],
-        frozenPackageJsonScripts: ["check:all"],
-        entrypointPolicy: {
-          "tools/stale.ts": { kind: "reviewed-check", reason: "No longer invoked." },
-        },
+        frozenPackageJsonScripts: [],
       };
-      const problems: string[] = [];
-      validateManifestsAndCollectEntrypoints(
-        root,
-        config,
-        [
-          {
-            label: "ci",
-            workingDirectory: root,
-            command: 'node -e "console.log(1)" && node --run missing-script',
-          },
-        ],
-        problems,
+      const checkCommand = (command: string): string => {
+        const problems: string[] = [];
+        validateManifestsAndCollectEntrypoints(
+          root,
+          config,
+          [{ label: "ci", workingDirectory: root, command }],
+          problems,
+        );
+        return problems.join("\n");
+      };
+      assert.match(checkCommand("node node_modules/../tools/evil.ts"), /tools\/evil\.ts/);
+      assert.match(checkCommand("node .cache/../tools/evil.ts"), /tools\/evil\.ts/);
+      assert.match(checkCommand("node tools/evil.test.ts"), /tools\/evil\.test\.ts/);
+      assert.match(checkCommand("node file:///tmp/evil.ts"), /file:\/\//);
+      assert.match(checkCommand('node -e"console.log(1)"'), /inline script evaluation/);
+      assert.match(checkCommand("node -pe 1"), /inline script evaluation/);
+      assert.match(checkCommand("node --no-warnings -e 1"), /inline script evaluation/);
+      assert.match(checkCommand("/usr/bin/node -e 1"), /inline script evaluation/);
+      assert.match(checkCommand("bash -ec id"), /inline shell evaluation/);
+      assert.match(checkCommand("bash -lc id"), /inline shell evaluation/);
+      assert.match(checkCommand('sh -c"id"'), /inline shell evaluation/);
+      assert.match(checkCommand("zsh -c id"), /inline shell evaluation/);
+      assert.match(checkCommand("dash -c id"), /inline shell evaluation/);
+      assert.match(checkCommand("node - <<EOF"), /stdin script evaluation/);
+      assert.match(checkCommand("echo 1 | node"), /stdin script evaluation/);
+      assert.match(
+        checkCommand("node --import=data:text/javascript,export%20default%201"),
+        /module loader target/,
       );
-      const joined = problems.join("\n");
-      assert.match(joined, /forbids lifecycle script "postinstall"/);
-      assert.match(joined, /disallowed inline script evaluation/);
-      assert.match(joined, /unknown root package\.json script "missing-script"/);
-      assert.match(joined, /missing from executorFreeze\.entrypointPolicy/);
-      assert.match(joined, /Obsolete executorFreeze\.entrypointPolicy entry "tools\/stale\.ts"/);
+      assert.match(checkCommand("node --require=data:text/javascript,1"), /module loader target/);
+      assert.match(checkCommand("cd tools && node evil.ts"), /disallowed command "cd"/);
+      assert.match(checkCommand("pushd tools && node evil.ts"), /disallowed command "pushd"/);
+      assert.match(
+        checkCommand("env -C tools node evil.ts"),
+        /disallowed directory change via env/,
+      );
+      assert.match(checkCommand("pnpm --dir apps/web run build"), /redirection flag/);
+      assert.match(checkCommand("pnpm unknown-shorthand"), /unknown root package\.json script/);
+      assert.match(checkCommand("pnpm run check:all"), /forbidden lifecycle hook "precheck:all"/);
+      assert.match(checkCommand("./tools/evil.ts"), /tools\/evil\.ts/);
     });
   });
+});
 
-  it("allows root package.json outside exactFiles in directory-lock mode while requiring frozen workspace manifests", () => {
+describe("executor-entrypoints manifest validation", () => {
+  it("validates frozen root fields, workspace manifests, and bin entries", () => {
     withTempWorkspace((root) => {
-      mkdirSync(path.join(root, "scripts"), { recursive: true });
-      mkdirSync(path.join(root, "apps/web"), { recursive: true });
-      writeFileSync(path.join(root, "scripts/core.ts"), "export const core = true;\n", "utf8");
-      writeFileSync(
-        path.join(root, "package.json"),
+      writeFile(root, "scripts/core.ts", "export const core = true;\n");
+      writeFile(root, "apps/web/scripts/local.ts", "export const local = true;\n");
+      writeFile(
+        root,
+        "package.json",
         JSON.stringify({
           name: "sample",
           scripts: { "check:all": "node scripts/core.ts" },
+          bin: { bad: "../escape.js" },
         }),
-        "utf8",
       );
-      writeFileSync(
-        path.join(root, "apps/web/package.json"),
-        JSON.stringify({ name: "web", scripts: {} }),
-        "utf8",
+      writeFile(
+        root,
+        "apps/web/package.json",
+        JSON.stringify({
+          name: "web",
+          scripts: {
+            "precheck:all": "echo hook",
+            "check:all": "node scripts/local.ts",
+          },
+        }),
       );
-      const config: ExecutorFreezeConfig = {
-        mode: "directory-lock",
-        exactFiles: ["repo-kit.config.ts"],
-        prefixes: ["scripts/"],
-        allowedBareImports: [],
-        frozenPackageJsonScripts: ["check:all"],
-        frozenWorkspaceManifests: ["apps/web/package.json"],
-      };
+      const problems: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        {
+          mode: "directory-lock",
+          exactFiles: ["repo-kit.config.ts"],
+          prefixes: ["scripts/", "apps/web/scripts/"],
+          allowedBareImports: [],
+          frozenPackageJsonScripts: ["check:all"],
+          frozenWorkspaceManifests: ["apps/web/package.json"],
+        },
+        [{ label: "ci", workingDirectory: root, command: "node --run=check:all" }],
+        problems,
+      );
+      const joined = problems.join("\n");
+      assert.match(joined, /missing frozen field "packageManager"/);
+      assert.match(joined, /missing frozen field "engines"/);
+      assert.match(joined, /bin "bad" uses invalid or unsafe path "\.\.\/escape\.js"/);
+      assert.match(joined, /apps\/web\/package\.json.*forbids lifecycle hook "precheck:all"/);
+    });
+  });
+
+  it("allows root package.json outside exactFiles in directory-lock mode with frozen workspace manifests", () => {
+    withTempWorkspace((root) => {
+      writeFile(root, "scripts/core.ts", "export const core = true;\n");
+      writeRootManifest(root, { "check:all": "node scripts/core.ts" });
+      writeFile(root, "apps/web/package.json", JSON.stringify({ name: "web", scripts: {} }));
       const problems: string[] = [];
       const result = validateManifestsAndCollectEntrypoints(
         root,
-        config,
+        {
+          mode: "directory-lock",
+          exactFiles: ["repo-kit.config.ts"],
+          prefixes: ["scripts/"],
+          allowedBareImports: [],
+          frozenPackageJsonScripts: ["check:all"],
+          frozenWorkspaceManifests: ["apps/web/package.json"],
+        },
         [{ label: "ci", workingDirectory: root, command: "node --run=check:all" }],
         problems,
       );

@@ -1,15 +1,13 @@
-import path from "node:path";
 import { posix } from "node:path";
 import type { ExecutorEntrypointRule, ExecutorFreezeConfig } from "../config.ts";
-import { readRegularFileBytesNoFollow } from "../fs-security.ts";
 import {
-  getEffectiveForbiddenLifecycleScripts,
-  isFrozenExecutorPath,
-  parseStrictJsonObject,
-} from "./executor-policy.ts";
+  collectCommandEntrypoints,
+  type CommandEntrypointContext,
+} from "./executor-command-scan.ts";
+import { readAndValidateManifest } from "./executor-manifest-policy.ts";
+import { isFrozenExecutorPath } from "./executor-policy.ts";
 import {
   SOURCE_FILE_PATTERN,
-  toPosixRelative,
   verifyCanonicalFrozenFile,
   verifyCanonicalRegularFile,
 } from "./executor-validator.ts";
@@ -27,18 +25,10 @@ export interface EntrypointValidationResult {
 
 interface NormalizedPolicyEntry {
   readonly key: string;
+  readonly normalizedKey: string;
   readonly rule: ExecutorEntrypointRule;
 }
 
-const SCRIPT_TOKEN_PATTERN =
-  /(?:^|[\s"'`(\[=:,;|&])(?:\.\/)?([A-Za-z0-9_.*-]+(?:\/[A-Za-z0-9_.*-]+)*\.(?:ts|tsx|mts|cts|js|mjs|cjs|sh))(?=$|[\s"'`),;\]:&|])/gm;
-const NODE_LAUNCHER_PATTERN =
-  /(?:^|[\s;&|(`])node\s+(?!-)(?:\.\/)?([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)(?=$|[\s"'`),;\]:&|])/gm;
-const PACKAGE_SCRIPT_CALL_PATTERN =
-  /\b(?:node\s+--run(?:\s+|=)|(?:pnpm|npm)\s+(?:--run(?:\s+|=)|run\s+))([A-Za-z0-9:_-]+)/g;
-const INLINE_EVAL_PATTERN =
-  /(?:^|[\s;|&(])(?:(?:node|tsx)\s+(?:-[ep]|--eval|--print)(?:=|\s|$)|(?:bash|sh)\s+-c(?:\s|$))/;
-const TEST_OR_SPEC_PATTERN = /\.(?:test|spec)\.[^/]+$/;
 const NON_JS_ENTRYPOINT_PATTERN = /\.(?:sh|bash|zsh|json|jsonc|ya?ml|toml|md|txt)$/i;
 
 const cmpAscii = (left: string, right: string): number =>
@@ -56,7 +46,8 @@ function buildNormalizedEntrypointPolicy(
 ): Map<string, NormalizedPolicyEntry> {
   const byFoldedPath = new Map<string, NormalizedPolicyEntry>();
   for (const policyPath of Object.keys(policy).sort(cmpAscii)) {
-    const foldedKey = normalizePolicyPath(policyPath).toLowerCase();
+    const normalizedKey = normalizePolicyPath(policyPath);
+    const foldedKey = normalizedKey.toLowerCase();
     const existing = byFoldedPath.get(foldedKey);
     if (existing !== undefined) {
       problems.push(
@@ -64,97 +55,9 @@ function buildNormalizedEntrypointPolicy(
       );
       continue;
     }
-    byFoldedPath.set(foldedKey, { key: policyPath, rule: policy[policyPath]! });
+    byFoldedPath.set(foldedKey, { key: policyPath, normalizedKey, rule: policy[policyPath]! });
   }
   return byFoldedPath;
-}
-
-function readManifestScripts(
-  canonicalRoot: string,
-  manifestRelativePath: string,
-  config: ExecutorFreezeConfig,
-  requireFrozenScripts: boolean,
-  problems: string[],
-): Record<string, string> | null {
-  const verified = requireFrozenScripts
-    ? verifyCanonicalRegularFile(
-        canonicalRoot,
-        canonicalRoot,
-        manifestRelativePath,
-        `Manifest "${manifestRelativePath}"`,
-        problems,
-      )
-    : verifyCanonicalFrozenFile(
-        canonicalRoot,
-        canonicalRoot,
-        manifestRelativePath,
-        `Manifest "${manifestRelativePath}"`,
-        config,
-        problems,
-      );
-  if (!verified) return null;
-  let content: string;
-  try {
-    const raw = readRegularFileBytesNoFollow(verified, {
-      maxBytes: 2 * 1024 * 1024,
-      disallowHardLinks: true,
-      label: manifestRelativePath,
-    });
-    if (raw.includes(0)) {
-      problems.push(`Manifest "${manifestRelativePath}" contains binary NUL byte`);
-      return null;
-    }
-    content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw);
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    problems.push(`Manifest "${manifestRelativePath}" cannot be read: ${detail}`);
-    return null;
-  }
-  const parsed = parseStrictJsonObject(manifestRelativePath, content);
-  if (typeof parsed === "string") {
-    problems.push(`Manifest "${manifestRelativePath}" failed strict JSON validation: ${parsed}`);
-    return null;
-  }
-  const scriptsRaw = parsed.scripts;
-  if (scriptsRaw === undefined) {
-    if (requireFrozenScripts && config.frozenPackageJsonScripts.length > 0) {
-      problems.push(`Manifest "${manifestRelativePath}" is missing required "scripts" object`);
-    }
-    return {};
-  }
-  if (!scriptsRaw || typeof scriptsRaw !== "object" || Array.isArray(scriptsRaw)) {
-    problems.push(`Manifest "${manifestRelativePath}" field "scripts" must be an object`);
-    return null;
-  }
-  const scripts: Record<string, string> = {};
-  for (const [name, value] of Object.entries(scriptsRaw as Record<string, unknown>)) {
-    if (typeof value !== "string") {
-      problems.push(`Manifest "${manifestRelativePath}" script "${name}" must be a string`);
-      continue;
-    }
-    scripts[name] = value;
-  }
-  for (const hook of getEffectiveForbiddenLifecycleScripts(config)) {
-    if (Object.hasOwn(scripts, hook)) {
-      problems.push(`Manifest "${manifestRelativePath}" forbids lifecycle script "${hook}"`);
-    }
-  }
-  if (requireFrozenScripts) {
-    for (const scriptName of config.frozenPackageJsonScripts) {
-      if (!Object.hasOwn(scripts, scriptName) || !scripts[scriptName]!.trim()) {
-        problems.push(
-          `Manifest "${manifestRelativePath}" is missing required frozen script "${scriptName}"`,
-        );
-      }
-      for (const prefix of ["pre", "post"] as const) {
-        const hookName = `${prefix}${scriptName}`;
-        if (Object.hasOwn(scripts, hookName)) {
-          problems.push(`Manifest "${manifestRelativePath}" forbids lifecycle hook "${hookName}"`);
-        }
-      }
-    }
-  }
-  return scripts;
 }
 
 function isCoveredByFrozenPrefix(relativePath: string, config: ExecutorFreezeConfig): boolean {
@@ -166,131 +69,17 @@ function isCoveredByFrozenPrefix(relativePath: string, config: ExecutorFreezeCon
   return false;
 }
 
-function recordDiscoveredToken(
-  rawToken: string,
-  label: string,
-  workingDirectory: string,
-  canonicalRoot: string,
-  discovered: Set<string>,
-  problems: string[],
-): void {
-  if (rawToken.startsWith("node_modules/") || rawToken.startsWith(".cache/")) return;
-  if (rawToken.includes("*")) {
-    if (TEST_OR_SPEC_PATTERN.test(rawToken)) return;
-    problems.push(`${label} uses unsupported wildcard script token "${rawToken}"`);
-    return;
-  }
-  if (TEST_OR_SPEC_PATTERN.test(rawToken)) return;
-  const normalizedToken = posix.normalize(rawToken);
-  if (normalizedToken.startsWith("node_modules/") || normalizedToken.startsWith(".cache/")) {
-    return;
-  }
-  const absoluteTarget = path.resolve(workingDirectory, normalizedToken);
-  const relativeTarget = toPosixRelative(canonicalRoot, absoluteTarget);
-  if (
-    !relativeTarget ||
-    relativeTarget.startsWith("../") ||
-    relativeTarget === ".." ||
-    path.isAbsolute(relativeTarget)
-  ) {
-    problems.push(`${label} references script outside repository root: "${rawToken}"`);
-    return;
-  }
-  discovered.add(relativeTarget);
-}
-
 function isInspectableEntrypointFile(filePath: string): boolean {
   return SOURCE_FILE_PATTERN.test(filePath) || !NON_JS_ENTRYPOINT_PATTERN.test(filePath);
 }
 
-function collectCommandEntrypoints(
-  command: string,
-  label: string,
-  workingDirectory: string,
-  canonicalRoot: string,
-  rootScripts: Readonly<Record<string, string>>,
-  visitedScripts: Set<string>,
-  discovered: Set<string>,
-  problems: string[],
-): void {
-  if (INLINE_EVAL_PATTERN.test(command)) {
-    problems.push(`${label} uses disallowed inline script evaluation`);
-  }
-  SCRIPT_TOKEN_PATTERN.lastIndex = 0;
-  for (const match of command.matchAll(SCRIPT_TOKEN_PATTERN)) {
-    recordDiscoveredToken(match[1]!, label, workingDirectory, canonicalRoot, discovered, problems);
-  }
-  NODE_LAUNCHER_PATTERN.lastIndex = 0;
-  for (const match of command.matchAll(NODE_LAUNCHER_PATTERN)) {
-    recordDiscoveredToken(match[1]!, label, workingDirectory, canonicalRoot, discovered, problems);
-  }
-  PACKAGE_SCRIPT_CALL_PATTERN.lastIndex = 0;
-  for (const match of command.matchAll(PACKAGE_SCRIPT_CALL_PATTERN)) {
-    const scriptName = match[1]!;
-    const scriptBody = rootScripts[scriptName];
-    if (scriptBody === undefined) {
-      problems.push(`${label} references unknown root package.json script "${scriptName}"`);
-      continue;
-    }
-    if (visitedScripts.has(scriptName)) continue;
-    visitedScripts.add(scriptName);
-    collectCommandEntrypoints(
-      scriptBody,
-      `package.json script "${scriptName}"`,
-      canonicalRoot,
-      canonicalRoot,
-      rootScripts,
-      visitedScripts,
-      discovered,
-      problems,
-    );
-  }
-}
-
-export function validateManifestsAndCollectEntrypoints(
+function classifyDiscoveredEntrypoints(
   canonicalRoot: string,
   config: ExecutorFreezeConfig,
-  runBlocks: readonly WorkflowRunBlock[],
+  sortedEntrypoints: readonly string[],
+  frozenEntrypointFiles: string[],
   problems: string[],
-): EntrypointValidationResult {
-  const rootScripts =
-    readManifestScripts(canonicalRoot, "package.json", config, true, problems) ?? {};
-  for (const manifestPath of config.frozenWorkspaceManifests ?? []) {
-    readManifestScripts(canonicalRoot, manifestPath, config, false, problems);
-  }
-
-  const discovered = new Set<string>();
-  const visitedScripts = new Set<string>();
-  for (const block of runBlocks) {
-    collectCommandEntrypoints(
-      block.command,
-      block.label,
-      block.workingDirectory,
-      canonicalRoot,
-      rootScripts,
-      visitedScripts,
-      discovered,
-      problems,
-    );
-  }
-  for (const scriptName of config.frozenPackageJsonScripts) {
-    const body = rootScripts[scriptName];
-    if (body === undefined || visitedScripts.has(scriptName)) continue;
-    visitedScripts.add(scriptName);
-    collectCommandEntrypoints(
-      body,
-      `package.json script "${scriptName}"`,
-      canonicalRoot,
-      canonicalRoot,
-      rootScripts,
-      visitedScripts,
-      discovered,
-      problems,
-    );
-  }
-
-  const sortedEntrypoints = [...discovered].sort(cmpAscii);
-  const frozenEntrypointFiles: string[] = [];
+): void {
   const policy = config.entrypointPolicy;
   if (policy === undefined) {
     for (const relPath of sortedEntrypoints) {
@@ -306,12 +95,23 @@ export function validateManifestsAndCollectEntrypoints(
         frozenEntrypointFiles.push(verified);
       }
     }
-    return { frozenEntrypointFiles, classifiedEntrypoints: sortedEntrypoints };
+    return;
   }
 
   const policyByFoldedPath = buildNormalizedEntrypointPolicy(policy, problems);
+  const seenDiscoveredFolded = new Map<string, string>();
   const requiredFolded = new Set<string>();
   for (const relPath of sortedEntrypoints) {
+    const normalizedRelPath = normalizePolicyPath(relPath);
+    const foldedRelPath = normalizedRelPath.toLowerCase();
+    const colliding = seenDiscoveredFolded.get(foldedRelPath);
+    if (colliding !== undefined) {
+      problems.push(
+        `Case-colliding script entrypoints "${colliding}" and "${relPath}" are not allowed`,
+      );
+      continue;
+    }
+    seenDiscoveredFolded.set(foldedRelPath, relPath);
     if (isCoveredByFrozenPrefix(relPath, config)) {
       const verified = verifyCanonicalFrozenFile(
         canonicalRoot,
@@ -326,12 +126,17 @@ export function validateManifestsAndCollectEntrypoints(
       }
       continue;
     }
-    const foldedRelPath = normalizePolicyPath(relPath).toLowerCase();
     requiredFolded.add(foldedRelPath);
     const entry = policyByFoldedPath.get(foldedRelPath);
     if (!entry) {
       problems.push(
         `Script entrypoint "${relPath}" is missing from executorFreeze.entrypointPolicy`,
+      );
+      continue;
+    }
+    if (entry.normalizedKey !== normalizedRelPath) {
+      problems.push(
+        `entrypointPolicy entry "${entry.key}" casing does not match discovered entrypoint "${relPath}"`,
       );
       continue;
     }
@@ -366,5 +171,76 @@ export function validateManifestsAndCollectEntrypoints(
       problems.push(`Obsolete executorFreeze.entrypointPolicy entry "${entry.key}"`);
     }
   }
-  return { frozenEntrypointFiles, classifiedEntrypoints: sortedEntrypoints };
+}
+
+export function validateManifestsAndCollectEntrypoints(
+  canonicalRoot: string,
+  config: ExecutorFreezeConfig,
+  runBlocks: readonly WorkflowRunBlock[],
+  problems: string[],
+): EntrypointValidationResult {
+  const rootManifest = readAndValidateManifest(
+    canonicalRoot,
+    "package.json",
+    config,
+    true,
+    problems,
+  );
+  const rootScripts = rootManifest?.scripts ?? {};
+  const frozenEntrypointFiles: string[] = [...(rootManifest?.binaryEntrypoints ?? [])];
+  const workspaceManifests: Array<{
+    readonly manifestPath: string;
+    readonly manifestDirectory: string;
+    readonly scripts: Readonly<Record<string, string>>;
+  }> = [];
+  for (const manifestPath of config.frozenWorkspaceManifests ?? []) {
+    const loaded = readAndValidateManifest(canonicalRoot, manifestPath, config, false, problems);
+    if (!loaded) continue;
+    frozenEntrypointFiles.push(...loaded.binaryEntrypoints);
+    workspaceManifests.push({
+      manifestPath,
+      manifestDirectory: loaded.manifestDirectory,
+      scripts: loaded.scripts,
+    });
+  }
+
+  const context: CommandEntrypointContext = {
+    canonicalRoot,
+    rootScripts,
+    visitedScripts: new Set<string>(),
+    discovered: new Set<string>(),
+    problems,
+  };
+  for (const block of runBlocks) {
+    collectCommandEntrypoints(block.command, block.label, block.workingDirectory, context);
+  }
+  for (const scriptName of config.frozenPackageJsonScripts) {
+    const body = rootScripts[scriptName];
+    if (body === undefined || context.visitedScripts.has(scriptName)) continue;
+    context.visitedScripts.add(scriptName);
+    collectCommandEntrypoints(body, `package.json script "${scriptName}"`, canonicalRoot, context);
+  }
+  for (const workspace of workspaceManifests) {
+    for (const scriptName of config.frozenPackageJsonScripts) {
+      const body = workspace.scripts[scriptName];
+      if (body === undefined) continue;
+      collectCommandEntrypoints(
+        body,
+        `Frozen script "${scriptName}" in "${workspace.manifestPath}"`,
+        workspace.manifestDirectory,
+        context,
+      );
+    }
+  }
+
+  const sortedEntrypoints = [...context.discovered].sort(cmpAscii);
+  const uniqueFrozen: string[] = [];
+  const seenFrozen = new Set<string>();
+  for (const filePath of frozenEntrypointFiles) {
+    if (seenFrozen.has(filePath)) continue;
+    seenFrozen.add(filePath);
+    uniqueFrozen.push(filePath);
+  }
+  classifyDiscoveredEntrypoints(canonicalRoot, config, sortedEntrypoints, uniqueFrozen, problems);
+  return { frozenEntrypointFiles: uniqueFrozen, classifiedEntrypoints: sortedEntrypoints };
 }

@@ -29,7 +29,8 @@ const BRACED_ACTION_PATH_PREFIX = "${GITHUB_ACTION_PATH";
 const IMMUTABLE_COMMIT_SHA_PATTERN = /@[0-9a-f]{40}$/;
 const IMMUTABLE_IMAGE_DIGEST_PATTERN = /@sha256:[0-9a-f]{64}$/;
 const PREFIX_DIRECTORY_CHANGE_PATTERN =
-  /(?:^|[\s;&|(`])(?:(?:builtin|command|exec)\s+)*(?:cd|pushd|popd|source|\.)(?:\s|$)/;
+  /(?:^|[\s;&|(`])(?:(?:builtin|command|exec|env)\s+(?:[^\s;&|(`]*\s+)*)?(?:cd|pushd|popd|source|eval|\.)(?:\s|$)/;
+const ENV_CHDIR_PATTERN = /(?:^|[\s;&|(`])env\s+(?:[^;&|(`]*?\s)?(?:-C|--chdir(?:=|\s|$))/;
 const WORKFLOW_DIRECTORY_PREFIX = ".github/workflows/";
 
 const failNull = (problems: string[], message: string): null => (problems.push(message), null);
@@ -159,6 +160,14 @@ function parseActionPathVariable(
   return { matched: false };
 }
 
+function normalizeForDirectoryChangeScan(text: string): string {
+  return text
+    .replace(/\$\{?IFS\}?/g, " ")
+    .replaceAll("\\", "")
+    .replaceAll("'", "")
+    .replaceAll('"', "");
+}
+
 function hasDirectoryChangeBeforeActionPath(
   markedText: string,
   marker: string,
@@ -167,7 +176,11 @@ function hasDirectoryChangeBeforeActionPath(
 ): boolean {
   const lastMarkerIndex = markedText.lastIndexOf(marker);
   if (lastMarkerIndex === -1) return false;
-  if (PREFIX_DIRECTORY_CHANGE_PATTERN.test(markedText.slice(0, lastMarkerIndex))) {
+  const normalizedPrefix = normalizeForDirectoryChangeScan(markedText.slice(0, lastMarkerIndex));
+  if (
+    PREFIX_DIRECTORY_CHANGE_PATTERN.test(normalizedPrefix) ||
+    ENV_CHDIR_PATTERN.test(normalizedPrefix)
+  ) {
     problems.push(`${label} must not reference github.action_path after changing directory`);
     return true;
   }
