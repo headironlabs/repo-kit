@@ -3,11 +3,11 @@ import path from "node:path";
 export type QuoteMode = "none" | "single" | "ansiSingle" | "double";
 
 const DIRECTORY_CHANGE_COMMANDS = new Set(["cd", "pushd", "popd", "source", "eval", "."]);
+const SELF_DIRECTORY_COMMANDS = new Set(["cd", "pushd"]);
 const DIR_WRAPPER_COMMANDS = new Set(["builtin", "command", "exec", "env"]);
 const SAFE_ENV_FLAGS = new Set(["-i", "--ignore-environment", "-0", "--null"]);
 const SAFE_ENV_VALUE_FLAGS = new Set(["-u", "--unset"]);
 const ENV_ASSIGNMENT_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const ANSI_C_ESCAPE_PATTERN = /\$'[^']*\\[xXuU0-7]/;
 
 export function advanceQuoteState(
   rawText: string,
@@ -69,19 +69,22 @@ function splitQuotedWords(segment: string): string[] {
   return words;
 }
 
-function hasDisallowedDirectorySegment(segment: string): boolean {
+function hasDisallowedDirectorySegment(segment: string, isMarkerSegment: boolean): boolean {
   const words = splitQuotedWords(segment);
+  const endsWithWhitespace = /\s$/.test(segment);
   let index = 0;
   while (index < words.length) {
     const rawWord = words[index]!;
-    if (index === 0 && rawWord.includes("$'")) return true;
     const word = rawWord.replaceAll("\\", "").replaceAll("'", "").replaceAll('"', "");
     if (!word || ENV_ASSIGNMENT_PATTERN.test(word)) {
       index += 1;
       continue;
     }
+    if (rawWord.includes("$'")) return true;
     const base = path.posix.basename(word).toLowerCase();
-    if (DIRECTORY_CHANGE_COMMANDS.has(base)) return true;
+    if (DIRECTORY_CHANGE_COMMANDS.has(base)) {
+      return !(isMarkerSegment && SELF_DIRECTORY_COMMANDS.has(base));
+    }
     if (!DIR_WRAPPER_COMMANDS.has(base)) return false;
     index += 1;
     if (base === "env") {
@@ -97,6 +100,14 @@ function hasDisallowedDirectorySegment(segment: string): boolean {
           index += 2;
         } else if (flag.startsWith("--unset=")) {
           index += 1;
+        } else if (flag === "-C" || flag === "--chdir") {
+          const markerIsOperand =
+            (index === words.length - 1 && endsWithWhitespace) ||
+            (index + 1 === words.length - 1 && !endsWithWhitespace);
+          return !(isMarkerSegment && markerIsOperand);
+        } else if (flag.startsWith("--chdir=")) {
+          const markerIsOperand = index === words.length - 1 && !endsWithWhitespace;
+          return !(isMarkerSegment && markerIsOperand);
         } else if (flag.startsWith("-")) {
           return true;
         } else {
@@ -118,8 +129,15 @@ function hasDisallowedDirectorySegment(segment: string): boolean {
   return false;
 }
 
-function splitDirectoryCheckSegments(prefix: string): string[] {
-  const segments: string[] = [];
+function splitDirectoryCheckSegments(prefix: string): {
+  readonly priorSegments: string[];
+  readonly currentSegment: string;
+} {
+  const priorSegments: string[] = [];
+  const quoteFrames: Array<{
+    readonly kind: "paren" | "backtick";
+    readonly outerQuote: QuoteMode;
+  }> = [];
   let current = "";
   const state: { quoteMode: QuoteMode; escaped: boolean; inComment: boolean } = {
     quoteMode: "none",
@@ -127,7 +145,7 @@ function splitDirectoryCheckSegments(prefix: string): string[] {
     inComment: false,
   };
   const flush = (): void => {
-    if (current.trim()) segments.push(current);
+    if (current.trim()) priorSegments.push(current);
     current = "";
   };
   for (let i = 0; i < prefix.length; i += 1) {
@@ -136,14 +154,24 @@ function splitDirectoryCheckSegments(prefix: string): string[] {
       if (ch === "\n") state.inComment = false;
       continue;
     }
-    if (
-      !state.escaped &&
-      state.quoteMode === "double" &&
-      (ch === "`" || (ch === "$" && prefix[i + 1] === "("))
-    ) {
-      flush();
-      if (ch === "$") i += 1;
-      continue;
+    if (!state.escaped && (state.quoteMode === "double" || state.quoteMode === "none")) {
+      if (ch === "$" && prefix[i + 1] === "(") {
+        flush();
+        quoteFrames.push({ kind: "paren", outerQuote: state.quoteMode });
+        state.quoteMode = "none";
+        i += 1;
+        continue;
+      }
+      if (ch === "`") {
+        flush();
+        if (quoteFrames.at(-1)?.kind === "backtick") {
+          state.quoteMode = quoteFrames.pop()!.outerQuote;
+        } else {
+          quoteFrames.push({ kind: "backtick", outerQuote: state.quoteMode });
+          state.quoteMode = "none";
+        }
+        continue;
+      }
     }
     if (!state.escaped && state.quoteMode === "none") {
       if (ch === "#" && (!current || /\s$/.test(current))) {
@@ -151,7 +179,19 @@ function splitDirectoryCheckSegments(prefix: string): string[] {
         state.inComment = true;
         continue;
       }
-      if (";\n&|(`{".includes(ch)) {
+      if (ch === "(") {
+        flush();
+        quoteFrames.push({ kind: "paren", outerQuote: "none" });
+        continue;
+      }
+      if (ch === ")") {
+        flush();
+        if (quoteFrames.at(-1)?.kind === "paren") {
+          state.quoteMode = quoteFrames.pop()!.outerQuote;
+        }
+        continue;
+      }
+      if (";\n&|{".includes(ch)) {
         flush();
         continue;
       }
@@ -165,8 +205,7 @@ function splitDirectoryCheckSegments(prefix: string): string[] {
     current += ch;
     advanceQuoteState(prefix, i, state);
   }
-  flush();
-  return segments;
+  return { priorSegments, currentSegment: current };
 }
 
 function findLastNonCommentMarkerIndex(markedText: string, marker: string): number {
@@ -213,15 +252,16 @@ export function hasDirectoryChangeBeforeActionPath(
   const lastMarkerIndex = findLastNonCommentMarkerIndex(markedText, marker);
   if (lastMarkerIndex === -1) return false;
   const prefix = markedText.slice(0, lastMarkerIndex);
-  if (ANSI_C_ESCAPE_PATTERN.test(prefix)) {
-    problems.push(`${label} must not reference github.action_path after changing directory`);
-    return true;
-  }
-  for (const segment of splitDirectoryCheckSegments(prefix)) {
-    if (hasDisallowedDirectorySegment(segment)) {
+  const { priorSegments, currentSegment } = splitDirectoryCheckSegments(prefix);
+  for (const segment of priorSegments) {
+    if (hasDisallowedDirectorySegment(segment, false)) {
       problems.push(`${label} must not reference github.action_path after changing directory`);
       return true;
     }
+  }
+  if (currentSegment.trim() && hasDisallowedDirectorySegment(currentSegment, true)) {
+    problems.push(`${label} must not reference github.action_path after changing directory`);
+    return true;
   }
   return false;
 }

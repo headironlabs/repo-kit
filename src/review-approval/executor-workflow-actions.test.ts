@@ -255,8 +255,16 @@ describe("GitHub Actions expression folding", () => {
         'env -iC /tmp node "${{ github.action_path }}/step.ts"',
         'env -S "cd /tmp" node "${{ github.action_path }}/step.ts"',
         "c$'\\x64' /tmp && node \"${{ github.action_path }}/step.ts\"",
+        "$'\\x63d' /tmp && node \"${{ github.action_path }}/step.ts\"",
+        "env $'\\x63d' /tmp && node \"${{ github.action_path }}/step.ts\"",
+        "FOO=bar c$'\\x64' /tmp && node \"${{ github.action_path }}/step.ts\"",
         'command -v cd && cd tools && node "${{ github.action_path }}/step.ts"',
         'command "-p" cd tools && node "${{ github.action_path }}/step.ts"',
+        'cd tools && cd "${{ github.action_path }}" && node step.ts',
+        'cd "${{ github.action_path }}" && cd tools && node "${{ github.action_path }}/step.ts"',
+        'env -C /tmp "${{ github.action_path }}/step.ts"',
+        'env --chdir=/tmp "${{ github.action_path }}/step.ts"',
+        'echo "$(cd tools && echo "${{ github.action_path }}")"',
         'cd tools && node "${{ github.action_path }}/step.ts" # note',
       ]) {
         const problems: string[] = [];
@@ -275,6 +283,12 @@ describe("GitHub Actions expression folding", () => {
         'echo "# ok" && node "${{ github.action_path }}/step.ts"',
         'node "${{ github.action_path }}/step.ts" && cd tools # ${{ github.action_path }}',
         "cd tools && node x # ${{ github.action_path }}",
+        'cd "${{ github.action_path }}" && node step.ts',
+        'env -C "${{ github.action_path }}" node step.ts',
+        'env --chdir="${{ github.action_path }}" node step.ts',
+        "# $'\\x41'\nnode \"${{ github.action_path }}/step.ts\"",
+        "echo $'\\x41'; node \"${{ github.action_path }}/step.ts\"",
+        "FOO=$'\\x41' node \"${{ github.action_path }}/step.ts\"",
       ]) {
         const trailingCdProblems: string[] = [];
         assert.equal(
