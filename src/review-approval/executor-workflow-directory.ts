@@ -72,6 +72,11 @@ function splitQuotedWords(segment: string): string[] {
 function hasDisallowedDirectorySegment(segment: string, isMarkerSegment: boolean): boolean {
   const words = splitQuotedWords(segment);
   const endsWithWhitespace = /\s$/.test(segment);
+  const isMarkerOperand = (commandIndex: number): boolean =>
+    (commandIndex === words.length - 1 && endsWithWhitespace) ||
+    (commandIndex + 1 === words.length - 1 &&
+      !endsWithWhitespace &&
+      !words[commandIndex + 1]!.replaceAll("\\", "").replaceAll("'", "").replaceAll('"', ""));
   let index = 0;
   while (index < words.length) {
     const rawWord = words[index]!;
@@ -83,7 +88,7 @@ function hasDisallowedDirectorySegment(segment: string, isMarkerSegment: boolean
     if (rawWord.includes("$'")) return true;
     const base = path.posix.basename(word).toLowerCase();
     if (DIRECTORY_CHANGE_COMMANDS.has(base)) {
-      return !(isMarkerSegment && SELF_DIRECTORY_COMMANDS.has(base));
+      return !(isMarkerSegment && SELF_DIRECTORY_COMMANDS.has(base) && isMarkerOperand(index));
     }
     if (!DIR_WRAPPER_COMMANDS.has(base)) return false;
     index += 1;
@@ -101,13 +106,15 @@ function hasDisallowedDirectorySegment(segment: string, isMarkerSegment: boolean
         } else if (flag.startsWith("--unset=")) {
           index += 1;
         } else if (flag === "-C" || flag === "--chdir") {
-          const markerIsOperand =
-            (index === words.length - 1 && endsWithWhitespace) ||
-            (index + 1 === words.length - 1 && !endsWithWhitespace);
-          return !(isMarkerSegment && markerIsOperand);
+          return !(isMarkerSegment && isMarkerOperand(index));
         } else if (flag.startsWith("--chdir=")) {
-          const markerIsOperand = index === words.length - 1 && !endsWithWhitespace;
-          return !(isMarkerSegment && markerIsOperand);
+          const hasPrefix = Boolean(flag.slice("--chdir=".length));
+          return !(
+            isMarkerSegment &&
+            index === words.length - 1 &&
+            !endsWithWhitespace &&
+            !hasPrefix
+          );
         } else if (flag.startsWith("-")) {
           return true;
         } else {

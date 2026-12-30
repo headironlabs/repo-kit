@@ -262,8 +262,13 @@ describe("GitHub Actions expression folding", () => {
         'command "-p" cd tools && node "${{ github.action_path }}/step.ts"',
         'cd tools && cd "${{ github.action_path }}" && node step.ts',
         'cd "${{ github.action_path }}" && cd tools && node "${{ github.action_path }}/step.ts"',
+        'cd /tmp "${{ github.action_path }}"',
+        'pushd /tmp "${{ github.action_path }}"',
+        'cd -P "${{ github.action_path }}"',
         'env -C /tmp "${{ github.action_path }}/step.ts"',
+        'env -C "/tmp/${{ github.action_path }}" node step.ts',
         'env --chdir=/tmp "${{ github.action_path }}/step.ts"',
+        'env --chdir="/tmp/${{ github.action_path }}" node step.ts',
         'echo "$(cd tools && echo "${{ github.action_path }}")"',
         'cd tools && node "${{ github.action_path }}/step.ts" # note',
       ]) {
