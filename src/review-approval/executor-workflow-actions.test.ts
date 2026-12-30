@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { ExecutorFreezeConfig } from "../config.ts";
-import { parseStrictYamlObject } from "./executor-markdownlint-config.ts";
+import { parseStrictYamlObject } from "./executor-yaml.ts";
 import {
   checkEnvironmentMapping,
   foldGitHubExpressions,

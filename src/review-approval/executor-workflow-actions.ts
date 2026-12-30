@@ -1,9 +1,10 @@
 import { lstatSync, readdirSync, type Stats } from "node:fs";
 import path from "node:path";
 import type { ExecutorFreezeConfig } from "../config.ts";
+import { readRegularFileBytesNoFollow } from "../fs-security.ts";
+import type { WorkflowRunBlock } from "./executor-entrypoints.ts";
 import { isDangerousWorkflowEnvironmentKey } from "./executor-environment.ts";
-import { isPlainRecord, parseStrictYamlObject } from "./executor-markdownlint-config.ts";
-import { readRegularTextNoFollow } from "./executor-node-commands.ts";
+import { isPlainRecord, parseStrictYamlObject } from "./executor-yaml.ts";
 import {
   SOURCE_FILE_PATTERN,
   toPosixRelative,
@@ -32,6 +33,7 @@ export interface WorkflowScanState {
   readonly canonicalRoot: string;
   readonly config: ExecutorFreezeConfig;
   readonly explicitEntrypoints: Set<string>;
+  readonly runBlocks?: WorkflowRunBlock[];
   readonly activeActions: Set<string>;
   readonly visitedActions: Set<string>;
   readonly activeWorkflows: Set<string>;
@@ -92,8 +94,18 @@ export function readStrictYamlFile(
     problems,
   );
   if (!fullPath) return null;
-  const rawContent = readRegularTextNoFollow(fullPath);
-  if (rawContent === null) {
+  let rawContent: string;
+  try {
+    const raw = readRegularFileBytesNoFollow(fullPath, {
+      maxBytes: 2 * 1024 * 1024,
+      disallowHardLinks: true,
+      label: relativePath,
+    });
+    if (raw.includes(0)) {
+      return failNull(problems, `${label} contains binary NUL byte`);
+    }
+    rawContent = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw);
+  } catch {
     return failNull(problems, `${label} cannot be read as a regular non-symlink UTF-8 file`);
   }
   const parsed = parseStrictYamlObject(relativePath, rawContent);

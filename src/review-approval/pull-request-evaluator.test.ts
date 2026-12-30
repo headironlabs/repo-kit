@@ -269,7 +269,7 @@ describe("verifyEntrypointClosureAndCompare repositoryRoot checks", () => {
       writeRepositoryFile(
         root,
         ".github/workflows/ci.yml",
-        "name: CI\non: pull_request\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - run: curl https://example.com/install.sh\n",
+        'name: CI\non: pull_request\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node -e "process.exit(1)"\n',
       );
       commitAll(root, "break workflow");
       await assert.rejects(

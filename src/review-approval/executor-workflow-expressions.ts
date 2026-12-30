@@ -1,6 +1,4 @@
 import path from "node:path";
-import { unwrapCommandSegment } from "./executor-shell-unwrap.ts";
-import { tokenizeShellEvents } from "./executor-shell.ts";
 import {
   isInsideCanonicalRoot,
   toPosixRelative,
@@ -30,8 +28,8 @@ const BARE_ACTION_PATH_VAR = "$GITHUB_ACTION_PATH";
 const BRACED_ACTION_PATH_PREFIX = "${GITHUB_ACTION_PATH";
 const IMMUTABLE_COMMIT_SHA_PATTERN = /@[0-9a-f]{40}$/;
 const IMMUTABLE_IMAGE_DIGEST_PATTERN = /@sha256:[0-9a-f]{64}$/;
-const DIRECTORY_CHANGE_COMMANDS = new Set(["cd", "pushd", "popd", "source", "."]);
-const INLINE_DIR_CHANGE_PATTERN = /(?:^|[\s;&|(`])(?:cd|pushd|popd|source|\.)(?:\s|$)/;
+const PREFIX_DIRECTORY_CHANGE_PATTERN =
+  /(?:^|[\s;&|(`])(?:(?:builtin|command|exec)\s+)*(?:cd|pushd|popd|source|\.)(?:\s|$)/;
 const WORKFLOW_DIRECTORY_PREFIX = ".github/workflows/";
 
 const failNull = (problems: string[], message: string): null => (problems.push(message), null);
@@ -167,29 +165,11 @@ function hasDirectoryChangeBeforeActionPath(
   label: string,
   problems: string[],
 ): boolean {
-  let sawDirectoryChange = false;
-  for (const event of tokenizeShellEvents(markedText)) {
-    if (event.kind === "syntaxError") {
-      problems.push(`${label} shell syntax error near action path: ${event.message}`);
-      return true;
-    }
-    if (event.kind !== "segment") continue;
-    const unwrapped = unwrapCommandSegment(event.tokens);
-    const hasMarker = event.tokens.some((token) => token.value.includes(marker));
-    const hasInlineDirectoryChange = event.tokens.some(
-      (token) =>
-        token.hadDynamicExpansion &&
-        token.value.includes(marker) &&
-        INLINE_DIR_CHANGE_PATTERN.test(token.value),
-    );
-    if (hasMarker && (sawDirectoryChange || hasInlineDirectoryChange)) {
-      problems.push(`${label} must not reference github.action_path after changing directory`);
-      return true;
-    }
-    const commandName = unwrapped.tokens[0]?.value;
-    if (commandName !== undefined && DIRECTORY_CHANGE_COMMANDS.has(commandName)) {
-      sawDirectoryChange = true;
-    }
+  const lastMarkerIndex = markedText.lastIndexOf(marker);
+  if (lastMarkerIndex === -1) return false;
+  if (PREFIX_DIRECTORY_CHANGE_PATTERN.test(markedText.slice(0, lastMarkerIndex))) {
+    problems.push(`${label} must not reference github.action_path after changing directory`);
+    return true;
   }
   return false;
 }

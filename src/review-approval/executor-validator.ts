@@ -1,7 +1,7 @@
-import { closeSync, openSync, readFileSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import path from "node:path";
 import type { ExecutorFreezeConfig } from "../config.ts";
-import { hasNodeShebang } from "./executor-manifest.ts";
+import { readRegularFileBytesNoFollow } from "../fs-security.ts";
 import { isFrozenExecutorPath } from "./executor-policy.ts";
 import {
   collectRegularDirectoryFiles,
@@ -48,12 +48,27 @@ const ROOT_METADATA_BASENAMES = new Set([
 ]);
 const POSIX_SHELL_SHEBANG_PATTERN =
   /^#!(?:\s*\/usr\/bin\/env(?:\s+-S)?\s+|\s*\/(?:[^/\s]+\/)*)(?:sh|bash|zsh|dash)(?:\s|$)/;
+const ENV_VALUE_OPTIONS = new Set(["-u", "--unset", "-C", "--chdir"]);
+const ASSIGNMENT_PREFIX_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const OPEN_NO_FOLLOW_FLAGS =
+  constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
 function readFileHeader(filePath: string): string {
   let descriptor: number | null = null;
   try {
-    descriptor = openSync(filePath, "r");
-    const buffer = Buffer.alloc(128);
+    const expected = lstatSync(filePath);
+    if (expected.isSymbolicLink() || !expected.isFile() || expected.nlink > 1) return "";
+    descriptor = openSync(filePath, OPEN_NO_FOLLOW_FLAGS);
+    const opened = fstatSync(descriptor);
+    if (
+      !opened.isFile() ||
+      opened.nlink > 1 ||
+      opened.dev !== expected.dev ||
+      opened.ino !== expected.ino
+    ) {
+      return "";
+    }
+    const buffer = Buffer.alloc(512);
     const bytesRead = readSync(descriptor, buffer, 0, buffer.length, 0);
     return buffer.subarray(0, bytesRead).toString("utf8");
   } catch {
@@ -68,6 +83,30 @@ function readFirstHeaderLine(filePath: string): string {
   if (!header || header.includes("\0")) return "";
   const newlineIndex = header.search(/[\r\n]/);
   return newlineIndex === -1 ? header : header.slice(0, newlineIndex);
+}
+
+function isNodeShebangLine(firstLine: string): boolean {
+  if (!firstLine.startsWith("#!") || firstLine.includes("\0")) return false;
+  const tokens = firstLine.slice(2).trim().split(/\s+/).filter(Boolean);
+  const executable = tokens[0];
+  if (!executable?.startsWith("/")) return false;
+  const executableName = path.posix.basename(executable);
+  if (executableName === "node") return true;
+  if (executableName !== "env") return false;
+  let afterSeparator = false;
+  for (let index = 1; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (!afterSeparator && token === "--") afterSeparator = true;
+    else if (!afterSeparator && ENV_VALUE_OPTIONS.has(token)) index += 1;
+    else if (!afterSeparator && (token.startsWith("-") || ASSIGNMENT_PREFIX_PATTERN.test(token))) {
+      continue;
+    } else return path.posix.basename(token) === "node";
+  }
+  return false;
+}
+
+function hasNodeShebang(filePath: string): boolean {
+  return isNodeShebangLine(readFirstHeaderLine(filePath));
 }
 
 function hasPosixShellShebang(filePath: string): boolean {
@@ -126,7 +165,18 @@ export function checkTransitiveClosure(
     const check = hasCanonicalRegularStat(canonicalRoot, currentFile, "file");
     if (!check.ok) continue;
     visited.add(currentFile);
-    const rawBuffer = readFileSync(currentFile);
+    let rawBuffer: Buffer;
+    try {
+      rawBuffer = readRegularFileBytesNoFollow(currentFile, {
+        maxBytes: 2 * 1024 * 1024,
+        disallowHardLinks: true,
+        label: check.relativePath,
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      problems.push(`Frozen module "${check.relativePath}" cannot be read: ${detail}`);
+      continue;
+    }
     if (rawBuffer.includes(0)) {
       problems.push(`Frozen module "${check.relativePath}" contains binary NUL byte`);
       continue;
