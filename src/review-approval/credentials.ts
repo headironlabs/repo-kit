@@ -1,6 +1,21 @@
 import type { RepositoryIdentityConfig } from "../config.ts";
 import { createAppJwt } from "./app-jwt.ts";
 
+export type RepositoryPermissionLevel = "read" | "write";
+
+export interface InstallationTokenPermissions {
+  readonly pullRequests?: RepositoryPermissionLevel;
+  readonly contents?: RepositoryPermissionLevel;
+}
+
+export interface VerifiedAppInstallation {
+  readonly appId: number;
+  readonly appSlug: string;
+  readonly installationId: number;
+  readonly repositoryId: number;
+  readonly organizationId: number;
+}
+
 export interface ScopedInstallationToken {
   readonly token: string;
   readonly revoke: () => Promise<void>;
@@ -11,6 +26,7 @@ export interface MintInstallationTokenOptions {
   readonly fetchImplementation?: typeof fetch;
   readonly now?: () => number;
   readonly apiBaseUrl?: string;
+  readonly permissions?: InstallationTokenPermissions;
 }
 
 const DEFAULT_API_BASE_URL = "https://api.github.com";
@@ -71,16 +87,64 @@ async function requestGitHubAppJson(
   return asRecord(await response.json(), path);
 }
 
-function verifyMintedScope(minted: Record<string, unknown>, repositoryId: number): void {
+const ALLOWED_PERMISSION_KEYS = {
+  pullRequests: "pull_requests",
+  contents: "contents",
+} as const;
+
+function normalizeInstallationPermissions(
+  rawPermissions: InstallationTokenPermissions | undefined,
+): Record<string, RepositoryPermissionLevel> {
+  if (rawPermissions === undefined) {
+    return { pull_requests: "write" };
+  }
+  assertCondition(
+    rawPermissions !== null && typeof rawPermissions === "object" && !Array.isArray(rawPermissions),
+    "Installation token permissions must be a plain object",
+  );
+  const prototype = Object.getPrototypeOf(rawPermissions);
+  assertCondition(
+    prototype === Object.prototype || prototype === null,
+    "Installation token permissions must be a plain object",
+  );
+  const wirePermissions: Record<string, RepositoryPermissionLevel> = {};
+  for (const [key, value] of Object.entries(rawPermissions)) {
+    assertCondition(
+      Object.hasOwn(ALLOWED_PERMISSION_KEYS, key),
+      `Unsupported installation token permission key: ${key}`,
+    );
+    if (value === undefined) continue;
+    assertCondition(
+      value === "read" || value === "write",
+      `Invalid installation token permission level for ${key}`,
+    );
+    const wireKey = ALLOWED_PERMISSION_KEYS[key as keyof typeof ALLOWED_PERMISSION_KEYS];
+    wirePermissions[wireKey] = value;
+  }
+  assertCondition(
+    Object.keys(wirePermissions).length > 0,
+    "Installation token permissions must request at least one permission",
+  );
+  return wirePermissions;
+}
+
+function verifyMintedScope(
+  minted: Record<string, unknown>,
+  repositoryId: number,
+  expectedPermissions: Readonly<Record<string, RepositoryPermissionLevel>>,
+): void {
   const permissions = asRecord(minted.permissions, "installation access token permissions");
   const permissionKeys = Object.keys(permissions);
   const metadataAllowed =
     !Object.hasOwn(permissions, "metadata") || permissions.metadata === "read";
+  const allExpectedMatched = Object.entries(expectedPermissions).every(
+    ([key, expectedLevel]) => Object.hasOwn(permissions, key) && permissions[key] === expectedLevel,
+  );
   const onlyAllowedKeys = permissionKeys.every(
-    (key) => key === "metadata" || key === "pull_requests",
+    (key) => key === "metadata" || Object.hasOwn(expectedPermissions, key),
   );
   assertCondition(
-    permissions.pull_requests === "write" && metadataAllowed && onlyAllowedKeys,
+    allExpectedMatched && metadataAllowed && onlyAllowedKeys,
     "Installation token permission scope mismatch",
   );
   assertCondition(
@@ -94,10 +158,17 @@ function verifyMintedScope(minted: Record<string, unknown>, repositoryId: number
   );
 }
 
-export async function mintInstallationToken(
+interface VerifiedAppContext {
+  readonly verified: VerifiedAppInstallation;
+  readonly fetchImplementation: typeof fetch;
+  readonly apiBaseUrl: string;
+  readonly jsonWebToken: string;
+}
+
+async function verifyAppInstallationContext(
   identity: RepositoryIdentityConfig,
-  options: MintInstallationTokenOptions = {},
-): Promise<ScopedInstallationToken> {
+  options: Omit<MintInstallationTokenOptions, "permissions">,
+): Promise<VerifiedAppContext> {
   const appConfig = identity.app;
   assertCondition(
     appConfig !== undefined,
@@ -163,15 +234,45 @@ export async function mintInstallationToken(
     "GitHub App repository installation is unavailable or mismatched",
   );
 
+  return {
+    verified: {
+      appId: appConfig.id,
+      appSlug: appConfig.slug,
+      installationId: installationRecord.id,
+      repositoryId: identity.repositoryId,
+      organizationId: identity.organizationId,
+    },
+    fetchImplementation,
+    apiBaseUrl,
+    jsonWebToken,
+  };
+}
+
+export async function readAppInstallation(
+  identity: RepositoryIdentityConfig,
+  options: Omit<MintInstallationTokenOptions, "permissions"> = {},
+): Promise<VerifiedAppInstallation> {
+  const context = await verifyAppInstallationContext(identity, options);
+  return context.verified;
+}
+
+export async function mintInstallationToken(
+  identity: RepositoryIdentityConfig,
+  options: MintInstallationTokenOptions = {},
+): Promise<ScopedInstallationToken> {
+  const expectedPermissions = normalizeInstallationPermissions(options.permissions);
+  const { verified, fetchImplementation, apiBaseUrl, jsonWebToken } =
+    await verifyAppInstallationContext(identity, options);
+
   const minted = await requestGitHubAppJson(
     fetchImplementation,
     apiBaseUrl,
     jsonWebToken,
-    `/app/installations/${installationRecord.id}/access_tokens`,
+    `/app/installations/${verified.installationId}/access_tokens`,
     "POST",
     {
       repository_ids: [identity.repositoryId],
-      permissions: { pull_requests: "write" },
+      permissions: expectedPermissions,
     },
   );
   const token = minted.token;
@@ -194,7 +295,7 @@ export async function mintInstallationToken(
   };
 
   try {
-    verifyMintedScope(minted, identity.repositoryId);
+    verifyMintedScope(minted, identity.repositoryId, expectedPermissions);
   } catch (validationError) {
     const validationMessage =
       validationError instanceof Error
