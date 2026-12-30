@@ -1,4 +1,13 @@
 export {
+  TOOLS_CACHE_ROOT_ENV,
+  WORKSPACE_ROOT_ENV,
+  resolveMainWorktreeToolsRoot,
+  resolveToolsCacheRoot,
+  resolveWorkspaceRoot,
+  tryCopyVerifiedMainWorktreeBinary,
+  type ResolveToolsCacheRootOptions,
+} from "./cache-root.ts";
+export {
   MANAGED_TOOLS,
   resolveHostRelease,
   resolveToolSpec,
