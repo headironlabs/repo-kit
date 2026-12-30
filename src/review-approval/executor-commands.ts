@@ -44,6 +44,7 @@ import {
   toPosixRelative,
   verifyCanonicalFrozenDirectory,
 } from "./executor-validator.ts";
+import { resolveWorkspaceFilterDirectory } from "./executor-workspace-filter.ts";
 
 export { DANGEROUS_WORKFLOW_ENV_KEYS, isDangerousWorkflowEnvironmentKey, isUnderFrozenPrefix };
 
@@ -223,9 +224,9 @@ function handlePackageManager(
     if (!resolved) return;
     targetDirectory = resolved;
   }
-  if (manager.workspaceSelector !== null) {
-    return addProblem(problems, label, `unsupported workspace "${manager.workspaceSelector}"`);
-  }
+  const workspaceFilter = resolveWorkspaceFilterDirectory(manager, targetDirectory, state, label);
+  if (!workspaceFilter.ok) return;
+  targetDirectory = workspaceFilter.targetDirectory;
   if (manager.unwrappedExecTokens !== null) {
     return validateSegmentTokens(
       manager.unwrappedExecTokens,

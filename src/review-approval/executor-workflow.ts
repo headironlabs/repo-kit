@@ -29,6 +29,11 @@ import {
   validateRemoteUsesPin,
 } from "./executor-workflow-expressions.ts";
 import { isDisallowedRemoteAction, validateActionInputs } from "./executor-workflow-inputs.ts";
+import {
+  evaluateNonPullRequestWorkflow,
+  validateConfiguredWorkflowInventory,
+  validateWorkflowPrivilegedSecrets,
+} from "./executor-workflow-secrets.ts";
 
 export { DANGEROUS_WORKFLOW_ENV_KEYS, parseStrictYamlObject, type WorkflowScanState };
 
@@ -171,6 +176,7 @@ function validateStepList(
   defaultDirectory: string,
   label: string,
   actionContext?: LocalActionContext,
+  skipClosedWorldCommandCheck = false,
 ): void {
   for (let index = 0; index < steps.length; index += 1) {
     const rawStep = steps[index];
@@ -226,6 +232,7 @@ function validateStepList(
     ) {
       continue;
     }
+    if (skipClosedWorldCommandCheck) continue;
     const stepDirectory = resolveWorkingDirectory(
       rawStep["working-directory"],
       defaultDirectory,
@@ -266,6 +273,7 @@ function validateWorkflowJobs(
   workflow: Record<string, unknown>,
   relativeWorkflow: string,
   workflowDirectory: string,
+  skipClosedWorldCommandCheck = false,
 ): void {
   if (workflow.jobs === undefined) return;
   if (!isPlainRecord(workflow.jobs)) {
@@ -321,20 +329,29 @@ function validateWorkflowJobs(
     validateActionInputs(rawJob.with, isRemoteJobUses, jobLabel, state.problems);
     const jobDefaults = readDefaultsRun(rawJob, jobLabel, state.problems);
     validateShellSetting(jobDefaults?.shell, jobLabel, state.problems);
-    const jobDirectory = resolveWorkingDirectory(
-      jobDefaults?.["working-directory"],
-      workflowDirectory,
-      state.canonicalRoot,
-      undefined,
-      jobLabel,
-      state.problems,
-    );
+    const jobDirectory = skipClosedWorldCommandCheck
+      ? workflowDirectory
+      : resolveWorkingDirectory(
+          jobDefaults?.["working-directory"],
+          workflowDirectory,
+          state.canonicalRoot,
+          undefined,
+          jobLabel,
+          state.problems,
+        );
     if (rawJob.steps === undefined) continue;
     if (!Array.isArray(rawJob.steps)) {
       state.problems.push(`${jobLabel} steps must be a list`);
       continue;
     }
-    validateStepList(state, rawJob.steps, jobDirectory ?? workflowDirectory, jobLabel);
+    validateStepList(
+      state,
+      rawJob.steps,
+      jobDirectory ?? workflowDirectory,
+      jobLabel,
+      undefined,
+      skipClosedWorldCommandCheck,
+    );
   }
 }
 
@@ -361,22 +378,39 @@ function inspectWorkflowFile(
   if (state.visitedWorkflows.has(loaded.fullPath)) return;
   state.activeWorkflows.add(loaded.fullPath);
   try {
-    checkEnvironmentMapping(loaded.document.env, workflowLabel, state.problems);
-    const workflowDefaults = readDefaultsRun(loaded.document, workflowLabel, state.problems);
-    validateShellSetting(workflowDefaults?.shell, workflowLabel, state.problems);
-    const workflowDirectory = resolveWorkingDirectory(
-      workflowDefaults?.["working-directory"],
-      state.canonicalRoot,
-      state.canonicalRoot,
-      undefined,
+    const isNonPullRequestWorkflow = evaluateNonPullRequestWorkflow(
+      loaded.document,
+      relativeWorkflow,
+      callerLabel,
+      state.config,
       workflowLabel,
       state.problems,
     );
+    validateWorkflowPrivilegedSecrets(
+      loaded.document,
+      relativeWorkflow,
+      state.config,
+      state.problems,
+    );
+    checkEnvironmentMapping(loaded.document.env, workflowLabel, state.problems);
+    const workflowDefaults = readDefaultsRun(loaded.document, workflowLabel, state.problems);
+    validateShellSetting(workflowDefaults?.shell, workflowLabel, state.problems);
+    const workflowDirectory = isNonPullRequestWorkflow
+      ? state.canonicalRoot
+      : resolveWorkingDirectory(
+          workflowDefaults?.["working-directory"],
+          state.canonicalRoot,
+          state.canonicalRoot,
+          undefined,
+          workflowLabel,
+          state.problems,
+        );
     validateWorkflowJobs(
       state,
       loaded.document,
       relativeWorkflow,
       workflowDirectory ?? state.canonicalRoot,
+      isNonPullRequestWorkflow,
     );
     state.visitedWorkflows.add(loaded.fullPath);
   } finally {
@@ -411,10 +445,14 @@ export function checkWorkflowFiles(
   const entries = readdirSync(workflowsDirectory, { withFileTypes: true }).sort((left, right) =>
     compareDeterministicNames(left.name, right.name),
   );
+  const discoveredWorkflowPaths = new Set<string>();
   for (const entry of entries) {
     if (!WORKFLOW_FILE_PATTERN.test(entry.name)) continue;
-    inspectWorkflowFile(state, `.github/workflows/${entry.name}`);
+    const relativeWorkflow = `.github/workflows/${entry.name}`;
+    discoveredWorkflowPaths.add(relativeWorkflow);
+    inspectWorkflowFile(state, relativeWorkflow);
   }
+  validateConfiguredWorkflowInventory(discoveredWorkflowPaths, config, problems);
 }
 
 export function validateExecutorFreeze(

@@ -4,6 +4,7 @@ const ASCII_CONTROL_PATTERN = /[\x00-\x1f\x7f]/;
 const BARE_PACKAGE_PATTERN = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 const ENV_KEY_PATTERN = /^[A-Z][A-Z0-9_]*$/;
 const DOCS_EXTENSION_PATTERN = /^\.[a-z0-9]+$/i;
+const WORKFLOW_PATH_PATTERN = /^\.github\/workflows\/[^/]+\.ya?ml$/i;
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -140,6 +141,10 @@ function validateExecutorFreeze(freeze: ReviewApprovalConfig["executorFreeze"]):
     );
     for (const [workflowPath, secretNames] of Object.entries(freeze.privilegedWorkflowSecrets)) {
       assertNormalizedRelativeFilePath(workflowPath, "privilegedWorkflowSecrets key");
+      assertValid(
+        WORKFLOW_PATH_PATTERN.test(workflowPath),
+        `privilegedWorkflowSecrets key must be a workflow file under .github/workflows/: ${workflowPath}`,
+      );
       assertNonEmptyStrings(secretNames, `privilegedWorkflowSecrets[${workflowPath}]`);
       for (const secretName of secretNames) {
         assertValid(
@@ -147,6 +152,26 @@ function validateExecutorFreeze(freeze: ReviewApprovalConfig["executorFreeze"]):
           `privilegedWorkflowSecrets[${workflowPath}] must use UPPER_SNAKE_CASE: ${secretName}`,
         );
       }
+    }
+  }
+  if (freeze.nonPullRequestWorkflows !== undefined) {
+    assertOptionalStringArray(
+      freeze.nonPullRequestWorkflows,
+      "executorFreeze.nonPullRequestWorkflows",
+    );
+    const seenWorkflows = new Set<string>();
+    for (const workflowPath of freeze.nonPullRequestWorkflows) {
+      assertNormalizedRelativeFilePath(workflowPath, "executorFreeze.nonPullRequestWorkflows[]");
+      assertValid(
+        WORKFLOW_PATH_PATTERN.test(workflowPath),
+        `executorFreeze.nonPullRequestWorkflows entry must be a workflow file under .github/workflows/: ${workflowPath}`,
+      );
+      const folded = workflowPath.toLowerCase();
+      assertValid(
+        !seenWorkflows.has(folded),
+        `duplicate executorFreeze.nonPullRequestWorkflows entry: ${workflowPath}`,
+      );
+      seenWorkflows.add(folded);
     }
   }
   if (freeze.frozenPackageJsonFields !== undefined) {

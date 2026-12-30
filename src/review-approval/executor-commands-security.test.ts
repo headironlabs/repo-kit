@@ -340,3 +340,64 @@ describe("shell write, rm target, and redirection guards", () => {
     });
   });
 });
+
+describe("workspace filter commands and cargo build subcommands", () => {
+  it("allows cargo check, build, and fetch while keeping forbidden flags blocked", () => {
+    withTempRepository((root) => {
+      for (const allowed of [
+        "cargo check --workspace --locked",
+        "cargo build --release --locked",
+        "cargo fetch --locked",
+      ]) {
+        assert.deepEqual(runCommand(root, allowed), [], `expected allowed cargo: ${allowed}`);
+      }
+      assert.ok(
+        runCommand(root, "cargo build --manifest-path ../other/Cargo.toml").some((item) =>
+          item.includes('unsupported "cargo" flag'),
+        ),
+      );
+    });
+  });
+
+  it("validates pnpm --filter against frozenWorkspaceManifests and rejects unsafe selectors", () => {
+    withTempRepository((root) => {
+      writeTextFile(
+        root,
+        "packages/web/package.json",
+        JSON.stringify({ name: "web", scripts: { "check:preflight": "echo ok" } }),
+      );
+      writeTextFile(
+        root,
+        "packages/other/package.json",
+        JSON.stringify({ name: "other", scripts: { "check:preflight": "echo ok" } }),
+      );
+      const config = createConfig({
+        exactFiles: ["pnpm-lock.yaml", "tsconfig.json", "packages/web/package.json"],
+        frozenWorkspaceManifests: ["packages/web/package.json"],
+        frozenPackageJsonScripts: ["check:preflight"],
+      });
+
+      assert.deepEqual(
+        runCommand(root, "pnpm --filter packages/web run check:preflight", config),
+        [],
+      );
+      assert.deepEqual(
+        runCommand(root, "pnpm install --filter web... --frozen-lockfile --ignore-scripts", config),
+        [],
+      );
+      for (const blocked of [
+        "pnpm --filter packages/other run check:preflight",
+        'pnpm --filter "$PKG" run check:preflight',
+        "pnpm --filter !packages/web run check:preflight",
+        "pnpm --filter {packages/*} run check:preflight",
+        "pnpm -C packages/web --filter packages/web run check:preflight",
+        "npm -w web run check:preflight",
+      ]) {
+        assert.ok(
+          runCommand(root, blocked, config).length > 0,
+          `expected workspace filter rejection: ${blocked}`,
+        );
+      }
+    });
+  });
+});

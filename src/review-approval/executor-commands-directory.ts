@@ -43,7 +43,7 @@ export const DEFAULT_ALLOWED_BARE_COMMANDS = new Set(
     ",",
   ),
 );
-const ALLOWED_CARGO_SUBCOMMANDS = new Set(["fmt", "clippy", "test"]);
+const ALLOWED_CARGO_SUBCOMMANDS = new Set(["fmt", "clippy", "test", "check", "build", "fetch"]);
 const OPTION_PARSING_COMMANDS = new Set(
   "prettier,markdownlint-cli2,tsc,cargo,rustc,rustfmt,set,rm,cat,head,tail,wc,uniq,tr,cut,uname,date,shasum,sha256sum".split(
     ",",
@@ -89,7 +89,7 @@ export function hasForwardedArguments(tokens: readonly ShellToken[], isNode: boo
       const takesNext =
         inlineValue === null &&
         (DIRECTORY_SELECTOR_FLAGS.has(name) ||
-          (isNpm && (name === "--workspace" || name === "-w")));
+          (isNpm ? name === "--workspace" || name === "-w" : name === "--filter" || name === "-F"));
       cursor += takesNext ? 2 : 1;
     }
   };

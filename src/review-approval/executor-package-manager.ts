@@ -6,6 +6,7 @@ export interface ParsedPackageManagerInvocation {
   readonly directoryOverride: string | null;
   readonly directoryOverrideHadDynamicExpansion: boolean;
   readonly workspaceSelector: string | null;
+  readonly workspaceSelectorHadDynamicExpansion: boolean;
   readonly delegatedScript: string | null;
   readonly delegatedScriptHadDynamicExpansion: boolean;
   readonly isShorthandInvocation: boolean;
@@ -25,10 +26,11 @@ const INERT_BOOLEAN_FLAGS = words("--silent -s --quiet -q --if-present --color -
 const NPM_DIRECTORY_FLAGS = words("--prefix -C");
 const PNPM_DIRECTORY_FLAGS = words("--dir -C --prefix");
 const NPM_WORKSPACE_FLAGS = words("--workspace -w");
+const PNPM_WORKSPACE_FLAGS = words("--filter -F");
 const NPM_RUN_SUBCOMMANDS = words("run run-script rum urn");
 const PNPM_RUN_SUBCOMMANDS = words("run run-script");
 const REJECTED_INTERCEPTED_FLAGS = words(
-  "--workspaces -ws --workspace-root --filter -F --filter-prod -r --recursive " +
+  "--workspaces -ws --workspace-root --filter-prod -r --recursive " +
     "--script-shell --shell-mode -c --userconfig --globalconfig --pnpmfile " +
     "--npmrc-auth-file --env-file --no-ignore-scripts --allow-build " +
     "--include-workspace-root --workspace-packages --lockfile-dir --ignore-workspace",
@@ -87,6 +89,8 @@ function readUniqueSelector(
   result[field] = parsed.token.value;
   if (field === "directoryOverride") {
     result.directoryOverrideHadDynamicExpansion = parsed.token.hadDynamicExpansion;
+  } else {
+    result.workspaceSelectorHadDynamicExpansion = parsed.token.hadDynamicExpansion;
   }
   return parsed.nextIndex;
 }
@@ -96,7 +100,7 @@ function resolveFlagName(tokenValue: string, isNpm: boolean): string {
   if (REJECTED_INTERCEPTED_FLAGS.has(name)) return name;
   if (inlineValue !== null || tokenValue.startsWith("--") || tokenValue.length <= 2) return name;
   const prefix = tokenValue.slice(0, 2);
-  if (prefix === "-C" || prefix === "-F" || (isNpm && prefix === "-w")) return prefix;
+  if (prefix === "-C" || (!isNpm && prefix === "-F") || (isNpm && prefix === "-w")) return prefix;
   return name;
 }
 
@@ -134,7 +138,10 @@ function consumeFlag(
   if (directoryFlags.has(flagName)) {
     return readUniqueSelector(tokens, index, flagName, "directoryOverride", result);
   }
-  if (isNpm && NPM_WORKSPACE_FLAGS.has(flagName)) {
+  if (
+    (isNpm && NPM_WORKSPACE_FLAGS.has(flagName)) ||
+    (!isNpm && PNPM_WORKSPACE_FLAGS.has(flagName))
+  ) {
     return readUniqueSelector(tokens, index, flagName, "workspaceSelector", result);
   }
   if (INERT_BOOLEAN_FLAGS.has(flagName)) {
@@ -239,6 +246,7 @@ export function parsePackageManagerInvocation(
     directoryOverride: null,
     directoryOverrideHadDynamicExpansion: false,
     workspaceSelector: null,
+    workspaceSelectorHadDynamicExpansion: false,
     delegatedScript: null,
     delegatedScriptHadDynamicExpansion: false,
     isShorthandInvocation: false,

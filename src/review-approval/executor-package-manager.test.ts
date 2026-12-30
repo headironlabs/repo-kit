@@ -230,15 +230,12 @@ describe("parsePackageManagerInvocation fail-closed rules", () => {
       [["npm", "run", "test", "-ws"], /Unsupported package manager flag/i],
       [["pnpm", "-w", "run", "build"], /Unsupported package manager flag/i],
       [["pnpm", "--workspace-root", "test"], /Unsupported package manager flag/i],
-      [["pnpm", "--filter", "web", "build"], /Unsupported package manager flag/i],
-      [["pnpm", "-Fweb", "build"], /Unsupported package manager flag/i],
       [["pnpm", "-r", "build"], /Unsupported package manager flag/i],
       [["pnpm", "--recursive", "build"], /Unsupported package manager flag/i],
       [["pnpm", "run", "/^check:/"], /Unsupported pnpm script selector/i],
       [["pnpm", "/^check:/"], /Unsupported pnpm subcommand/i],
       [["pnpm", "run", "/CHECK/i"], /Unsupported pnpm script selector/i],
-      [["pnpm", "install", "--filter", "halo..."], /Unsupported package manager flag/i],
-      [["pnpm", "install", "--filter-prod", "halo"], /Unsupported package manager flag/i],
+      [["pnpm", "install", "--filter-prod", "web"], /Unsupported package manager flag/i],
       [["pnpm", "install", "--config.pnpmfile=evil.cjs"], /Unsupported package manager flag/i],
       [["pnpm", "install", "--config=evil.npmrc"], /Unsupported package manager flag/i],
       [["pnpm", "install", "--env-file=.env"], /Unsupported package manager flag/i],
@@ -281,5 +278,36 @@ describe("parsePackageManagerInvocation fail-closed rules", () => {
       assert.ok(parsed, rawTokens.join(" "));
       assert.match(parsed.unsupportedReason ?? "", pattern, rawTokens.join(" "));
     }
+  });
+
+  it("parses static and dynamic pnpm --filter / -F workspace selectors", () => {
+    const filteredRun = parsePackageManagerInvocation(
+      firstSegmentTokens("pnpm --filter packages/web run build"),
+    );
+    assert.ok(filteredRun);
+    assert.equal(filteredRun.unsupportedReason, null);
+    assert.equal(filteredRun.workspaceSelector, "packages/web");
+    assert.equal(filteredRun.workspaceSelectorHadDynamicExpansion, false);
+    assert.equal(filteredRun.delegatedScript, "build");
+
+    const shortFilter = parsePackageManagerInvocation(firstSegmentTokens("pnpm -Fweb build"));
+    assert.ok(shortFilter);
+    assert.equal(shortFilter.unsupportedReason, null);
+    assert.equal(shortFilter.workspaceSelector, "web");
+    assert.equal(shortFilter.delegatedScript, "build");
+
+    const installClosure = parsePackageManagerInvocation(
+      firstSegmentTokens("pnpm install --filter web... --frozen-lockfile --ignore-scripts"),
+    );
+    assert.ok(installClosure);
+    assert.equal(installClosure.unsupportedReason, null);
+    assert.equal(installClosure.workspaceSelector, "web...");
+    assert.equal(installClosure.delegatedScript, null);
+
+    const dynamicFilter = parsePackageManagerInvocation(
+      firstSegmentTokens('pnpm --filter "$PKG" run build'),
+    );
+    assert.ok(dynamicFilter);
+    assert.equal(dynamicFilter.workspaceSelectorHadDynamicExpansion, true);
   });
 });

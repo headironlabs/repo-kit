@@ -126,6 +126,7 @@ export interface ExecutorFreezeConfig {
   readonly frozenPackageJsonScripts: readonly string[];
   readonly frozenWorkspaceManifests?: readonly string[];
   readonly privilegedWorkflowSecrets?: Readonly<Record<string, readonly string[]>>;
+  readonly nonPullRequestWorkflows?: readonly string[];
   readonly allowedRootFiles?: readonly string[];
   readonly allowedSubdirectoryRoots?: readonly string[];
   readonly protectedRootExact?: readonly string[];
