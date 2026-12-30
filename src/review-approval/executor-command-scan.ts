@@ -81,6 +81,7 @@ function recordDiscoveredToken(
   label: string,
   workingDirectory: string,
   context: CommandEntrypointContext,
+  disallowExternalCachePaths = false,
 ): void {
   if (!rawToken) return;
   if (URL_SCHEME_PATTERN.test(rawToken)) {
@@ -104,6 +105,9 @@ function recordDiscoveredToken(
     return;
   }
   if (normalizedToken.startsWith("node_modules/") || normalizedToken.startsWith(".cache/")) {
+    if (disallowExternalCachePaths) {
+      context.problems.push(`${label} uses disallowed external cache target "${rawToken}"`);
+    }
     return;
   }
   const relativeTarget = path
@@ -129,7 +133,12 @@ function validateLoaderOperand(
   workingDirectory: string,
   context: CommandEntrypointContext,
 ): void {
-  if (!value || value.includes("$") || URL_SCHEME_PATTERN.test(value)) {
+  if (
+    !value ||
+    value.includes("$") ||
+    URL_SCHEME_PATTERN.test(value) ||
+    value.split(/[\\/]/).includes("..")
+  ) {
     context.problems.push(`${label} uses disallowed module loader target "${value}"`);
     return;
   }
@@ -147,7 +156,7 @@ function validateLoaderOperand(
     value.includes("\\") ||
     (!value.startsWith("@") && SCRIPT_TOKEN_PATTERN.test(value));
   if (isPathLike) {
-    recordDiscoveredToken(value, label, workingDirectory, context);
+    recordDiscoveredToken(value, label, workingDirectory, context, true);
     return;
   }
   const packageName = extractBarePackageName(value);
@@ -214,12 +223,12 @@ function inspectNodeInvocation(
       if (!target || target === "-") {
         context.problems.push(`${label} uses disallowed node script target "${target ?? ""}"`);
       } else {
-        recordDiscoveredToken(target, label, workingDirectory, context);
+        recordDiscoveredToken(target, label, workingDirectory, context, true);
       }
       return;
     }
     if (!arg.startsWith("-")) {
-      recordDiscoveredToken(arg, label, workingDirectory, context);
+      recordDiscoveredToken(arg, label, workingDirectory, context, true);
       return;
     }
     if (arg === "-") {
@@ -318,7 +327,16 @@ function inspectShellInvocation(
     return;
   }
   recordDiscoveredToken(target, label, workingDirectory, context);
-  if (args[index + 1] === "run" || args[index + 1] === "run-script") {
+  if (posix.basename(target).toLowerCase() === "pnpm.sh" && args.length > index + 1) {
+    inspectPackageManagerInvocation(
+      "pnpm",
+      args.slice(index + 1),
+      segment,
+      label,
+      workingDirectory,
+      context,
+    );
+  } else if (args[index + 1] === "run" || args[index + 1] === "run-script") {
     const scriptIndex = args[index + 2] === "--if-present" ? index + 3 : index + 2;
     expandPackageScript(args[scriptIndex] ?? "", label, context);
   }
@@ -384,13 +402,7 @@ function inspectPackageManagerInvocation(
   if (subcommand === "exec") {
     const rest = args[index + 1] === "--" ? args.slice(index + 2) : args.slice(index + 1);
     const first = rest[0];
-    if (
-      !first ||
-      first === "-c" ||
-      first === "--call" ||
-      first.startsWith("--call=") ||
-      first === "--shell-mode"
-    ) {
+    if (!first || first.startsWith("-")) {
       context.problems.push(`${label} uses disallowed package manager exec invocation`);
       return;
     }

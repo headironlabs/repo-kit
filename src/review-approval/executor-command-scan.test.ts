@@ -81,12 +81,27 @@ describe("executor-command-scan closed allowlist", () => {
         ),
         /disallowed node flag "--env-file-if-exists=check\.env"/,
       );
+      assert.match(
+        scanCommand(root, "node node_modules/evil/cli.js").problems.join("\n"),
+        /disallowed external cache target/,
+      );
+      assert.match(
+        scanCommand(root, "node --import=./node_modules/evil/x.js scripts/core.ts").problems.join(
+          "\n",
+        ),
+        /disallowed external cache target/,
+      );
+      assert.match(
+        scanCommand(root, "node --import=yaml/../evil.js scripts/core.ts").problems.join("\n"),
+        /disallowed module loader target/,
+      );
     });
   });
 
   it("enforces strict shell option parsing including clustered -euo pipefail", () => {
     withTempWorkspace((root) => {
       writeFile(root, "scripts/check.sh", "echo ok\n");
+      writeFile(root, "scripts/pnpm.sh", "echo pnpm\n");
       writeFile(
         root,
         "package.json",
@@ -107,7 +122,12 @@ describe("executor-command-scan closed allowlist", () => {
         "bash -eu scripts/check.sh && python3 scripts/check.sh",
         "find . -exec sh -c id \\;",
         "pnpm exec --call 'node -e 1'",
+        "pnpm exec --package=evil node -e 1",
+        "npm exec --yes evil",
         "pnpm exec",
+        "bash scripts/pnpm.sh exec node -e 1",
+        "bash scripts/pnpm.sh --run=check:evil",
+        "bash scripts/pnpm.sh check:evil",
         "builtin echo ok",
         "command -p echo ok",
         "bash -eu",
