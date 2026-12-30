@@ -62,7 +62,9 @@ jobs:
     steps:
       - env:
           KEY: \${{ secrets.SIGNING_KEY }}
+          LOWER_KEY: \${{ secrets.signing_key }}
           TOKEN: \${{ secrets.GITHUB_TOKEN }}
+          LOWER_TOKEN: \${{ secrets.github_token }}
         run: echo ok
 `);
     const problems: string[] = [];

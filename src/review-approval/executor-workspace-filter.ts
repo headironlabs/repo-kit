@@ -1,4 +1,6 @@
+import path from "node:path";
 import type { ParsedPackageManagerInvocation } from "./executor-cli-parser.ts";
+import { readManifestObject } from "./executor-manifest.ts";
 import type { CommandValidationState } from "./executor-node-commands.ts";
 import { toPosixRelative, verifyCanonicalFrozenDirectory } from "./executor-validator.ts";
 
@@ -8,6 +10,81 @@ const DISALLOWED_FILTER_CHARACTER_PATTERN = /[\0${}*?]/;
 
 export type WorkspaceFilterResult =
   { readonly ok: true; readonly targetDirectory: string } | { readonly ok: false };
+
+function resolveFrozenDirectorySelector(
+  directorySelector: string,
+  originalSelector: string,
+  currentDirectory: string,
+  state: CommandValidationState,
+  label: string,
+): WorkspaceFilterResult {
+  const { problems } = state;
+  if (
+    !directorySelector ||
+    directorySelector.startsWith("/") ||
+    directorySelector.includes("\\") ||
+    directorySelector
+      .split("/")
+      .some((segment) => segment === "" || segment === "." || segment === "..")
+  ) {
+    problems.push(`${label} unsupported workspace filter "${originalSelector}"`);
+    return { ok: false };
+  }
+  const resolved = verifyCanonicalFrozenDirectory(
+    state.canonicalRoot,
+    currentDirectory,
+    directorySelector,
+    label,
+    problems,
+  );
+  if (!resolved) return { ok: false };
+  const relativeDirectory = toPosixRelative(state.canonicalRoot, resolved);
+  const manifestPath = relativeDirectory ? `${relativeDirectory}/package.json` : "package.json";
+  if (!(state.config.frozenWorkspaceManifests ?? []).includes(manifestPath)) {
+    problems.push(`${label} unsupported or unfrozen workspace "${originalSelector}"`);
+    return { ok: false };
+  }
+  return { ok: true, targetDirectory: resolved };
+}
+
+function resolvePackageNameSelector(
+  packageName: string,
+  state: CommandValidationState,
+  label: string,
+): WorkspaceFilterResult {
+  const { problems } = state;
+  const manifests = state.config.frozenWorkspaceManifests ?? [];
+  const matches: string[] = [];
+  for (const manifestPath of manifests) {
+    const loaded = readManifestObject(
+      state.canonicalRoot,
+      manifestPath,
+      state.config,
+      manifestPath === "package.json",
+      problems,
+    );
+    if (!loaded) return { ok: false };
+    if (loaded.manifest.name === packageName) {
+      matches.push(path.dirname(loaded.fullPath));
+    }
+  }
+  if (matches.length !== 1) {
+    problems.push(
+      `${label} workspace filter "${packageName}" matched ${matches.length} frozen workspace manifest(s)`,
+    );
+    return { ok: false };
+  }
+  const relativeDirectory = toPosixRelative(state.canonicalRoot, matches[0]!);
+  if (!relativeDirectory) return { ok: true, targetDirectory: state.canonicalRoot };
+  const resolved = verifyCanonicalFrozenDirectory(
+    state.canonicalRoot,
+    state.canonicalRoot,
+    relativeDirectory,
+    label,
+    problems,
+  );
+  return resolved ? { ok: true, targetDirectory: resolved } : { ok: false };
+}
 
 export function resolveWorkspaceFilterDirectory(
   manager: ParsedPackageManagerInvocation,
@@ -39,35 +116,26 @@ export function resolveWorkspaceFilterDirectory(
     problems.push(`${label} unsupported workspace filter "${selector}"`);
     return { ok: false };
   }
-  const stripped = selector.startsWith("./") ? selector.slice(2) : selector;
-  if (
-    !stripped ||
-    stripped.startsWith("/") ||
-    stripped.includes("\\") ||
-    stripped.split("/").some((segment) => segment === "" || segment === "." || segment === "..")
-  ) {
+  if (selector.startsWith("./")) {
+    return resolveFrozenDirectorySelector(
+      selector.slice(2),
+      selector,
+      currentDirectory,
+      state,
+      label,
+    );
+  }
+  if (!STATIC_PACKAGE_FILTER_PATTERN.test(selector)) {
     problems.push(`${label} unsupported workspace filter "${selector}"`);
     return { ok: false };
   }
   const isDelegating = manager.delegatedScript !== null || manager.unwrappedExecTokens !== null;
-  if (!isDelegating && STATIC_PACKAGE_FILTER_PATTERN.test(stripped)) {
+  if (!isDelegating) {
     return { ok: true, targetDirectory: currentDirectory };
   }
-  const resolved = verifyCanonicalFrozenDirectory(
-    state.canonicalRoot,
-    currentDirectory,
-    stripped,
-    label,
-    problems,
-  );
-  if (!resolved) {
+  if (selector.endsWith("...")) {
+    problems.push(`${label} unsupported workspace filter "${selector}"`);
     return { ok: false };
   }
-  const relativeDirectory = toPosixRelative(state.canonicalRoot, resolved);
-  const manifestPath = relativeDirectory ? `${relativeDirectory}/package.json` : "package.json";
-  if (!(state.config.frozenWorkspaceManifests ?? []).includes(manifestPath)) {
-    problems.push(`${label} unsupported or unfrozen workspace "${selector}"`);
-    return { ok: false };
-  }
-  return { ok: true, targetDirectory: resolved };
+  return resolvePackageNameSelector(selector, state, label);
 }

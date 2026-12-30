@@ -378,19 +378,24 @@ describe("workspace filter commands and cargo build subcommands", () => {
       });
 
       assert.deepEqual(
-        runCommand(root, "pnpm --filter packages/web run check:preflight", config),
+        runCommand(root, "pnpm --filter ./packages/web run check:preflight", config),
         [],
       );
+      assert.deepEqual(runCommand(root, "pnpm --filter web run check:preflight", config), []);
       assert.deepEqual(
         runCommand(root, "pnpm install --filter web... --frozen-lockfile --ignore-scripts", config),
         [],
       );
       for (const blocked of [
+        "pnpm --filter packages/web run check:preflight",
         "pnpm --filter packages/other run check:preflight",
+        "pnpm --filter ./packages/other run check:preflight",
+        "pnpm --filter other run check:preflight",
+        "pnpm --filter web... run check:preflight",
         'pnpm --filter "$PKG" run check:preflight',
-        "pnpm --filter !packages/web run check:preflight",
+        "pnpm --filter !./packages/web run check:preflight",
         "pnpm --filter {packages/*} run check:preflight",
-        "pnpm -C packages/web --filter packages/web run check:preflight",
+        "pnpm -C packages/web --filter ./packages/web run check:preflight",
         "npm -w web run check:preflight",
       ]) {
         assert.ok(

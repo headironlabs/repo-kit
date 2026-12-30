@@ -161,7 +161,7 @@ export function validateWorkflowPrivilegedSecrets(
           problems.push(`${workflowLabel} uses dynamic or non-property secrets expression`);
           continue;
         }
-        const secretName = propertyMatch[1]!;
+        const secretName = propertyMatch[1]!.toUpperCase();
         if (secretName !== "GITHUB_TOKEN") {
           referencedSecrets.add(secretName);
         }
@@ -169,7 +169,16 @@ export function validateWorkflowPrivilegedSecrets(
     }
   }
   if (referencedSecrets.size === 0 && !sawDynamicSecret) return;
-  const allowedSecrets = new Set(config.privilegedWorkflowSecrets?.[relativeWorkflow] ?? []);
+  const allowedSecrets = new Set<string>();
+  const foldedWorkflow = relativeWorkflow.toLowerCase();
+  for (const [configuredWorkflow, secretNames] of Object.entries(
+    config.privilegedWorkflowSecrets ?? {},
+  )) {
+    if (configuredWorkflow.toLowerCase() !== foldedWorkflow) continue;
+    for (const name of secretNames) {
+      allowedSecrets.add(name.toUpperCase());
+    }
+  }
   for (const secretName of [...referencedSecrets].sort((left, right) =>
     left.localeCompare(right),
   )) {
