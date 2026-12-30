@@ -2,56 +2,70 @@ import path from "node:path";
 import type { ParsedPackageManagerInvocation } from "./executor-cli-parser.ts";
 import { readManifestObject } from "./executor-manifest.ts";
 import type { CommandValidationState } from "./executor-node-commands.ts";
-import { splitFlag } from "./executor-shell-unwrap.ts";
 import type { ShellToken } from "./executor-shell.ts";
 import { toPosixRelative, verifyCanonicalFrozenDirectory } from "./executor-validator.ts";
 
 const STATIC_PACKAGE_NAME_PATTERN = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 const DISALLOWED_FILTER_CHARACTER_PATTERN = /[\0${}*?]/;
-const READ_ONLY_PNPM_SUBCOMMANDS = new Set([
-  "list",
-  "ls",
-  "ll",
-  "la",
-  "why",
-  "outdated",
-  "audit",
-  "licenses",
-  "licences",
+const SAFE_BARE_FILTER_INSTALL_BOOLEAN_FLAGS = new Set([
+  "--frozen-lockfile",
+  "--ignore-scripts",
+  "--ignore-pnpmfile",
+  "--silent",
+  "-s",
+  "--quiet",
+  "-q",
+  "--offline",
+  "--prefer-offline",
+  "--prod",
+  "-P",
+  "--dev",
+  "-D",
+  "--no-optional",
+  "--color",
+  "--no-color",
 ]);
-const VALUE_BEARING_PNPM_FLAGS = new Set(["--dir", "-C", "--prefix", "--filter", "-F"]);
 
 export type WorkspaceFilterResult =
   { readonly ok: true; readonly targetDirectory: string } | { readonly ok: false };
 
-function isSafeBareFilterNonDelegatingInvocation(tokens: readonly ShellToken[]): boolean {
-  let subcommand: string | null = null;
-  const staticFlags = new Set<string>();
+function isSafeBareFilterInstallInvocation(tokens: readonly ShellToken[]): boolean {
+  let sawSubcommand = false;
+  let sawFrozenLockfile = false;
+  let sawIgnoreScripts = false;
+  let sawFilterFlag = false;
   for (let index = 1; index < tokens.length; index += 1) {
     const token = tokens[index]!;
-    if (token.value === "--" && !token.hadDynamicExpansion) break;
-    if (token.value.startsWith("-") && token.value !== "-") {
-      if (token.hadDynamicExpansion) return false;
-      const { name, inlineValue } = splitFlag(token.value);
-      staticFlags.add(token.value);
-      staticFlags.add(name);
-      if (inlineValue === null && VALUE_BEARING_PNPM_FLAGS.has(name)) {
-        index += 1;
-      }
+    if (token.hadDynamicExpansion) return false;
+    const value = token.value;
+    if (!value.startsWith("-")) {
+      if (sawSubcommand) return false;
+      if (value !== "install" && value !== "i") return false;
+      sawSubcommand = true;
       continue;
     }
-    if (subcommand === null) {
-      if (token.hadDynamicExpansion) return false;
-      subcommand = token.value;
+    if (value === "--filter" || value === "-F") {
+      if (sawFilterFlag) return false;
+      const selectorToken = tokens[index + 1];
+      if (!selectorToken || selectorToken.hadDynamicExpansion || !selectorToken.value) {
+        return false;
+      }
+      sawFilterFlag = true;
+      index += 1;
+      continue;
     }
+    if (value.startsWith("--filter=") || (value.startsWith("-F") && value.length > 2)) {
+      if (sawFilterFlag) return false;
+      sawFilterFlag = true;
+      continue;
+    }
+    if (!SAFE_BARE_FILTER_INSTALL_BOOLEAN_FLAGS.has(value)) {
+      return false;
+    }
+    if (value === "--frozen-lockfile") sawFrozenLockfile = true;
+    if (value === "--ignore-scripts") sawIgnoreScripts = true;
   }
-  if (subcommand === null) return false;
-  if (READ_ONLY_PNPM_SUBCOMMANDS.has(subcommand)) return true;
-  if (subcommand === "fetch") return staticFlags.has("--frozen-lockfile");
-  if (subcommand === "install" || subcommand === "i") {
-    return staticFlags.has("--frozen-lockfile") && staticFlags.has("--ignore-scripts");
-  }
-  return false;
+  return sawSubcommand && sawFilterFlag && sawFrozenLockfile && sawIgnoreScripts;
 }
 
 function resolveFrozenDirectorySelector(
@@ -176,9 +190,9 @@ export function resolveWorkspaceFilterDirectory(
     );
     return { ok: false };
   }
-  if (!isSafeBareFilterNonDelegatingInvocation(tokens)) {
+  if (!isSafeBareFilterInstallInvocation(tokens)) {
     problems.push(
-      `${label} bare workspace filter "${selector}" requires a read-only subcommand or install with --frozen-lockfile and --ignore-scripts`,
+      `${label} bare workspace filter "${selector}" is only permitted on pnpm install with --frozen-lockfile and --ignore-scripts`,
     );
     return { ok: false };
   }

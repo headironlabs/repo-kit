@@ -394,10 +394,14 @@ describe("workspace filter commands and cargo build subcommands", () => {
         [],
       );
       assert.deepEqual(
-        runCommand(root, "pnpm install --filter web... --frozen-lockfile --ignore-scripts", config),
+        runCommand(
+          root,
+          "pnpm install --filter web... --frozen-lockfile --ignore-scripts --ignore-pnpmfile",
+          config,
+        ),
         [],
       );
-      assert.deepEqual(runCommand(root, "pnpm list --filter web", config), []);
+      assert.deepEqual(runCommand(root, "pnpm list --filter ./packages/web", config), []);
       for (const blocked of [
         "pnpm --filter web run check:preflight",
         "pnpm --filter web exec tsc --noEmit",
@@ -407,6 +411,10 @@ describe("workspace filter commands and cargo build subcommands", () => {
         "pnpm --filter other run check:preflight",
         "pnpm --filter web... run check:preflight",
         "pnpm install --filter web...",
+        "pnpm install --filter web... --frozen-lockfile=false --ignore-scripts=false",
+        "pnpm install --filter web --frozen-lockfile --no-frozen-lockfile --ignore-scripts",
+        "pnpm install --filter web --store-dir --frozen-lockfile --ignore-scripts",
+        "pnpm audit --filter web --fix",
         "pnpm pack --filter web",
         "pnpm install --filter other... --frozen-lockfile --ignore-scripts",
         "pnpm install --filter a...b --frozen-lockfile --ignore-scripts",
