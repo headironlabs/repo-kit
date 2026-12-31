@@ -1,6 +1,6 @@
 {
   "name": "@headironlabs/repo-kit",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Domain-neutral deterministic engineering guardrails and review-admission engine",
   "license": "MIT",
   "repository": {
