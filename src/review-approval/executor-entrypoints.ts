@@ -83,12 +83,12 @@ function classifyDiscoveredEntrypoints(
 ): void {
   const policy = config.entrypointPolicy;
   if (policy === undefined) {
-    for (const relPath of sortedEntrypoints) {
+    for (const relativePath of sortedEntrypoints) {
       const verified = verifyCanonicalFrozenFile(
         canonicalRoot,
         canonicalRoot,
-        relPath,
-        `Script entrypoint "${relPath}"`,
+        relativePath,
+        `Script entrypoint "${relativePath}"`,
         config,
         problems,
       );
@@ -102,23 +102,23 @@ function classifyDiscoveredEntrypoints(
   const policyByFoldedPath = buildNormalizedEntrypointPolicy(policy, problems);
   const seenDiscoveredFolded = new Map<string, string>();
   const requiredFolded = new Set<string>();
-  for (const relPath of sortedEntrypoints) {
-    const normalizedRelPath = normalizePolicyPath(relPath);
-    const foldedRelPath = normalizedRelPath.toLowerCase();
-    const colliding = seenDiscoveredFolded.get(foldedRelPath);
+  for (const relativePath of sortedEntrypoints) {
+    const normalizedRelativePath = normalizePolicyPath(relativePath);
+    const foldedRelativePath = normalizedRelativePath.toLowerCase();
+    const colliding = seenDiscoveredFolded.get(foldedRelativePath);
     if (colliding !== undefined) {
       problems.push(
-        `Case-colliding script entrypoints "${colliding}" and "${relPath}" are not allowed`,
+        `Case-colliding script entrypoints "${colliding}" and "${relativePath}" are not allowed`,
       );
       continue;
     }
-    seenDiscoveredFolded.set(foldedRelPath, relPath);
-    if (isCoveredByFrozenPrefix(relPath, config)) {
+    seenDiscoveredFolded.set(foldedRelativePath, relativePath);
+    if (isCoveredByFrozenPrefix(relativePath, config)) {
       const verified = verifyCanonicalFrozenFile(
         canonicalRoot,
         canonicalRoot,
-        relPath,
-        `Frozen script entrypoint "${relPath}"`,
+        relativePath,
+        `Frozen script entrypoint "${relativePath}"`,
         config,
         problems,
       );
@@ -127,17 +127,17 @@ function classifyDiscoveredEntrypoints(
       }
       continue;
     }
-    requiredFolded.add(foldedRelPath);
-    const entry = policyByFoldedPath.get(foldedRelPath);
+    requiredFolded.add(foldedRelativePath);
+    const entry = policyByFoldedPath.get(foldedRelativePath);
     if (!entry) {
       problems.push(
-        `Script entrypoint "${relPath}" is missing from executorFreeze.entrypointPolicy`,
+        `Script entrypoint "${relativePath}" is missing from executorFreeze.entrypointPolicy`,
       );
       continue;
     }
-    if (entry.normalizedKey !== normalizedRelPath) {
+    if (entry.normalizedKey !== normalizedRelativePath) {
       problems.push(
-        `entrypointPolicy entry "${entry.key}" casing does not match discovered entrypoint "${relPath}"`,
+        `entrypointPolicy entry "${entry.key}" casing does not match discovered entrypoint "${relativePath}"`,
       );
       continue;
     }
@@ -145,21 +145,21 @@ function classifyDiscoveredEntrypoints(
       verifyCanonicalRegularFile(
         canonicalRoot,
         canonicalRoot,
-        relPath,
-        `Reviewed-check entrypoint "${relPath}"`,
+        relativePath,
+        `Reviewed-check entrypoint "${relativePath}"`,
         problems,
       );
       continue;
     }
-    if (!isFrozenExecutorPath(relPath, config)) {
+    if (!isFrozenExecutorPath(relativePath, config)) {
       problems.push(`entrypointPolicy entry "${entry.key}" marked frozen-executor is not frozen`);
       continue;
     }
     const verified = verifyCanonicalFrozenFile(
       canonicalRoot,
       canonicalRoot,
-      relPath,
-      `Frozen script entrypoint "${relPath}"`,
+      relativePath,
+      `Frozen script entrypoint "${relativePath}"`,
       config,
       problems,
     );

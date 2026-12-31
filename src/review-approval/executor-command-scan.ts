@@ -211,12 +211,12 @@ function inspectShellInvocation(
       return false;
     }
     const flags = arg.slice(1);
-    for (let pos = 0; pos < flags.length; pos += 1) {
-      const flag = flags[pos]!;
+    for (let position = 0; position < flags.length; position += 1) {
+      const flag = flags[position]!;
       if (flag === "o" || flag === "O") {
         const optionName = args[index + 1];
         if (
-          pos !== flags.length - 1 ||
+          position !== flags.length - 1 ||
           !optionName ||
           !SHELL_OPTION_NAME_PATTERN.test(optionName)
         ) {
@@ -349,17 +349,20 @@ function inspectCommandWords(
 ): void {
   const words = unwrapCommandWords(rawWords, label, context.problems);
   if (!words || words.length === 0) return;
-  const cmd = words[0]!;
-  const cmdBase = posix.basename(cmd).toLowerCase();
+  const commandName = words[0]!;
+  const commandBase = posix.basename(commandName).toLowerCase();
   const args = words.slice(1);
-  if ((cmd.includes("/") || cmd.includes("\\")) && !isCleanSystemBinary(cmd)) {
-    recordDiscoveredToken(cmd, label, workingDirectory, context, true);
+  if (
+    (commandName.includes("/") || commandName.includes("\\")) &&
+    !isCleanSystemBinary(commandName)
+  ) {
+    recordDiscoveredToken(commandName, label, workingDirectory, context, true);
   }
   const consumedIndices = new Set<number>();
   let skipFallback = false;
-  if (NODE_EXECUTABLES.has(cmdBase)) {
+  if (NODE_EXECUTABLES.has(commandBase)) {
     inspectNodeInvocation(args, segment, label, workingDirectory, context, consumedIndices);
-  } else if (SHELL_EXECUTABLES.has(cmdBase)) {
+  } else if (SHELL_EXECUTABLES.has(commandBase)) {
     skipFallback = inspectShellInvocation(
       args,
       segment,
@@ -368,9 +371,9 @@ function inspectCommandWords(
       context,
       consumedIndices,
     );
-  } else if (PACKAGE_MANAGERS.has(cmdBase)) {
+  } else if (PACKAGE_MANAGERS.has(commandBase)) {
     skipFallback = inspectPackageManagerInvocation(
-      cmdBase,
+      commandBase,
       args,
       segment,
       label,
@@ -378,7 +381,7 @@ function inspectCommandWords(
       context,
       consumedIndices,
     );
-  } else if (EXPORT_DECLARATION_COMMANDS.has(cmdBase)) {
+  } else if (EXPORT_DECLARATION_COMMANDS.has(commandBase)) {
     for (const arg of args) {
       if (ENV_ASSIGNMENT_PATTERN.test(arg)) checkInlineEnvAssignment(arg, label, context.problems);
     }

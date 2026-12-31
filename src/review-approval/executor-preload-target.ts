@@ -26,9 +26,9 @@ function probeRegularFile(
 ): "file" | "missing" | { readonly error: string } {
   if (!isInsideCanonicalRoot(canonicalRoot, candidatePath)) return { error: "escapes" };
   try {
-    const stat = lstatSync(candidatePath);
-    if (stat.isSymbolicLink()) return { error: "symlink" };
-    return stat.isFile() ? "file" : "missing";
+    const entryMetadata = lstatSync(candidatePath);
+    if (entryMetadata.isSymbolicLink()) return { error: "symlink" };
+    return entryMetadata.isFile() ? "file" : "missing";
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing";
     return { error: "unreadable" };

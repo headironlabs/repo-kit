@@ -45,42 +45,42 @@ function skipRedirectionTarget(
   let escaped = false;
   let sawSubstitution = false;
   while (cursor < command.length) {
-    const ch = command[cursor]!;
+    const character = command[cursor]!;
     if (escaped) {
       escaped = false;
     } else if (quote === "single") {
-      if (ch === "'") quote = "none";
+      if (character === "'") quote = "none";
     } else if (quote === "double") {
-      if (ch === "\\") {
+      if (character === "\\") {
         escaped = true;
-      } else if (ch === '"') {
+      } else if (character === '"') {
         quote = "none";
-      } else if (ch === "`" || (ch === "$" && command[cursor + 1] === "(")) {
+      } else if (character === "`" || (character === "$" && command[cursor + 1] === "(")) {
         sawSubstitution = true;
       }
-    } else if (ch === "\\") {
+    } else if (character === "\\") {
       escaped = true;
-    } else if (ch === "'") {
+    } else if (character === "'") {
       quote = "single";
-    } else if (ch === '"') {
+    } else if (character === '"') {
       quote = "double";
-    } else if (ch === "`" || (ch === "$" && command[cursor + 1] === "(")) {
+    } else if (character === "`" || (character === "$" && command[cursor + 1] === "(")) {
       sawSubstitution = true;
       break;
     } else if (
-      ch === " " ||
-      ch === "\t" ||
-      ch === "\r" ||
-      ch === "\n" ||
-      ch === ";" ||
-      ch === "&" ||
-      ch === "|" ||
-      ch === "(" ||
-      ch === ")" ||
-      ch === "{" ||
-      ch === "}" ||
-      ch === "<" ||
-      ch === ">"
+      character === " " ||
+      character === "\t" ||
+      character === "\r" ||
+      character === "\n" ||
+      character === ";" ||
+      character === "&" ||
+      character === "|" ||
+      character === "(" ||
+      character === ")" ||
+      character === "{" ||
+      character === "}" ||
+      character === "<" ||
+      character === ">"
     ) {
       break;
     }
@@ -137,36 +137,36 @@ export function splitCommandSegments(
   };
 
   for (let index = 0; index < command.length; index += 1) {
-    const ch = command[index]!;
+    const character = command[index]!;
     if (inComment) {
-      if (ch === "\n") {
+      if (character === "\n") {
         inComment = false;
         flushSegment(false);
       }
       continue;
     }
     if (escaped) {
-      current += ch;
+      current += character;
       hasWord = true;
       escaped = false;
       continue;
     }
     if (quote === "single") {
-      if (ch === "'") quote = "none";
-      else current += ch;
+      if (character === "'") quote = "none";
+      else current += character;
       continue;
     }
     if (quote === "double") {
-      if (ch === "\\") {
+      if (character === "\\") {
         escaped = true;
-      } else if (ch === '"') {
+      } else if (character === '"') {
         quote = "none";
       } else {
-        current += ch;
+        current += character;
       }
       continue;
     }
-    if (ch === "\\") {
+    if (character === "\\") {
       const next = command[index + 1];
       if (next === "\n") {
         index += 1;
@@ -176,33 +176,32 @@ export function splitCommandSegments(
       hasWord = true;
       continue;
     }
-    if (ch === "'") {
-      quote = "single";
+    if (character === "'" || character === '"') {
+      quote = character === "'" ? "single" : "double";
       hasWord = true;
       continue;
     }
-    if (ch === '"') {
-      quote = "double";
-      hasWord = true;
-      continue;
-    }
-    if (ch === "#" && !hasWord) {
+    if (character === "#" && !hasWord) {
       inComment = true;
       continue;
     }
-    if (ch === " " || ch === "\t" || ch === "\r") {
+    if (character === " " || character === "\t" || character === "\r") {
       flushWord();
       continue;
     }
-    if (ch === "\n" || ch === ";" || ch === ")" || ch === "}" || ch === "`") {
+    if (character === "\n" || character === ";" || character === ")" || character === "`") {
       flushSegment(false);
       continue;
     }
-    if (ch === "(" || ch === "{") {
+    if (character === "(") {
       flushSegment(pipedIn);
       continue;
     }
-    if (ch === "&") {
+    if ((character === "{" || character === "}") && words.length === 0 && !hasWord) {
+      flushSegment(character === "{" ? pipedIn : false);
+      continue;
+    }
+    if (character === "&") {
       if (command[index + 1] === ">") {
         flushWord();
         index += 1;
@@ -214,7 +213,7 @@ export function splitCommandSegments(
       flushSegment(false);
       continue;
     }
-    if (ch === ">") {
+    if (character === ">") {
       if (hasWord && /^[0-9]$/.test(current)) {
         current = "";
         hasWord = false;
@@ -225,7 +224,7 @@ export function splitCommandSegments(
       index = skipRedirectionTarget(command, index + 1, label, problems);
       continue;
     }
-    if (ch === "|") {
+    if (character === "|") {
       if (command[index + 1] === "|") {
         index += 1;
         flushSegment(false);
@@ -239,13 +238,13 @@ export function splitCommandSegments(
       }
       continue;
     }
-    if (ch === "<") {
+    if (character === "<") {
       hasStdinInput = true;
       if (command[index + 1] === "<") index += 1;
       flushWord();
       continue;
     }
-    current += ch;
+    current += character;
     hasWord = true;
   }
   if (quote !== "none") {

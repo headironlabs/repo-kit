@@ -5,6 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import type { ExecutorFreezeConfig } from "../config.ts";
 import { parseStrictYamlObject } from "./executor-yaml.ts";
+import { checkWorkflowFiles } from "./executor-workflow.ts";
 import {
   checkEnvironmentMapping,
   foldGitHubExpressions,
@@ -419,6 +420,67 @@ describe("inspectLocalAction validation", () => {
         ".github/actions/symlink-dir",
         "cyclic reference",
       ]);
+    });
+  });
+});
+
+describe("workflow brace and parameter expansion handling", () => {
+  it("keeps parameter and brace expansions inside their enclosing word while rejecting brace groups", () => {
+    withTemporaryRepository((root) => {
+      writeTextFile(
+        root,
+        "package.json",
+        JSON.stringify({
+          name: "fixture",
+          packageManager: "pnpm@12.25.1",
+          engines: { node: ">=26" },
+          scripts: {},
+        }),
+      );
+      writeTextFile(
+        root,
+        ".github/workflows/ci.yml",
+        [
+          "name: CI",
+          "on: pull_request",
+          "permissions:",
+          "  contents: read",
+          "jobs:",
+          "  check:",
+          "    runs-on: ubuntu-26.04",
+          "    steps:",
+          "      - run: |",
+          "          echo ${HOME}/source",
+          "          echo src/{a,b}/source",
+        ].join("\n"),
+      );
+      const configuration = createConfiguration({
+        mode: "directory-lock",
+        prefixes: ["scripts/"],
+        frozenPackageJsonScripts: [],
+      });
+      const okProblems: string[] = [];
+      checkWorkflowFiles(root, configuration, new Set(), okProblems);
+      assert.deepEqual(okProblems, []);
+
+      writeTextFile(
+        root,
+        ".github/workflows/bad.yml",
+        [
+          "name: Bad",
+          "on: pull_request",
+          "permissions:",
+          "  contents: read",
+          "jobs:",
+          "  check:",
+          "    runs-on: ubuntu-26.04",
+          "    steps:",
+          "      - run: '{ cd tools; }'",
+        ].join("\n"),
+      );
+      const badProblems: string[] = [];
+      checkWorkflowFiles(root, configuration, new Set(), badProblems);
+      expectProblems(badProblems, ['disallowed command "cd"']);
     });
   });
 });
