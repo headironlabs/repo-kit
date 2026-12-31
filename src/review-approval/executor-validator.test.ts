@@ -255,17 +255,16 @@ describe("exactFiles classification without shebang header parsing", () => {
 });
 
 describe("deriveExecutorFreezePaths", () => {
-  it("returns deterministic sorted repo-relative transitive closure paths", () => {
+  it("returns deterministic sorted paths for explicit existing imports and rejects non-exact specifiers", () => {
     withTempRepository((root) => {
       writeTextFile(
         root,
         "tools/entry.ts",
-        'import { b } from "./b.js";\nimport data from "./meta.json";\nimport { pkg } from "./pkg";\nexport const out = [b, data, pkg];\n',
+        'import { b } from "./b.ts";\nimport data from "./meta.json";\nimport { pkg } from "./pkg/index.ts";\nexport const out = [b, data, pkg];\n',
       );
-      writeTextFile(root, "tools/b.ts", 'import { a } from "./a.js";\nexport const b = a;\n');
+      writeTextFile(root, "tools/b.ts", 'import { a } from "./a.ts";\nexport const b = a;\n');
       writeTextFile(root, "tools/a.ts", "export const a = 1;\n");
       writeTextFile(root, "tools/meta.json", '{"ok":true}\n');
-      writeTextFile(root, "tools/pkg/package.json", '{"main":"./index.js"}\n');
       writeTextFile(root, "tools/pkg/index.ts", "export const pkg = 2;\n");
 
       assert.deepEqual(deriveExecutorFreezePaths(root, ["tools/entry.ts"]), [
@@ -274,8 +273,117 @@ describe("deriveExecutorFreezePaths", () => {
         "tools/entry.ts",
         "tools/meta.json",
         "tools/pkg/index.ts",
-        "tools/pkg/package.json",
       ]);
+
+      writeTextFile(
+        root,
+        "tools/remapped.ts",
+        'import { b } from "./b.js";\nexport const r = b;\n',
+      );
+      writeTextFile(
+        root,
+        "tools/dir-entry.ts",
+        'import { pkg } from "./pkg";\nexport const d = pkg;\n',
+      );
+      assert.throws(() => deriveExecutorFreezePaths(root, ["tools/remapped.ts"]), /non-exact/);
+      assert.throws(() => deriveExecutorFreezePaths(root, ["tools/dir-entry.ts"]), /non-exact/);
+    });
+  });
+
+  it("rejects unfrozen absent shadow candidates in entrypoint-closure exactFiles mode while allowing frozen prefixes", () => {
+    withTempRepository((root) => {
+      writeTextFile(root, "tools/entry.cjs", 'require("./helper");\n');
+      writeTextFile(root, "tools/helper/index.cjs", "module.exports = 1;\n");
+      writeTextFile(root, "tools/esm-entry.ts", 'import "./foo.js";\n');
+      writeTextFile(root, "tools/foo.ts", "export const foo = 1;\n");
+      writeTextFile(root, "tools/exact-entry.ts", 'import "./foo.ts";\nimport "./meta.json";\n');
+      writeTextFile(root, "tools/meta.json", "{}\n");
+
+      const exactOnlyConfig = createConfig({
+        mode: "entrypoint-closure",
+        exactFiles: [
+          "package.json",
+          "tools/entry.cjs",
+          "tools/helper/index.cjs",
+          "tools/esm-entry.ts",
+          "tools/foo.ts",
+          "tools/exact-entry.ts",
+          "tools/meta.json",
+        ],
+        prefixes: [],
+      });
+      const prefixConfig = createConfig({
+        mode: "entrypoint-closure",
+        exactFiles: ["package.json"],
+        prefixes: ["tools/"],
+      });
+
+      const exactHelperProblems: string[] = [];
+      checkTransitiveClosure(
+        root,
+        exactOnlyConfig,
+        [path.join(root, "tools/entry.cjs")],
+        exactHelperProblems,
+      );
+      assert.ok(
+        exactHelperProblems.some((item) =>
+          item.includes('unfrozen local resolution candidate "tools/helper.js"'),
+        ),
+      );
+
+      const exactEsmProblems: string[] = [];
+      checkTransitiveClosure(
+        root,
+        exactOnlyConfig,
+        [path.join(root, "tools/esm-entry.ts")],
+        exactEsmProblems,
+      );
+      assert.ok(
+        exactEsmProblems.some((item) =>
+          item.includes('unfrozen local resolution candidate "tools/foo.js"'),
+        ),
+      );
+
+      const exactExplicitProblems: string[] = [];
+      checkTransitiveClosure(
+        root,
+        exactOnlyConfig,
+        [path.join(root, "tools/exact-entry.ts")],
+        exactExplicitProblems,
+      );
+      assert.deepEqual(exactExplicitProblems, []);
+
+      const prefixProblems: string[] = [];
+      checkTransitiveClosure(
+        root,
+        prefixConfig,
+        [path.join(root, "tools/entry.cjs"), path.join(root, "tools/esm-entry.ts")],
+        prefixProblems,
+      );
+      assert.deepEqual(prefixProblems, []);
+
+      const parentTemp = mkdtempSync(path.join(tmpdir(), "repo-kit-escape-parent-"));
+      try {
+        const canonicalParent = realpathSync(parentTemp);
+        const repoRoot = path.join(canonicalParent, "repo");
+        writeTextFile(repoRoot, "package.json", "{}\n");
+        const rootShadowEntry = writeTextFile(
+          repoRoot,
+          "entry-root.cjs",
+          'require("../outside");\n',
+        );
+        writeTextFile(canonicalParent, "outside/index.cjs", "module.exports = 1;\n");
+        const escapeConfig = createConfig({
+          mode: "entrypoint-closure",
+          exactFiles: ["package.json", "entry-root.cjs"],
+          prefixes: [],
+        });
+        const escapeProblems: string[] = [];
+        checkTransitiveClosure(repoRoot, escapeConfig, [rootShadowEntry], escapeProblems);
+        assert.ok(escapeProblems.some((item) => item.includes("escaping repository root")));
+      } finally {
+        rmSync(parentTemp, { recursive: true, force: true });
+      }
     });
   });
 

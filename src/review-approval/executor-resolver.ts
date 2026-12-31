@@ -232,6 +232,7 @@ function addFileVariants(
   candidates: Set<string>,
   basePath: string,
   fromDeclarationFile = false,
+  declarationShadowCandidates?: Set<string>,
 ): void {
   const match = /\.(?:js|jsx|mjs|cjs)$/i.exec(basePath);
   if (match) {
@@ -239,12 +240,14 @@ function addFileVariants(
     for (const replacement of JS_TO_TS_MAP[match[0].toLowerCase()] ?? [])
       candidates.add(`${stem}${replacement}`);
   }
-  if (fromDeclarationFile) {
+  if (fromDeclarationFile && !DECLARATION_FILE_PATTERN.test(basePath)) {
     const declarationMatch = /\.(?:ts|tsx|mts|cts)$/i.exec(basePath);
     if (declarationMatch) {
       const stem = basePath.slice(0, -declarationMatch[0].length);
       for (const replacement of TS_TO_DECLARATION_MAP[declarationMatch[0].toLowerCase()] ?? []) {
-        candidates.add(`${stem}${replacement}`);
+        const shadowPath = `${stem}${replacement}`;
+        candidates.add(shadowPath);
+        declarationShadowCandidates?.add(shadowPath);
       }
     }
   }
@@ -262,6 +265,7 @@ function isDirectoryOnlySpecifier(specifier: string): boolean {
 }
 
 function addDirectoryVariants(candidates: Set<string>, basePath: string): void {
+  candidates.add(path.join(basePath, "package.json"));
   for (const extension of INDEX_EXTENSIONS)
     candidates.add(path.join(basePath, `index${extension}`));
 }
@@ -338,9 +342,16 @@ export function resolveAllLocalCandidates(
   specifier: string,
   config: ExecutorFreezeConfig,
   problems: string[],
-): { readonly existing: string[]; readonly unresolvedPackageMain: boolean } {
+): {
+  readonly existing: string[];
+  readonly absent: string[];
+  readonly exactMatch: boolean;
+  readonly absentDeclarationShadows: string[];
+  readonly unresolvedPackageMain: boolean;
+} {
   const basePath = path.resolve(path.dirname(fromFile), specifier);
   const candidates = new Set<string>();
+  const declarationShadowCandidates = new Set<string>();
   if (isDirectoryOnlySpecifier(specifier)) {
     try {
       if (lstatSync(basePath).isSymbolicLink()) candidates.add(basePath);
@@ -348,7 +359,12 @@ export function resolveAllLocalCandidates(
       // Missing directories are reported as unresolved.
     }
   } else {
-    addFileVariants(candidates, basePath, DECLARATION_FILE_PATTERN.test(fromFile));
+    addFileVariants(
+      candidates,
+      basePath,
+      DECLARATION_FILE_PATTERN.test(fromFile),
+      declarationShadowCandidates,
+    );
   }
   addDirectoryVariants(candidates, basePath);
   const entry = addManifestCandidates(
@@ -360,18 +376,36 @@ export function resolveAllLocalCandidates(
     problems,
   );
   const existing: string[] = [];
+  const absent: string[] = [];
+  const existingSet = new Set<string>();
   for (const candidate of candidates) {
     try {
-      if (candidate === entry?.path || !lstatSync(candidate).isDirectory())
+      if (candidate === entry?.path || !lstatSync(candidate).isDirectory()) {
         existing.push(candidate);
-    } catch {
-      // Ignore missing entries or entries removed concurrently during scan.
+        existingSet.add(candidate);
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT") {
+        absent.push(candidate);
+      } else if (code !== "ENOTDIR") {
+        const displayPath = isInsideCanonicalRoot(canonicalRoot, candidate)
+          ? toPosixRelative(canonicalRoot, candidate)
+          : candidate;
+        problems.push(
+          `Frozen module "${fromRelativePath}" cannot inspect candidate "${displayPath}" (${String(code ?? error)})`,
+        );
+      }
     }
   }
+  const exactMatch = !isDirectoryOnlySpecifier(specifier) && existingSet.has(basePath);
+  const absentDeclarationShadows = [...declarationShadowCandidates].filter(
+    (candidate) => !existingSet.has(candidate),
+  );
   const unresolvedPackageMain =
     entry !== null &&
     entry.validFrozen &&
     !entry.hadProblem &&
     existing.every((item) => item === entry.path);
-  return { existing, unresolvedPackageMain };
+  return { existing, absent, exactMatch, absentDeclarationShadows, unresolvedPackageMain };
 }

@@ -152,6 +152,7 @@ export function deriveExecutorFreezePaths(
   }
   walkTransitiveClosure(canonicalRoot, DISCOVERY_FREEZE_CONFIG, rootFiles, problems, {
     checkBareImports: false,
+    requireExactLocalSpecifiers: true,
     discoveredPaths: discovered,
   });
   if (problems.length > 0) throw new Error(problems.join("; "));
@@ -160,6 +161,7 @@ export function deriveExecutorFreezePaths(
 
 interface TransitiveClosureOptions {
   readonly checkBareImports: boolean;
+  readonly requireExactLocalSpecifiers: boolean;
   readonly discoveredPaths?: Set<string>;
 }
 
@@ -171,6 +173,7 @@ export function checkTransitiveClosure(
 ): void {
   walkTransitiveClosure(canonicalRoot, config, initialRoots, problems, {
     checkBareImports: true,
+    requireExactLocalSpecifiers: false,
   });
 }
 
@@ -183,6 +186,7 @@ export function inspectTransitiveClosure(
   const discoveredPaths = new Set<string>();
   walkTransitiveClosure(canonicalRoot, config, initialRoots, problems, {
     checkBareImports: true,
+    requireExactLocalSpecifiers: false,
     discoveredPaths,
   });
   return [...discoveredPaths].sort(compareCodePoints);
@@ -196,7 +200,7 @@ function walkTransitiveClosure(
   options: TransitiveClosureOptions,
 ): void {
   if (!verifyCanonicalRoot(canonicalRoot, problems)) return;
-  const { checkBareImports, discoveredPaths } = options;
+  const { checkBareImports, requireExactLocalSpecifiers, discoveredPaths } = options;
   const allowedBareImports = new Set(config.allowedBareImports);
   const reviewedCheckPaths = collectReviewedCheckPaths(config);
   const allowedDynamicImportFiles = new Set<string>();
@@ -265,19 +269,43 @@ function walkTransitiveClosure(
       }
     }
     for (const specifier of extracted.localSpecifiers) {
-      const { existing, unresolvedPackageMain } = resolveAllLocalCandidates(
-        canonicalRoot,
-        currentFile,
-        check.relativePath,
-        specifier,
-        config,
-        problems,
-      );
+      const { existing, absent, exactMatch, absentDeclarationShadows, unresolvedPackageMain } =
+        resolveAllLocalCandidates(
+          canonicalRoot,
+          currentFile,
+          check.relativePath,
+          specifier,
+          config,
+          problems,
+        );
       if (existing.length === 0) {
         problems.push(
           `Frozen module "${check.relativePath}" has unresolved local import "${specifier}"`,
         );
         continue;
+      }
+      const shadowCandidates = exactMatch ? absentDeclarationShadows : absent;
+      if (!exactMatch || shadowCandidates.length > 0) {
+        if (requireExactLocalSpecifiers) {
+          problems.push(
+            `Frozen module "${check.relativePath}" uses non-exact local import "${specifier}"; use an explicit existing file path or freeze the enclosing directory via prefixes`,
+          );
+        } else {
+          for (const candidate of shadowCandidates) {
+            if (!isInsideCanonicalRoot(canonicalRoot, candidate)) {
+              problems.push(
+                `Frozen module "${check.relativePath}" has local resolution candidate escaping repository root for "${specifier}"`,
+              );
+              continue;
+            }
+            const candidateRelative = toPosixRelative(canonicalRoot, candidate);
+            if (!isFrozenExecutorPath(candidateRelative, config)) {
+              problems.push(
+                `Frozen module "${check.relativePath}" has unfrozen local resolution candidate "${candidateRelative}"`,
+              );
+            }
+          }
+        }
       }
       for (const candidate of existing) {
         const candidateRelative = toPosixRelative(canonicalRoot, candidate);
