@@ -161,6 +161,28 @@ describe("promotion branch config and target policy", () => {
         ]),
       /valid Git branch prefix/,
     );
+    assert.throws(
+      () =>
+        createPromotionConfig([
+          {
+            base: "main",
+            allowedHeads: {
+              kind: "promotion",
+              prefix: "release/promote-",
+              sourceBranch: "dev",
+            },
+          },
+          {
+            base: "main",
+            allowedHeads: {
+              kind: "promotion",
+              prefix: "release/",
+              sourceBranch: "stable",
+            },
+          },
+        ]),
+      /overlapping promotion prefixes/,
+    );
   });
 
   it("matches valid promotion branches and reserves prefix on non-protected rules", () => {
@@ -266,6 +288,39 @@ describe("evaluateLivePromotionProvenance", () => {
       fetchImpl: createMockFetch(createBaseRoutes()),
     });
     assert.deepEqual(verified, { verified: true, reasons: [] });
+
+    const alternativeConfig: Readonly<RepoKitConfig> = {
+      ...config,
+      reviewApproval: {
+        ...config.reviewApproval!,
+        targetBranches: [
+          {
+            base: "main",
+            allowedHeads: { kind: "promotion", prefix: "release/promote-", sourceBranch: "stable" },
+          },
+          {
+            base: "main",
+            allowedHeads: { kind: "promotion", prefix: "release/promote-", sourceBranch: "dev" },
+          },
+        ],
+      },
+    };
+    const alternativeVerified = await evaluateLivePromotionProvenance(
+      alternativeConfig,
+      pullRequest,
+      {
+        token: "tok",
+        fetchImpl: createMockFetch({
+          ...createBaseRoutes(),
+          "/repos/acme/ledger/git/ref/heads/stable": () =>
+            jsonResponse({
+              ref: "refs/heads/stable",
+              object: { type: "commit", sha: STALE_COMMIT_SHA },
+            }),
+        }),
+      },
+    );
+    assert.deepEqual(alternativeVerified, { verified: true, reasons: [] });
   });
 
   it("rejects single-parent, swapped-parent, stale-tip, unsigned, and mismatched-tree commits", async () => {

@@ -357,6 +357,7 @@ export function validateReviewApproval(review: ReviewApprovalConfig): void {
     Array.isArray(review.targetBranches) && review.targetBranches.length > 0,
     "reviewApproval.targetBranches must be non-empty",
   );
+  const promotionPrefixesByBase = new Map<string, string[]>();
   for (const rule of review.targetBranches) {
     assertValid(isPlainObject(rule), "reviewApproval.targetBranches[] must be an object");
     assertCleanString(rule.base, "reviewApproval.targetBranches[].base");
@@ -392,6 +393,17 @@ export function validateReviewApproval(review: ReviewApprovalConfig): void {
         !allowedHeads.sourceBranch.startsWith(allowedHeads.prefix),
         "promotion sourceBranch must not start with promotion prefix",
       );
+      const existingPrefixes = promotionPrefixesByBase.get(rule.base) ?? [];
+      const overlappingPrefix = existingPrefixes.find(
+        (existing) =>
+          existing.startsWith(allowedHeads.prefix) || allowedHeads.prefix.startsWith(existing),
+      );
+      assertValid(
+        overlappingPrefix === undefined,
+        `overlapping promotion prefixes for base "${rule.base}": "${overlappingPrefix}" and "${allowedHeads.prefix}"`,
+      );
+      existingPrefixes.push(allowedHeads.prefix);
+      promotionPrefixesByBase.set(rule.base, existingPrefixes);
     } else {
       throw new Error(
         `Invalid RepoKitConfig: unsupported allowedHeads.kind: ${String((allowedHeads as { kind?: unknown }).kind)}`,

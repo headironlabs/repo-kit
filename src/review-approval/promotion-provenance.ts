@@ -270,15 +270,17 @@ export async function evaluateLivePromotionProvenance(
     const key = `${rule.base}\0${rule.sourceBranch}`;
     if (seenPairs.has(key)) continue;
     seenPairs.add(key);
-    reasons.push(
-      ...(await verifySinglePromotionPair(
-        config.identity.repository,
-        pullRequest.headSha,
-        rule.base,
-        rule.sourceBranch,
-        requestOptions,
-      )),
+    const pairReasons = await verifySinglePromotionPair(
+      config.identity.repository,
+      pullRequest.headSha,
+      rule.base,
+      rule.sourceBranch,
+      requestOptions,
     );
+    if (pairReasons.length === 0) {
+      return { verified: true, reasons: [] };
+    }
+    reasons.push(...pairReasons);
   }
-  return { verified: reasons.length === 0, reasons };
+  return { verified: false, reasons };
 }
