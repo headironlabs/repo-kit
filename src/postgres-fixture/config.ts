@@ -13,6 +13,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { assertTrustedDirectoryChain, isTrustedPosixOwnershipAndMode } from "../fs-security.ts";
+
+export { assertTrustedDirectoryChain, isTrustedPosixOwnershipAndMode };
 
 export const POSTGRES_MAJOR_VERSION = 18;
 export const REQUIRED_POSTGRES_PROGRAMS = ["postgres", "initdb", "pg_ctl", "psql"] as const;
@@ -287,41 +290,6 @@ function assertSafeDirectoryPath(value: string, label: string): void {
 }
 
 const MAX_LIB_DIR_ENTRIES = 2048;
-
-export function isTrustedPosixOwnershipAndMode(
-  stat: { readonly uid: number; readonly mode: number },
-  currentUid: number,
-  allowStickyRootAncestor = false,
-): boolean {
-  const trustedOwner = stat.uid === 0 || stat.uid === currentUid;
-  if (!trustedOwner) return false;
-  if ((stat.mode & 0o022) === 0) return true;
-  return allowStickyRootAncestor && stat.uid === 0 && (stat.mode & 0o1000) !== 0;
-}
-
-export function assertTrustedDirectoryChain(
-  canonicalDir: string,
-  currentUid: number,
-  label: string,
-  allowStickyRootLeaf = false,
-): void {
-  let cursor = canonicalDir;
-  while (true) {
-    const info = lstatSync(cursor);
-    if (info.isSymbolicLink() || !info.isDirectory()) {
-      throw new Error(`${label} chain contains non-directory or symlink: "${cursor}"`);
-    }
-    const allowStickyRoot = allowStickyRootLeaf || cursor !== canonicalDir;
-    if (!isTrustedPosixOwnershipAndMode(info, currentUid, allowStickyRoot)) {
-      throw new Error(
-        `${label} must be owned by root or current uid without group/world write: "${cursor}"`,
-      );
-    }
-    const parent = dirname(cursor);
-    if (parent === cursor) break;
-    cursor = parent;
-  }
-}
 
 function assertTrustedLibDir(resolvedLib: string, currentUid: number): void {
   assertTrustedDirectoryChain(resolvedLib, currentUid, "PostgreSQL lib directory");

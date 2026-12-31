@@ -11,7 +11,7 @@ import {
   type ApprovePullRequestResult,
 } from "./approve-pr.ts";
 import { toSafeErrorMessage } from "./secret-redaction.ts";
-import { readStaticRepoKitConfig } from "./static-config-loader.ts";
+import { readStaticRepoKitConfig } from "../config-loader.ts";
 
 export interface ApprovePullRequestCliIo {
   readonly writeStdout: (text: string) => void;

@@ -1,6 +1,6 @@
 {
   "name": "@headironlabs/repo-kit",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Domain-neutral deterministic engineering guardrails and review-admission engine",
   "license": "MIT",
   "repository": {
@@ -53,13 +53,21 @@
     "./review-approval": {
       "types": "./dist/review-approval/index.d.ts",
       "import": "./dist/review-approval/index.js"
+    },
+    "./review-approval/primitives": {
+      "types": "./dist/review-approval/primitives.d.ts",
+      "import": "./dist/review-approval/primitives.js"
+    },
+    "./executor-freeze": {
+      "types": "./dist/executor-freeze/index.d.ts",
+      "import": "./dist/executor-freeze/index.js"
     }
   },
   "bin": {
     "repo-kit-check-node": "./dist/check-node.js",
     "repo-kit-dep": "./dist/deps/cli.js",
     "repo-kit-guardrails": "./dist/guardrails/cli.js",
-    "repo-kit-check-executor-freeze": "./dist/review-approval/check-executor-freeze-cli.js",
+    "repo-kit-check-executor-freeze": "./dist/executor-freeze/cli.js",
     "repo-kit-approve-pr": "./dist/review-approval/approve-pr-cli.js"
   },
   "scripts": {
@@ -74,7 +82,7 @@
     "check:links": "node src/deps/cli.ts lychee exec -- --offline --include-fragments=anchor-only --no-progress README.md AGENTS.md",
     "check:security": "node --run check:secrets && node --run check:workflows && node --run check:shell && node --run check:links",
     "check:guardrails": "node src/guardrails/cli.ts",
-    "check:executor-freeze": "node src/review-approval/check-executor-freeze-cli.ts",
+    "check:executor-freeze": "node src/executor-freeze/cli.ts",
     "format": "prettier --write .prettierrc.json \"**/*.{ts,json,yml,yaml,md}\" \".github/**/*.{ts,json,yml,yaml,md}\" --no-error-on-unmatched-pattern",
     "check:format": "node src/check-node.ts && prettier --check .prettierrc.json \"**/*.{ts,json,yml,yaml,md}\" \".github/**/*.{ts,json,yml,yaml,md}\" --no-error-on-unmatched-pattern",
     "check:docs": "node src/check-node.ts && prettier --check README.md AGENTS.md && markdownlint-cli2 README.md AGENTS.md",

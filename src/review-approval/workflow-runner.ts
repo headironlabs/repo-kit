@@ -1,9 +1,21 @@
 import type { RepoKitConfig } from "../config.ts";
-import { mintInstallationToken } from "./credentials.ts";
 import {
+  assertApprovalIntentMatches,
+  dismissBotReview,
+  dismissStaleBotReviews,
+  readApprovalIntentFile,
+  withInstallationToken,
+  writeApprovalIntentFile,
+  type ApprovalIntentReceipt,
+} from "./approval-intent.ts";
+import {
+  findFreshBotApproval,
+  findStaleBotApprovals,
   parsePullRequestNumber,
   submitAndRevalidateApproval,
+  validateWorkflowContext,
   type ApprovalMode,
+  type LiveBotApproval,
   type LivePullRequestState,
 } from "./eligibility.ts";
 import { asObject, githubJson, type GitHubRequestOptions } from "./github-client.ts";
@@ -14,12 +26,11 @@ import {
   evaluateLivePullRequest,
   fetchPullRequestReviews,
   fetchPullRequestState,
-  findFreshBotApproval,
   validateCorrelationId,
-  type LiveBotApproval,
+  type EvaluationHooks,
   type PullRequestStateWithMergeable,
 } from "./pull-request-evaluator.ts";
-import { redactSecrets, toSafeErrorMessage } from "./secret-redaction.ts";
+import { toSafeErrorMessage } from "./secret-redaction.ts";
 
 export {
   deriveAppDisplayName,
@@ -27,6 +38,7 @@ export {
   fetchPullRequestState,
   findFreshBotApproval,
   validateCorrelationId,
+  validateWorkflowContext,
   type LiveBotApproval,
   type PullRequestStateWithMergeable,
 };
@@ -40,6 +52,9 @@ export interface WorkflowRunnerOptions {
   readonly admitExecutor?: boolean;
   readonly actorId?: number | string;
   readonly repositoryRoot?: string;
+  readonly intentFilePath?: string;
+  readonly withdrawBotApprovals?: boolean;
+  readonly hooks?: EvaluationHooks;
   readonly clientId?: string;
   readonly privateKey?: string;
   readonly readToken?: string;
@@ -56,108 +71,43 @@ export interface WorkflowRunnerResult {
   readonly selectedProvider: "codex" | "cubic" | null;
   readonly reviewId?: number;
   readonly verifiedExistingApproval: boolean;
+  readonly intent?: ApprovalIntentReceipt;
+  readonly dismissedReviewIds?: readonly number[];
 }
 
-const POSITIVE_INTEGER_PATTERN = /^[1-9][0-9]*$/;
-
-function parsePositiveSafeInteger(rawValue: string | number | undefined, label: string): number {
-  const parsed =
-    typeof rawValue === "number"
-      ? rawValue
-      : typeof rawValue === "string" && POSITIVE_INTEGER_PATTERN.test(rawValue)
-        ? Number(rawValue)
-        : Number.NaN;
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) throw new Error(`Invalid or missing ${label}`);
-  return parsed;
-}
-
-function isGitHubActionsEnvironment(
-  environment: Readonly<Record<string, string | undefined>>,
-): boolean {
-  const rawFlag = environment.GITHUB_ACTIONS;
-  if (rawFlag === undefined || rawFlag === "" || rawFlag === "false") return false;
-  if (rawFlag === "true") return true;
-  throw new Error(`Invalid GITHUB_ACTIONS value "${rawFlag}" (expected "true", "false", or empty)`);
-}
-
-function assertEnvironmentInteger(
-  environment: Readonly<Record<string, string | undefined>>,
-  key: string,
-  expected: number,
-): void {
-  const actual = parsePositiveSafeInteger(environment[key], key);
-  if (actual !== expected) throw new Error(`${key} ${actual} does not match ${expected}`);
-}
-
-export function validateWorkflowContext(
-  config: Readonly<RepoKitConfig>,
-  environment: Readonly<Record<string, string | undefined>>,
-  actorIdOverride?: number | string,
-): number {
-  const allowedActors = new Set(config.identity.operatorActorIds);
-  const environmentActorRaw = environment.GITHUB_ACTOR_ID;
-  if (actorIdOverride === undefined && environmentActorRaw === undefined) {
-    throw new Error("Missing operator actor identifier (GITHUB_ACTOR_ID)");
-  }
-  const environmentActorId =
-    environmentActorRaw !== undefined
-      ? parsePositiveSafeInteger(environmentActorRaw, "GITHUB_ACTOR_ID")
-      : undefined;
-  const explicitActorId =
-    actorIdOverride !== undefined
-      ? parsePositiveSafeInteger(actorIdOverride, "actorId")
-      : undefined;
-  if (
-    environmentActorId !== undefined &&
-    explicitActorId !== undefined &&
-    environmentActorId !== explicitActorId
-  ) {
-    throw new Error("Configured actorId does not match GITHUB_ACTOR_ID");
-  }
-  const resolvedActorId = explicitActorId ?? environmentActorId!;
-  if (!allowedActors.has(resolvedActorId)) {
-    throw new Error(`Operator actor ID ${resolvedActorId} is not allowed for this repository`);
-  }
-  if (isGitHubActionsEnvironment(environment)) {
-    if (environment.GITHUB_REPOSITORY !== config.identity.repository) {
-      throw new Error(
-        `GITHUB_REPOSITORY "${environment.GITHUB_REPOSITORY ?? ""}" does not match "${config.identity.repository}"`,
-      );
-    }
-    assertEnvironmentInteger(environment, "GITHUB_REPOSITORY_ID", config.identity.repositoryId);
-    assertEnvironmentInteger(
-      environment,
-      "GITHUB_REPOSITORY_OWNER_ID",
-      config.identity.organizationId,
-    );
-    const controlBranch = config.reviewApproval?.controlBranch;
-    if (!controlBranch) {
-      throw new Error("reviewApproval.controlBranch is required in GitHub Actions");
-    }
-    const expectedReference = `refs/heads/${controlBranch}`;
-    if (environment.GITHUB_REF !== expectedReference) {
-      throw new Error(
-        `GITHUB_REF "${environment.GITHUB_REF ?? ""}" does not match "${expectedReference}"`,
-      );
-    }
-  }
-  return resolvedActorId;
-}
+const VALID_APPROVAL_MODES = new Set<ApprovalMode>(["verify", "intent", "approve", "invalidate"]);
 
 function resolveRepositoryRoot(
   explicitRoot: string | undefined,
-  environment: Readonly<Record<string, string | undefined>>,
+  env: Readonly<Record<string, string | undefined>>,
 ): string | undefined {
   return (
     explicitRoot?.trim() ||
-    environment.REPO_KIT_WORKSPACE_ROOT?.trim() ||
-    environment.GITHUB_WORKSPACE?.trim() ||
+    env.REPO_KIT_WORKSPACE_ROOT?.trim() ||
+    env.GITHUB_WORKSPACE?.trim() ||
     undefined
   );
 }
 
+function installationContext(
+  options: WorkflowRunnerOptions,
+  environment: Readonly<Record<string, string | undefined>>,
+  readToken: string | undefined,
+) {
+  return {
+    identity: options.config.identity,
+    environment,
+    readToken,
+    clientId: options.clientId,
+    privateKey: options.privateKey,
+    fetchImplementation: options.fetchImplementation,
+    apiBaseUrl: options.apiBaseUrl,
+    now: options.now,
+  };
+}
+
 async function approveAndRevalidate(
-  config: Readonly<RepoKitConfig>,
+  options: WorkflowRunnerOptions,
   pullRequestNumber: number,
   pullRequest: LivePullRequestState,
   provider: "codex" | "cubic" | null,
@@ -168,26 +118,13 @@ async function approveAndRevalidate(
   writeOptions: GitHubRequestOptions,
   secrets: readonly (string | undefined)[],
 ): Promise<number> {
-  const repository = config.identity.repository;
-  const botLogin = config.identity.app!.botLogin;
-  const displayName = deriveAppDisplayName(config);
+  const repository = options.config.identity.repository;
+  const botLogin = options.config.identity.app!.botLogin;
+  const displayName = deriveAppDisplayName(options.config);
   const correlationTag = correlationId ? ` [${correlationId}]` : "";
   const reviewBody = `${displayName} approved PR #${pullRequestNumber} at ${pullRequest.headSha} (${provider ?? "verified"})${correlationTag}.`;
-
-  const dismissApproval = async (
-    reviewId: number,
-    message: string,
-  ): Promise<{ readonly state: string | null }> => {
-    const dismissalPath = `/repos/${repository}/pulls/${pullRequestNumber}/reviews/${reviewId}/dismissals`;
-    const response = asObject(
-      await githubJson(dismissalPath, {
-        ...writeOptions,
-        method: "PUT",
-        body: { message: redactSecrets(message, secrets) },
-      }),
-    );
-    return { state: typeof response?.state === "string" ? response.state : null };
-  };
+  const dismissApproval = (reviewId: number, message: string) =>
+    dismissBotReview(repository, pullRequestNumber, reviewId, message, writeOptions, secrets);
 
   const { reviewId } = await submitAndRevalidateApproval(
     {
@@ -212,7 +149,7 @@ async function approveAndRevalidate(
         };
       },
       fetchLivePullRequest: () =>
-        fetchPullRequestState(repository, pullRequestNumber, writeOptions, config.identity),
+        fetchPullRequestState(repository, pullRequestNumber, writeOptions, options.config.identity),
       dismissApproval,
     },
     displayName,
@@ -223,7 +160,7 @@ async function approveAndRevalidate(
       repository,
       pullRequestNumber,
       readOptions,
-      config.identity,
+      options.config.identity,
     );
     if (
       live.headSha !== pullRequest.headSha ||
@@ -236,8 +173,8 @@ async function approveAndRevalidate(
     }
     let latestBaseChangeAt: string | null;
     if (live.state === "OPEN") {
-      const postEvaluation = await evaluateLivePullRequest(
-        config,
+      const post = await evaluateLivePullRequest(
+        options.config,
         "verify",
         pullRequestNumber,
         live,
@@ -245,13 +182,12 @@ async function approveAndRevalidate(
         admitExecutor,
         readOptions,
         repositoryRoot,
+        options.hooks,
       );
-      if (!postEvaluation.outcome.eligible) {
-        throw new Error(
-          `post-approval snapshot ineligible: ${postEvaluation.outcome.reasons.join("; ")}`,
-        );
+      if (!post.outcome.eligible) {
+        throw new Error(`post-approval snapshot ineligible: ${post.outcome.reasons.join("; ")}`);
       }
-      latestBaseChangeAt = postEvaluation.latestBaseChangeAt;
+      latestBaseChangeAt = post.latestBaseChangeAt;
     } else if (live.state === "CLOSED" && live.merged === true) {
       latestBaseChangeAt = await fetchLatestBaseChangeAt(
         repository,
@@ -292,80 +228,139 @@ async function approveAndRevalidate(
   return reviewId;
 }
 
-async function executeApproveWorkflow(
+async function executeInvalidateWorkflow(
+  options: WorkflowRunnerOptions,
+  pullRequestNumber: number,
+  pullRequest: LivePullRequestState,
+  correlationId: string | undefined,
+  environment: Readonly<Record<string, string | undefined>>,
+  readOptions: GitHubRequestOptions,
+): Promise<WorkflowRunnerResult> {
+  const baseResult = {
+    mode: "invalidate" as const,
+    pullRequestNumber,
+    headSha: pullRequest.headSha,
+    selectedProvider: null,
+    verifiedExistingApproval: false,
+  };
+  if (options.withdrawBotApprovals === false) return { ...baseResult, dismissedReviewIds: [] };
+  const repository = options.config.identity.repository;
+  const botLogin = options.config.identity.app!.botLogin;
+  const [reviews, latestBaseChangeAt] = await Promise.all([
+    fetchPullRequestReviews(repository, pullRequestNumber, readOptions),
+    fetchLatestBaseChangeAt(repository, pullRequestNumber, readOptions),
+  ]);
+  const stale = findStaleBotApprovals(reviews, botLogin, pullRequest.headSha, latestBaseChangeAt);
+  if (stale.length === 0) return { ...baseResult, dismissedReviewIds: [] };
+  const assertHeadStable = async (requestOptions: GitHubRequestOptions): Promise<void> => {
+    const live = await fetchPullRequestState(
+      repository,
+      pullRequestNumber,
+      requestOptions,
+      options.config.identity,
+    );
+    if (live.headSha !== pullRequest.headSha || live.baseRef !== pullRequest.baseRef) {
+      throw new Error(
+        `PR #${pullRequestNumber} changed during invalidation (expected ${pullRequest.headSha} on ${pullRequest.baseRef}, found ${live.headSha} on ${live.baseRef})`,
+      );
+    }
+  };
+  await assertHeadStable(readOptions);
+  const displayName = deriveAppDisplayName(options.config);
+  const correlationTag = correlationId ? ` [${correlationId}]` : "";
+  const dismissedReviewIds = await withInstallationToken(
+    installationContext(options, environment, readOptions.token),
+    "invalidation workflow failed",
+    async (writeOptions, secrets) => {
+      await assertHeadStable(writeOptions);
+      return {
+        value: await dismissStaleBotReviews(
+          repository,
+          pullRequestNumber,
+          pullRequest.headSha,
+          displayName,
+          correlationTag,
+          stale,
+          writeOptions,
+          secrets,
+        ),
+      };
+    },
+  );
+  return { ...baseResult, dismissedReviewIds };
+}
+
+async function completeEligibleWorkflow(
   options: WorkflowRunnerOptions,
   pullRequestNumber: number,
   pullRequest: LivePullRequestState,
   selectedProvider: "codex" | "cubic" | null,
+  latestBaseChangeAt: string | null,
   correlationId: string | undefined,
   admitExecutor: boolean,
   repositoryRoot: string | undefined,
   environment: Readonly<Record<string, string | undefined>>,
   readOptions: GitHubRequestOptions,
 ): Promise<WorkflowRunnerResult> {
-  const appConfig = options.config.identity.app!;
-  const { clientIdEnv, privateKeyEnv } = appConfig;
-  if (!clientIdEnv || !privateKeyEnv) {
-    throw new Error("GitHub App credential environment variable names are not configured");
-  }
-  const privateKeyValue =
-    options.privateKey !== undefined ? options.privateKey : environment[privateKeyEnv];
-  const clientIdValue =
-    options.clientId !== undefined ? options.clientId : environment[clientIdEnv];
-  const mintSecrets = [readOptions.token, privateKeyValue, clientIdValue];
-  let installation: Awaited<ReturnType<typeof mintInstallationToken>>;
-  try {
-    installation = await mintInstallationToken(options.config.identity, {
-      environment: { [clientIdEnv]: clientIdValue, [privateKeyEnv]: privateKeyValue },
-      fetchImplementation: options.fetchImplementation,
-      apiBaseUrl: options.apiBaseUrl,
-      now: options.now,
-    });
-  } catch (error) {
-    throw new Error(toSafeErrorMessage(error, "installation token minting failed", mintSecrets));
-  }
-  const secrets = [readOptions.token, installation.token, privateKeyValue, clientIdValue];
-  let primaryError: unknown;
-  let reviewId = 0;
-  try {
-    const writeOptions: GitHubRequestOptions = {
-      token: installation.token,
-      fetchImpl: options.fetchImplementation,
-      apiBaseUrl: options.apiBaseUrl,
-    };
-    reviewId = await approveAndRevalidate(
-      options.config,
-      pullRequestNumber,
-      pullRequest,
-      selectedProvider,
-      correlationId,
+  if (options.mode === "intent") {
+    const intent: ApprovalIntentReceipt = {
+      prNumber: pullRequestNumber,
+      headSha: pullRequest.headSha,
+      evaluatedAt: new Date((options.now ?? Date.now)()).toISOString(),
       admitExecutor,
-      repositoryRoot,
-      readOptions,
-      writeOptions,
-      secrets,
-    );
-  } catch (error) {
-    primaryError = new Error(toSafeErrorMessage(error, "approval workflow failed", secrets));
-  } finally {
-    try {
-      await installation.revoke();
-    } catch (revocationError) {
-      const revokeMessage = toSafeErrorMessage(revocationError, "revocation failed", secrets);
-      if (primaryError !== undefined) {
-        primaryError = new Error(
-          `${toSafeErrorMessage(primaryError, "error", secrets)}; ${revokeMessage}`,
-        );
-      } else if (reviewId > 0) {
-        primaryError = new Error(
-          `${revokeMessage} (approval review ${reviewId} was submitted and verified before revocation failed)`,
-        );
-      } else {
-        primaryError = new Error(revokeMessage);
-      }
-    }
+    };
+    if (options.intentFilePath !== undefined)
+      writeApprovalIntentFile(options.intentFilePath, intent);
+    return {
+      mode: "intent",
+      pullRequestNumber,
+      headSha: pullRequest.headSha,
+      selectedProvider,
+      verifiedExistingApproval: false,
+      intent,
+    };
   }
-  if (primaryError !== undefined) throw primaryError;
+  const repository = options.config.identity.repository;
+  const botLogin = options.config.identity.app!.botLogin;
+  if (options.mode === "verify") {
+    const reviews = await fetchPullRequestReviews(repository, pullRequestNumber, readOptions);
+    const existing = findFreshBotApproval(
+      reviews,
+      botLogin,
+      pullRequest.headSha,
+      latestBaseChangeAt,
+    );
+    if (!existing) {
+      throw new Error(`Missing fresh approving review from ${botLogin} on ${pullRequest.headSha}`);
+    }
+    return {
+      mode: "verify",
+      pullRequestNumber,
+      headSha: pullRequest.headSha,
+      selectedProvider,
+      reviewId: existing.id,
+      verifiedExistingApproval: true,
+    };
+  }
+  const reviewId = await withInstallationToken(
+    installationContext(options, environment, readOptions.token),
+    "approval workflow failed",
+    async (writeOptions, secrets) => {
+      const id = await approveAndRevalidate(
+        options,
+        pullRequestNumber,
+        pullRequest,
+        selectedProvider,
+        correlationId,
+        admitExecutor,
+        repositoryRoot,
+        readOptions,
+        writeOptions,
+        secrets,
+      );
+      return { value: id, submittedReviewId: id };
+    },
+  );
   return {
     mode: "approve",
     pullRequestNumber,
@@ -379,11 +374,8 @@ async function executeApproveWorkflow(
 export async function runReviewApprovalWorkflow(
   options: WorkflowRunnerOptions,
 ): Promise<WorkflowRunnerResult> {
-  if (options.mode !== "verify" && options.mode !== "approve") {
+  if (!VALID_APPROVAL_MODES.has(options.mode)) {
     throw new Error(`Unsupported review-approval mode: ${String(options.mode)}`);
-  }
-  if (!Number.isSafeInteger(options.pullRequestNumber) || options.pullRequestNumber <= 0) {
-    throw new Error(`Invalid pull request number: "${String(options.pullRequestNumber)}"`);
   }
   const pullRequestNumber = parsePullRequestNumber(String(options.pullRequestNumber));
   const correlationId =
@@ -400,7 +392,9 @@ export async function runReviewApprovalWorkflow(
   const repositoryRoot = resolveRepositoryRoot(options.repositoryRoot, environment);
   const admitExecutor = options.admitExecutor === true;
   if (
+    options.mode !== "invalidate" &&
     !admitExecutor &&
+    !options.hooks?.replaceBuiltInExecutorFreeze &&
     options.config.reviewApproval.executorFreeze.mode === "entrypoint-closure" &&
     !repositoryRoot
   ) {
@@ -412,30 +406,46 @@ export async function runReviewApprovalWorkflow(
     options.readToken !== undefined
       ? options.readToken.trim()
       : environment.GH_TOKEN?.trim() || environment.GITHUB_TOKEN?.trim() || "";
-  if (!readToken) {
+  if (!readToken)
     throw new Error("Read-capable GitHub token is required for eligibility snapshots");
-  }
   const readOptions: GitHubRequestOptions = {
     token: readToken,
     fetchImpl: options.fetchImplementation,
     apiBaseUrl: options.apiBaseUrl,
   };
-  const readStageSecrets = [
+  const readSecrets = [
     readToken,
     options.clientId ?? (appConfig.clientIdEnv ? environment[appConfig.clientIdEnv] : undefined),
     options.privateKey ??
       (appConfig.privateKeyEnv ? environment[appConfig.privateKeyEnv] : undefined),
   ];
   try {
-    const repository = options.config.identity.repository;
+    if (options.mode === "approve" && options.intentFilePath !== undefined) {
+      assertApprovalIntentMatches(readApprovalIntentFile(options.intentFilePath), {
+        pullRequestNumber,
+        headSha: options.confirmedHead!,
+        admitExecutor,
+        now: options.now,
+      });
+    }
     const pullRequest = await fetchPullRequestState(
-      repository,
+      options.config.identity.repository,
       pullRequestNumber,
       readOptions,
       options.config.identity,
     );
     if (!HEX_COMMIT_SHA_PATTERN.test(pullRequest.headSha)) {
       throw new Error(`Invalid pull request head SHA: ${pullRequest.headSha}`);
+    }
+    if (options.mode === "invalidate") {
+      return await executeInvalidateWorkflow(
+        options,
+        pullRequestNumber,
+        pullRequest,
+        correlationId,
+        environment,
+        readOptions,
+      );
     }
     const confirmedHead =
       options.mode === "approve"
@@ -450,39 +460,19 @@ export async function runReviewApprovalWorkflow(
       admitExecutor,
       readOptions,
       repositoryRoot,
+      options.hooks,
     );
     if (!evaluation.outcome.eligible) {
       throw new Error(
         `PR #${pullRequestNumber} is ineligible: ${evaluation.outcome.reasons.join("; ")}`,
       );
     }
-    if (options.mode === "verify") {
-      const reviews = await fetchPullRequestReviews(repository, pullRequestNumber, readOptions);
-      const existingApproval = findFreshBotApproval(
-        reviews,
-        appConfig.botLogin,
-        pullRequest.headSha,
-        evaluation.latestBaseChangeAt,
-      );
-      if (!existingApproval) {
-        throw new Error(
-          `Missing fresh approving review from ${appConfig.botLogin} on ${pullRequest.headSha}`,
-        );
-      }
-      return {
-        mode: "verify",
-        pullRequestNumber,
-        headSha: pullRequest.headSha,
-        selectedProvider: evaluation.outcome.selectedProvider,
-        reviewId: existingApproval.id,
-        verifiedExistingApproval: true,
-      };
-    }
-    return await executeApproveWorkflow(
+    return await completeEligibleWorkflow(
       options,
       pullRequestNumber,
       pullRequest,
       evaluation.outcome.selectedProvider,
+      evaluation.latestBaseChangeAt,
       correlationId,
       admitExecutor,
       repositoryRoot,
@@ -490,6 +480,6 @@ export async function runReviewApprovalWorkflow(
       readOptions,
     );
   } catch (error) {
-    throw new Error(toSafeErrorMessage(error, "review-approval workflow failed", readStageSecrets));
+    throw new Error(toSafeErrorMessage(error, "review-approval workflow failed", readSecrets));
   }
 }

@@ -11,7 +11,10 @@ import {
 
 test("pinnedNodeVersion extracts a single valid nodejs line", () => {
   assert.equal(pinnedNodeVersion("nodejs 26.15.1\n"), "26.15.1");
+  assert.equal(pinnedNodeVersion("bun 1.4.5\nnodejs 26.15.1\n"), "26.15.1");
   assert.equal(pinnedNodeVersion("nodejs 26.15.1\nnodejs 26.14.0\n"), undefined);
+  assert.equal(pinnedNodeVersion("nodejs-extra 1.0.0\nnodejs 26.15.1\n"), undefined);
+  assert.equal(pinnedNodeVersion("nodejs 26.15.1\r\n"), undefined);
   assert.equal(pinnedNodeVersion("nodejs v26.15.1\n"), undefined);
   assert.equal(pinnedNodeVersion(""), undefined);
 });

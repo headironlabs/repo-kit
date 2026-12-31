@@ -4,12 +4,17 @@ import path from "node:path";
 import type { ExecutorFreezeConfig, RepoKitConfig, RepositoryIdentityConfig } from "../config.ts";
 import {
   evaluateEligibility,
+  findFreshBotApproval,
   type ApprovalMode,
+  type CheckRunSummary,
   type EligibilityOutcome,
+  type LiveBotApproval,
   type LivePullRequestState,
+  type RequiredCheck,
+  type WorkflowRunSummary,
 } from "./eligibility.ts";
-import { isFrozenExecutorPath } from "./executor-policy.ts";
-import { validateExecutorFreeze } from "./executor-workflow.ts";
+import { isFrozenExecutorPath } from "../executor-freeze/policy.ts";
+import { validateExecutorFreeze } from "../executor-freeze/workflow.ts";
 import {
   asObject,
   fetchBranchPolicy,
@@ -26,11 +31,9 @@ import {
   fetchReviewThreads,
 } from "./github-snapshot.ts";
 import { HEX_COMMIT_SHA_PATTERN } from "./provider-cubic.ts";
+import { evaluateLivePromotionProvenance } from "./promotion-provenance.ts";
 
-export interface LiveBotApproval {
-  readonly id: number;
-  readonly commitId: string;
-}
+export { findFreshBotApproval, type LiveBotApproval };
 
 export type PullRequestStateWithMergeable = LivePullRequestState & {
   readonly mergeable: boolean | null;
@@ -41,6 +44,36 @@ export interface LivePullRequestEvaluation {
   readonly latestBaseChangeAt: string | null;
 }
 
+export interface CustomExecutorVerificationContext {
+  readonly config: Readonly<RepoKitConfig>;
+  readonly pullRequest: LivePullRequestState;
+  readonly policy: ExecutorFreezeConfig;
+  readonly repositoryRoot: string | undefined;
+  readonly requestOptions: GitHubRequestOptions;
+  readonly admitExecutor: boolean;
+}
+
+export interface CustomCiVerificationContext {
+  readonly config: Readonly<RepoKitConfig>;
+  readonly pullRequestNumber: number;
+  readonly pullRequest: LivePullRequestState;
+  readonly requiredChecks: readonly RequiredCheck[];
+  readonly checkRuns: readonly CheckRunSummary[];
+  readonly workflowRuns: readonly WorkflowRunSummary[];
+  readonly latestBaseChangeAt: string | null;
+  readonly requestOptions: GitHubRequestOptions;
+}
+
+export interface EvaluationHooks {
+  readonly customExecutorVerifier?: (
+    context: CustomExecutorVerificationContext,
+  ) => Promise<void> | void;
+  readonly replaceBuiltInExecutorFreeze?: boolean;
+  readonly customCiVerifier?: (
+    context: CustomCiVerificationContext,
+  ) => Promise<readonly string[]> | readonly string[];
+}
+
 interface CompareSnapshot {
   readonly status: string;
   readonly baseCommitSha: string;
@@ -49,9 +82,8 @@ interface CompareSnapshot {
 }
 
 const CORRELATION_IDENTIFIER_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
-const ISO_TIMESTAMP_PATTERN =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 const COMPARE_FILES_LIMIT = 300;
+const WORKFLOW_PROBE_PATH = ".github/workflows/__probe__.yml";
 const ALLOWED_HEAD_COMPARE_STATUSES = new Set(["identical", "ahead", "diverged"]);
 const ALLOWED_BASE_COMPARE_STATUSES = new Set(["identical", "ahead"]);
 const AMBIENT_GIT_VARIABLES = [
@@ -80,72 +112,6 @@ export function validateCorrelationId(correlationId: string): string {
     throw new Error("Correlation identifier must match ^[A-Za-z0-9._-]{1,64}$");
   }
   return correlationId;
-}
-
-function parseStrictIsoTimestamp(value: unknown, label: string): number {
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new Error(`Invalid ${label}: missing or empty timestamp`);
-  }
-  const trimmed = value.trim();
-  const match = ISO_TIMESTAMP_PATTERN.exec(trimmed);
-  if (!match) throw new Error(`Invalid ${label}: malformed ISO timestamp "${trimmed}"`);
-  const [year, month, day, hour, minute, second] = match.slice(1, 7).map(Number);
-  const offsetHours = match[7] ? Number(match[8]) : 0;
-  const offsetMinutes = match[7] ? Number(match[9]) : 0;
-  const utcDate = new Date(Date.UTC(year!, month! - 1, day!, hour!, minute!, second!));
-  if (
-    utcDate.getUTCFullYear() !== year ||
-    utcDate.getUTCMonth() !== month! - 1 ||
-    utcDate.getUTCDate() !== day ||
-    utcDate.getUTCHours() !== hour ||
-    utcDate.getUTCMinutes() !== minute ||
-    utcDate.getUTCSeconds() !== second ||
-    offsetHours > 23 ||
-    offsetMinutes > 59
-  ) {
-    throw new Error(`Invalid ${label}: out-of-range ISO timestamp "${trimmed}"`);
-  }
-  const parsed = Date.parse(trimmed);
-  if (!Number.isFinite(parsed)) throw new Error(`Invalid ${label}: unparseable "${trimmed}"`);
-  return parsed;
-}
-
-export function findFreshBotApproval(
-  reviews: readonly unknown[],
-  botLogin: string,
-  headSha: string,
-  latestBaseChangeAt: string | null = null,
-): LiveBotApproval | null {
-  const targetLogin = botLogin.trim().toLowerCase();
-  const decisiveReviews: Array<{
-    readonly timestamp: number;
-    readonly id: number;
-    readonly state: string;
-    readonly commitId: string;
-  }> = [];
-  for (const rawReview of reviews) {
-    const review = asObject(rawReview);
-    const user = asObject(review?.user);
-    if (!review || !user || user.type !== "Bot") continue;
-    const login = typeof user.login === "string" ? user.login.trim().toLowerCase() : "";
-    const state = typeof review.state === "string" ? review.state.toUpperCase() : "";
-    if (login !== targetLogin || state === "COMMENTED" || state === "PENDING") continue;
-    if (typeof review.id !== "number" || !Number.isSafeInteger(review.id) || review.id <= 0) {
-      throw new Error(`Invalid bot review ID for ${botLogin}: ${String(review.id)}`);
-    }
-    const timestamp = parseStrictIsoTimestamp(review.submitted_at, "bot review submitted_at");
-    const commitId = typeof review.commit_id === "string" ? review.commit_id : "";
-    decisiveReviews.push({ timestamp, id: review.id, state, commitId });
-  }
-  decisiveReviews.sort((left, right) => left.timestamp - right.timestamp || left.id - right.id);
-  const latest = decisiveReviews.at(-1);
-  if (!latest || latest.state !== "APPROVED" || latest.commitId !== headSha) return null;
-  if (latestBaseChangeAt !== null) {
-    if (latest.timestamp <= parseStrictIsoTimestamp(latestBaseChangeAt, "latestBaseChangeAt")) {
-      return null;
-    }
-  }
-  return { id: latest.id, commitId: latest.commitId };
 }
 
 export async function fetchPullRequestState(
@@ -270,8 +236,6 @@ function parseComparePayload(
   return { status: payload.status, baseCommitSha, mergeBaseCommitSha, changedPaths };
 }
 
-const WORKFLOW_PROBE_PATH = ".github/workflows/__probe__.yml";
-
 function runGitReadCommand(repositoryRoot: string, argumentsList: readonly string[]): string {
   const environment: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0" };
   for (const variableName of AMBIENT_GIT_VARIABLES) delete environment[variableName];
@@ -341,9 +305,9 @@ async function fetchCompareSnapshot(
   requestOptions: GitHubRequestOptions,
 ): Promise<CompareSnapshot> {
   const label = `${baseReference}...${headReference}`;
-  const pathSuffix = `${encodeURIComponent(baseReference)}...${encodeURIComponent(headReference)}`;
+  const suffix = `${encodeURIComponent(baseReference)}...${encodeURIComponent(headReference)}`;
   return parseComparePayload(
-    await githubJson(`/repos/${repository}/compare/${pathSuffix}`, requestOptions),
+    await githubJson(`/repos/${repository}/compare/${suffix}`, requestOptions),
     label,
     allowedStatuses,
   );
@@ -356,7 +320,7 @@ async function verifyBaseSkewCompare(
   requestOptions: GitHubRequestOptions,
 ): Promise<void> {
   if (headCompare.mergeBaseCommitSha === headCompare.baseCommitSha) return;
-  const baseCompareLabel = `${headCompare.mergeBaseCommitSha}...${headCompare.baseCommitSha}`;
+  const label = `${headCompare.mergeBaseCommitSha}...${headCompare.baseCommitSha}`;
   const baseCompare = await fetchCompareSnapshot(
     repository,
     headCompare.mergeBaseCommitSha,
@@ -366,17 +330,16 @@ async function verifyBaseSkewCompare(
   );
   if (baseCompare.baseCommitSha !== headCompare.mergeBaseCommitSha) {
     throw new Error(
-      `Base compare commit mismatch for ${baseCompareLabel}: expected base_commit ${headCompare.mergeBaseCommitSha}, received ${baseCompare.baseCommitSha}`,
+      `Base compare commit mismatch for ${label}: expected base_commit ${headCompare.mergeBaseCommitSha}, received ${baseCompare.baseCommitSha}`,
     );
   }
-  const conflictingPaths = baseCompare.changedPaths.filter(
+  const conflicts = baseCompare.changedPaths.filter(
     (filePath) =>
       filePath.toLowerCase() === "package.json" || isFrozenExecutorPath(filePath, policy),
   );
-  if (conflictingPaths.length > 0) {
-    const uniqueConflicts = [...new Set(conflictingPaths)].sort().join(", ");
+  if (conflicts.length > 0) {
     throw new Error(
-      `Stale base skew detected across ${baseCompareLabel}; frozen or package.json path(s) changed: ${uniqueConflicts}`,
+      `Stale base skew detected across ${label}; frozen or package.json path(s) changed: ${[...new Set(conflicts)].sort().join(", ")}`,
     );
   }
 }
@@ -434,44 +397,73 @@ export async function evaluateLivePullRequest(
   admitExecutor: boolean,
   requestOptions: GitHubRequestOptions,
   repositoryRoot?: string,
+  hooks?: EvaluationHooks,
 ): Promise<LivePullRequestEvaluation> {
   const reviewApproval = config.reviewApproval;
-  if (!reviewApproval) {
-    throw new Error("Configuration is missing reviewApproval policy");
-  }
+  if (!reviewApproval) throw new Error("Configuration is missing reviewApproval policy");
   const repository = config.identity.repository;
   const policy = reviewApproval.executorFreeze;
-  if (!admitExecutor && policy.mode === "entrypoint-closure") {
-    await verifyEntrypointClosureAndCompare(
-      config,
-      pullRequest,
-      policy,
-      repositoryRoot,
-      requestOptions,
-    );
+  if (hooks?.replaceBuiltInExecutorFreeze && !hooks.customExecutorVerifier) {
+    throw new Error("replaceBuiltInExecutorFreeze requires customExecutorVerifier");
   }
-  const [branchPolicy, threads, latestBaseChangeAt, checkRuns, workflowRuns, files] =
-    await Promise.all([
-      fetchBranchPolicy(repository, pullRequest.baseRef, requestOptions),
-      fetchReviewThreads(repository, pullRequestNumber, requestOptions),
-      fetchLatestBaseChangeAt(repository, pullRequestNumber, requestOptions),
-      fetchAllCheckRuns(repository, pullRequest.headSha, requestOptions),
-      fetchAllWorkflowRuns(repository, pullRequest.headSha, requestOptions),
-      fetchChangedFilesAndPackageJsonDiff(
-        repository,
-        pullRequestNumber,
-        pullRequest.baseRef,
-        pullRequest.headSha,
+  if (!admitExecutor) {
+    if (!hooks?.replaceBuiltInExecutorFreeze && policy.mode === "entrypoint-closure") {
+      await verifyEntrypointClosureAndCompare(
+        config,
+        pullRequest,
+        policy,
+        repositoryRoot,
         requestOptions,
-      ),
-    ]);
-  const providerEvidence = await fetchProviderEvidence(
+      );
+    }
+    if (hooks?.customExecutorVerifier) {
+      await hooks.customExecutorVerifier({
+        config,
+        pullRequest,
+        policy,
+        repositoryRoot,
+        requestOptions,
+        admitExecutor,
+      });
+    }
+  }
+  const [
+    branchPolicy,
+    threads,
+    latestBaseChangeAt,
+    checkRuns,
+    workflowRuns,
+    files,
+    promotionProvenance,
+  ] = await Promise.all([
+    fetchBranchPolicy(repository, pullRequest.baseRef, requestOptions),
+    fetchReviewThreads(repository, pullRequestNumber, requestOptions),
+    fetchLatestBaseChangeAt(repository, pullRequestNumber, requestOptions),
+    fetchAllCheckRuns(repository, pullRequest.headSha, requestOptions),
+    fetchAllWorkflowRuns(repository, pullRequest.headSha, requestOptions),
+    fetchChangedFilesAndPackageJsonDiff(
+      repository,
+      pullRequestNumber,
+      pullRequest.baseRef,
+      pullRequest.headSha,
+      requestOptions,
+    ),
+    evaluateLivePromotionProvenance(config, pullRequest, requestOptions),
+  ]);
+  const fetchedProviderEvidence = await fetchProviderEvidence(
     repository,
     pullRequestNumber,
     pullRequest.headSha,
     requestOptions,
     checkRuns,
   );
+  const providerEvidence = {
+    ...fetchedProviderEvidence,
+    codex: {
+      ...fetchedProviderEvidence.codex,
+      operatorActorIds: config.identity.operatorActorIds,
+    },
+  };
   const outcome = evaluateEligibility(config, {
     mode,
     confirmedHead,
@@ -491,6 +483,22 @@ export async function evaluateLivePullRequest(
     latestBaseChangeAt,
     unresolvedThreads: threads.unresolvedCount,
     reviewThreads: threads.threads,
+    promotionProvenance,
   });
-  return { outcome, latestBaseChangeAt };
+  if (!hooks?.customCiVerifier) return { outcome, latestBaseChangeAt };
+  const extraReasons = await hooks.customCiVerifier({
+    config,
+    pullRequestNumber,
+    pullRequest,
+    requiredChecks: branchPolicy.requiredChecks,
+    checkRuns,
+    workflowRuns,
+    latestBaseChangeAt,
+    requestOptions,
+  });
+  if (extraReasons.length === 0) return { outcome, latestBaseChangeAt };
+  return {
+    outcome: { ...outcome, eligible: false, reasons: [...outcome.reasons, ...extraReasons] },
+    latestBaseChangeAt,
+  };
 }

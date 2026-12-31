@@ -3,7 +3,11 @@ import { createVerify, generateKeyPairSync } from "node:crypto";
 import { describe, it } from "node:test";
 import type { RepositoryIdentityConfig } from "../config.ts";
 import { appJwt, createAppJwt } from "./app-jwt.ts";
-import { mintInstallationToken } from "./credentials.ts";
+import {
+  mintInstallationToken,
+  readAppInstallation,
+  type InstallationTokenPermissions,
+} from "./credentials.ts";
 
 const { privateKey, publicKey } = generateKeyPairSync("rsa", {
   modulusLength: 2048,
@@ -38,11 +42,12 @@ function createMockFetch(overrides?: {
   tokenBody?: Record<string, unknown>;
   revokeStatus?: number;
 }) {
-  const calls: Array<{ method: string; url: string }> = [];
+  const calls: Array<{ method: string; url: string; body?: unknown }> = [];
   const fetchImplementation: typeof fetch = async (input, init) => {
     const url = typeof input === "string" ? input : input.toString();
     const method = init?.method ?? "GET";
-    calls.push({ method, url });
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    calls.push({ method, url, body });
     if (method === "GET" && url.endsWith("/app")) {
       return createJsonResponse(
         overrides?.appBody ?? {
@@ -240,6 +245,122 @@ describe("mintInstallationToken", () => {
         assert.equal(error.message.includes("ghs_must_not_leak"), false);
         return true;
       },
+    );
+  });
+});
+
+describe("mintInstallationToken permissions and installation metadata", () => {
+  it("supports composable pullRequests and contents scopes and rejects invalid requests", async () => {
+    const dualMock = createMockFetch({
+      tokenBody: {
+        token: "ghs_dual_scope",
+        permissions: { metadata: "read", pull_requests: "write", contents: "write" },
+        repositories: [{ id: 4201 }],
+      },
+    });
+    const dual = await mintInstallationToken(SAMPLE_IDENTITY, {
+      environment: {
+        GATEKEEPER_CLIENT_ID: "Iv23TestClientId",
+        GATEKEEPER_PRIVATE_KEY: privateKey,
+      },
+      fetchImplementation: dualMock.fetchImplementation,
+      permissions: { pullRequests: "write", contents: "write" },
+    });
+    assert.equal(dual.token, "ghs_dual_scope");
+    assert.deepEqual(dualMock.calls[2]?.body, {
+      repository_ids: [4201],
+      permissions: { pull_requests: "write", contents: "write" },
+    });
+
+    const contentsOnlyMock = createMockFetch({
+      tokenBody: {
+        token: "ghs_contents_read",
+        permissions: { metadata: "read", contents: "read" },
+        repositories: [{ id: 4201 }],
+      },
+    });
+    const contentsOnly = await mintInstallationToken(SAMPLE_IDENTITY, {
+      environment: {
+        GATEKEEPER_CLIENT_ID: "Iv23TestClientId",
+        GATEKEEPER_PRIVATE_KEY: privateKey,
+      },
+      fetchImplementation: contentsOnlyMock.fetchImplementation,
+      permissions: { contents: "read" },
+    });
+    assert.equal(contentsOnly.token, "ghs_contents_read");
+    assert.deepEqual(contentsOnlyMock.calls[2]?.body, {
+      repository_ids: [4201],
+      permissions: { contents: "read" },
+    });
+
+    const escalatedMock = createMockFetch({
+      tokenBody: {
+        token: "ghs_escalated",
+        permissions: { metadata: "read", contents: "write" },
+        repositories: [{ id: 4201 }],
+      },
+    });
+    await assert.rejects(
+      mintInstallationToken(SAMPLE_IDENTITY, {
+        environment: {
+          GATEKEEPER_CLIENT_ID: "Iv23TestClientId",
+          GATEKEEPER_PRIVATE_KEY: privateKey,
+        },
+        fetchImplementation: escalatedMock.fetchImplementation,
+        permissions: { contents: "read" },
+      }),
+      /permission scope mismatch/,
+    );
+    assert.equal(escalatedMock.calls.at(-1)?.method, "DELETE");
+
+    const invalidCases: unknown[] = [
+      {},
+      { contents: undefined },
+      { issues: "write" },
+      { contents: "delete" },
+      ["contents"],
+      null,
+    ];
+    for (const invalidPermissions of invalidCases) {
+      let called = false;
+      await assert.rejects(
+        mintInstallationToken(SAMPLE_IDENTITY, {
+          environment: {
+            GATEKEEPER_CLIENT_ID: "Iv23TestClientId",
+            GATEKEEPER_PRIVATE_KEY: privateKey,
+          },
+          fetchImplementation: async () => {
+            called = true;
+            throw new Error("should not call fetch");
+          },
+          permissions: invalidPermissions as InstallationTokenPermissions,
+        }),
+        /permission/,
+      );
+      assert.equal(called, false);
+    }
+  });
+
+  it("readAppInstallation verifies app and installation metadata without minting a token", async () => {
+    const mock = createMockFetch();
+    const verified = await readAppInstallation(SAMPLE_IDENTITY, {
+      environment: {
+        GATEKEEPER_CLIENT_ID: "Iv23TestClientId",
+        GATEKEEPER_PRIVATE_KEY: privateKey,
+      },
+      fetchImplementation: mock.fetchImplementation,
+      now: () => 1_750_000_000_000,
+    });
+    assert.deepEqual(verified, {
+      appId: 777,
+      appSlug: "gatekeeper",
+      installationId: 555,
+      repositoryId: 4201,
+      organizationId: 9901,
+    });
+    assert.deepEqual(
+      mock.calls.map((call) => call.method),
+      ["GET", "GET"],
     );
   });
 });

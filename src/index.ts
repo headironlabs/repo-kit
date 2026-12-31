@@ -10,13 +10,13 @@ export {
   type AppIdentityConfig,
   type BranchAdmissionRule,
   type CiVerificationPolicy,
+  type ExecutorEntrypointRule,
   type ExecutorFreezeConfig,
   type GuardrailAllowlistEntry,
   type GuardrailLimitsConfig,
   type GuardrailNamingConfig,
   type GuardrailOpenApiConfig,
   type GuardrailOpenApiExemptions,
-  type GuardrailRegistryDocConfig,
   type GuardrailRustConfig,
   type GuardrailSqlConfig,
   type GuardrailsConfig,
@@ -25,3 +25,10 @@ export {
   type ReviewApprovalConfig,
   type ReviewProvidersConfig,
 } from "./config.ts";
+export {
+  loadRepoKitConfig,
+  readStaticRepoKitConfig,
+  readStaticRepoKitConfigWithSpans,
+  type LoadedStaticRepoKitConfig,
+  type StaticConfigSourceSpan,
+} from "./config-loader.ts";

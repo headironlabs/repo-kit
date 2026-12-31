@@ -49,7 +49,10 @@ function resolveSafeRelativePath(root: string, relPath: string): string {
 }
 
 export function pinnedNodeVersion(toolVersionsContent: string): string | undefined {
-  const lines = toolVersionsContent.split(/\r?\n/).filter((line) => /^\s*nodejs\b/.test(line));
+  if (toolVersionsContent.includes("\r")) return undefined;
+  const lines = toolVersionsContent
+    .split("\n")
+    .filter((line) => /^\s*nodejs(?:[\s-]|$)/.test(line));
   if (lines.length !== 1) return undefined;
   return lines[0]?.match(/^nodejs (\d+\.\d+\.\d+)$/)?.[1];
 }

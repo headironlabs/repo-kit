@@ -1,5 +1,16 @@
 export * from "./app-jwt.ts";
 export {
+  assertApprovalIntentMatches,
+  parseApprovalIntent,
+  parseStrictIsoTimestamp,
+  readApprovalIntentFile,
+  serializeApprovalIntent,
+  validateApprovalIntentReceipt,
+  writeApprovalIntentFile,
+  type ApprovalIntentExpected,
+  type ApprovalIntentReceipt,
+} from "./approval-intent.ts";
+export {
   parseApprovePullRequestArgs,
   resolveGitHubCliToken,
   runApprovePullRequest,
@@ -24,28 +35,20 @@ export {
   type EligibilityOutcome,
   type LivePullRequestState,
   type RequiredCheck,
+  type RequiredChecksInput,
   type WorkflowRunSummary,
 } from "./eligibility.ts";
-export * from "./executor-policy.ts";
+export { verifyCubicReviewPublication } from "./review-publication.ts";
 export {
-  SOURCE_FILE_PATTERN,
-  TEST_FILE_PATTERN,
-  checkTransitiveClosure,
-  collectFrozenClosureRoots,
-  extractModuleSpecifiers,
-  verifyCanonicalFrozenDirectory,
-  verifyCanonicalFrozenFile,
-  verifyCanonicalRegularFile,
-  verifyCanonicalRoot,
-  type ExtractedModuleSpecifiers,
-} from "./executor-validator.ts";
-export {
-  DANGEROUS_WORKFLOW_ENV_KEYS,
-  checkWorkflowFiles,
-  parseStrictYamlObject,
+  DEFAULT_FORBIDDEN_LIFECYCLE_SCRIPTS,
+  DEFAULT_FROZEN_PACKAGE_JSON_FIELDS,
+  evaluateExecutorChanges,
+  evaluatePackageJsonPolicy,
+  isFrozenExecutorPath,
   validateExecutorFreeze,
-  type WorkflowScanState,
-} from "./executor-workflow.ts";
+  type ExecutorChangeInput,
+  type PackageJsonDiffInput,
+} from "../executor-freeze/index.ts";
 export {
   DEFAULT_GITHUB_API_BASE_URL,
   GitHubHttpError,
@@ -79,6 +82,12 @@ export {
 } from "./github-snapshot.ts";
 export * from "./provider-evidence.ts";
 export {
+  evaluateLivePromotionProvenance,
+  isValidPromotionBranchName,
+  type PromotionBranchRule,
+  type PromotionProvenanceStatus,
+} from "./promotion-provenance.ts";
+export {
   deriveAppDisplayName,
   evaluateLivePullRequest,
   fetchPullRequestReviews,
@@ -86,11 +95,15 @@ export {
   findFreshBotApproval,
   validateCorrelationId,
   verifyEntrypointClosureAndCompare,
+  type CustomCiVerificationContext,
+  type CustomExecutorVerificationContext,
+  type EvaluationHooks,
   type LiveBotApproval,
   type LivePullRequestEvaluation,
   type PullRequestStateWithMergeable,
 } from "./pull-request-evaluator.ts";
 export { redactSecrets, toSafeErrorMessage } from "./secret-redaction.ts";
+export { readStaticRepoKitConfig } from "../config-loader.ts";
 export * from "./thread-policy.ts";
 export {
   pollDispatchedRun,

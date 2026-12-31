@@ -24,12 +24,39 @@ const TEST_FILE_PATTERN =
   /(?:^|\/)(?:tests|__tests__)\/|\.(?:test|spec)\.[^./]+$|_test\.[^./]+$|(?:^|\/)tests\.rs$/;
 const GENERATED_FILE_PATTERN = /\.d\.ts$|\.snap$|(?:^|\/)generated\//i;
 
+export interface LimitCheckResult {
+  readonly violations: GuardrailViolation[];
+  readonly warnings: GuardrailViolation[];
+}
+
 export interface LimitCheckOptions {
   readonly repoRoot?: string;
   readonly writeBaseline?: boolean;
   readonly initBaseline?: boolean;
   readonly selfPath?: string;
   readonly selfLineLimit?: number;
+}
+
+const TEST_SUITE_ROOT_NAMES = new Set(["describe", "suite"]);
+const TEST_SUITE_MODIFIER_NAMES = new Set(["only", "skip", "todo", "concurrent"]);
+
+function isTestSuiteCallExpression(call: ts.CallExpression): boolean {
+  let target: ts.Expression = call.expression;
+  while (ts.isPropertyAccessExpression(target)) {
+    if (!TEST_SUITE_MODIFIER_NAMES.has(target.name.text)) return false;
+    target = target.expression;
+  }
+  return ts.isIdentifier(target) && TEST_SUITE_ROOT_NAMES.has(target.text);
+}
+
+function isTestSuiteContainerCallback(node: CheckedFunctionNode): boolean {
+  return (
+    (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) &&
+    node.parent !== undefined &&
+    ts.isCallExpression(node.parent) &&
+    node.parent.arguments.includes(node) &&
+    isTestSuiteCallExpression(node.parent)
+  );
 }
 
 export function isTestFilePath(relPath: string): boolean {
@@ -170,12 +197,13 @@ function resolveFunctionName(node: CheckedFunctionNode): string | null {
   return resolveAnonymousOwnerName(node);
 }
 
-export function checkFileLineLimits(
+export function evaluateFileLineLimits(
   files: readonly TrackedTextFile[],
   limits: GuardrailLimitsConfig = { mode: "zero-debt" },
   options: LimitCheckOptions = {},
-): GuardrailViolation[] {
+): LimitCheckResult {
   const maxLines = limits.maxFileLines ?? DEFAULT_MAX_FILE_LINES;
+  const warnLines = limits.warnFileLines;
   const includeTests = limits.includeTestsInFileSize ?? true;
   const counts = new Map<string, number>();
 
@@ -204,10 +232,30 @@ export function checkFileLineLimits(
       limitRuleName: "file-size-limit",
       allowedExemptReasons: limits.allowedExemptReasons,
     });
-    return result.violations;
+    const warnings: GuardrailViolation[] = [];
+    if (warnLines !== undefined) {
+      for (const [filePath, lines] of counts) {
+        if (filePath === options.selfPath || lines <= warnLines || lines > maxLines) continue;
+        if (
+          Object.hasOwn(result.config.baseline, filePath) ||
+          Object.hasOwn(result.config.exempt, filePath)
+        ) {
+          continue;
+        }
+        warnings.push({
+          file: filePath,
+          line: warnLines + 1,
+          rule: "file-size-warning",
+          message: `${filePath} has ${lines} lines (soft advisory ${warnLines}, max ${maxLines}).`,
+        });
+      }
+      warnings.sort(compareViolations);
+    }
+    return { violations: result.violations, warnings };
   }
 
   const violations: GuardrailViolation[] = [];
+  const warnings: GuardrailViolation[] = [];
   for (const [filePath, lines] of counts) {
     if (lines > maxLines) {
       violations.push({
@@ -216,15 +264,35 @@ export function checkFileLineLimits(
         rule: "file-size-limit",
         message: `${filePath} has ${lines} lines (max ${maxLines}).`,
       });
+    } else if (warnLines !== undefined && lines > warnLines) {
+      warnings.push({
+        file: filePath,
+        line: warnLines + 1,
+        rule: "file-size-warning",
+        message: `${filePath} has ${lines} lines (soft advisory ${warnLines}, max ${maxLines}).`,
+      });
     }
   }
-  return violations.sort(compareViolations);
+  return {
+    violations: violations.sort(compareViolations),
+    warnings: warnings.sort(compareViolations),
+  };
+}
+
+export function checkFileLineLimits(
+  files: readonly TrackedTextFile[],
+  limits: GuardrailLimitsConfig = { mode: "zero-debt" },
+  options: LimitCheckOptions = {},
+): GuardrailViolation[] {
+  return evaluateFileLineLimits(files, limits, options).violations;
 }
 
 function scanRustFunctions(
   file: TrackedTextFile,
   maxLines: number,
   skipTests: boolean,
+  warnLines: number | undefined,
+  warnings: GuardrailViolation[],
 ): GuardrailViolation[] {
   const stripped = stripRustCommentsAndStrings(file.content);
   const cfgSpans = skipTests ? findInlineCfgTestSpans(stripped) : [];
@@ -270,6 +338,13 @@ function scanRustFunctions(
         rule: "function-length-limit",
         message: `${file.path}:${startLine}-${endLine} (${match[1]}) spans ${span} lines (max ${maxLines}).`,
       });
+    } else if (warnLines !== undefined && span > warnLines) {
+      warnings.push({
+        file: file.path,
+        line: startLine,
+        rule: "function-length-warning",
+        message: `${file.path}:${startLine}-${endLine} (${match[1]}) spans ${span} lines (soft advisory ${warnLines}, max ${maxLines}).`,
+      });
     }
   }
   return violations;
@@ -278,8 +353,12 @@ function scanRustFunctions(
 function scanScriptFunctionsForRatchet(
   file: TrackedTextFile,
   maxLines: number,
+  warnLines: number | undefined,
+  isTestFile: boolean,
   lineCounts: Map<string, number>,
+  lineLocations: Map<string, { readonly file: string; readonly line: number }>,
   anonymousViolations: GuardrailViolation[],
+  anonymousWarnings: GuardrailViolation[],
 ): void {
   const sf = ts.createSourceFile(
     file.path,
@@ -298,56 +377,121 @@ function scanScriptFunctionsForRatchet(
       scope.push(node.name.text);
     }
     const checked = asCheckedFunction(node);
+    const skipContainer = checked !== null && isTestFile && isTestSuiteContainerCallback(checked);
     let pushedFn = false;
-    if (checked && checked.body) {
+    if (checked && checked.body && !skipContainer) {
       // Ratchet mode measures function bodies (not signatures) for baseline parity.
       const startLine = sf.getLineAndCharacterOfPosition(checked.body.getStart(sf)).line;
       const endLine = sf.getLineAndCharacterOfPosition(checked.body.getEnd()).line;
       const lines = endLine - startLine + 1;
       const name = resolveFunctionName(checked);
+      const declLine = sf.getLineAndCharacterOfPosition(checked.getStart(sf)).line + 1;
       if (name !== null) {
         scope.push(name);
         pushedFn = true;
         const baseKey = `${file.path}#${scope.join(".")}`;
         const count = (keyCounts.get(baseKey) ?? 0) + 1;
         keyCounts.set(baseKey, count);
-        lineCounts.set(count === 1 ? baseKey : `${baseKey}#${count}`, lines);
+        const key = count === 1 ? baseKey : `${baseKey}#${count}`;
+        lineCounts.set(key, lines);
+        lineLocations.set(key, { file: file.path, line: declLine });
       } else if (checkedDepth === 0 && lines > maxLines) {
         // Only top-level anonymous functions fail unbaselined; nested ones fall inside their enclosing function span.
-        const line = sf.getLineAndCharacterOfPosition(checked.getStart(sf)).line + 1;
         anonymousViolations.push({
           file: file.path,
-          line,
+          line: declLine,
           rule: "anonymous-function-length",
-          message: `Anonymous function at ${file.path}:${line} spans ${lines} lines (limit ${maxLines}); extract a named function.`,
+          message: `Anonymous function at ${file.path}:${declLine} spans ${lines} lines (limit ${maxLines}); extract a named function.`,
+        });
+      } else if (checkedDepth === 0 && warnLines !== undefined && lines > warnLines) {
+        anonymousWarnings.push({
+          file: file.path,
+          line: declLine,
+          rule: "function-length-warning",
+          message: `Anonymous function at ${file.path}:${declLine} spans ${lines} lines (soft advisory ${warnLines}, max ${maxLines}); consider extracting a named function.`,
         });
       }
       checkedDepth += 1;
     }
     ts.forEachChild(node, visit);
-    if (checked && checked.body) checkedDepth -= 1;
+    if (checked && checked.body && !skipContainer) checkedDepth -= 1;
     if (pushedFn) scope.pop();
     if (pushedClass) scope.pop();
   };
   visit(sf);
 }
 
-export function checkFunctionLineLimits(
+function scanZeroDebtScriptFunctions(
+  file: TrackedTextFile,
+  maxLines: number,
+  warnLines: number | undefined,
+  isTestFile: boolean,
+  violations: GuardrailViolation[],
+  warnings: GuardrailViolation[],
+): void {
+  const sf = ts.createSourceFile(
+    file.path,
+    file.content,
+    ts.ScriptTarget.Latest,
+    true,
+    scriptKindFor(file.path),
+  );
+  const visit = (node: ts.Node): void => {
+    const checked = asCheckedFunction(node);
+    if (checked && !(isTestFile && isTestSuiteContainerCallback(checked))) {
+      const startLine = sf.getLineAndCharacterOfPosition(checked.getStart(sf)).line + 1;
+      const endLine = sf.getLineAndCharacterOfPosition(checked.getEnd()).line + 1;
+      const span = endLine - startLine + 1;
+      if (span > maxLines) {
+        violations.push({
+          file: file.path,
+          line: startLine,
+          rule: "function-length-limit",
+          message: `${file.path}:${startLine}-${endLine} spans ${span} lines (max ${maxLines}).`,
+        });
+      } else if (warnLines !== undefined && span > warnLines) {
+        warnings.push({
+          file: file.path,
+          line: startLine,
+          rule: "function-length-warning",
+          message: `${file.path}:${startLine}-${endLine} spans ${span} lines (soft advisory ${warnLines}, max ${maxLines}).`,
+        });
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+}
+
+export function evaluateFunctionLineLimits(
   files: readonly TrackedTextFile[],
   limits: GuardrailLimitsConfig = { mode: "zero-debt" },
   options: LimitCheckOptions = {},
-): GuardrailViolation[] {
+): LimitCheckResult {
   const maxLines = limits.maxFunctionLines ?? DEFAULT_MAX_FUNCTION_LINES;
+  const warnLines = limits.warnFunctionLines;
   const includeTests = limits.includeTestsInFileSize ?? true;
 
   if (limits.mode === "ratchet" && limits.functionLengthBaselinePath !== undefined) {
     const lineCounts = new Map<string, number>();
+    const lineLocations = new Map<string, { readonly file: string; readonly line: number }>();
     const anonymousViolations: GuardrailViolation[] = [];
+    const anonymousWarnings: GuardrailViolation[] = [];
     for (const file of files) {
       // Ratchet baseline tracks JS/TS functions; Rust uses clippy::too_many_lines via checkClippyThreshold.
       if (!JS_SOURCE_PATTERN.test(file.path) || isGeneratedFilePath(file.path)) continue;
-      if (!includeTests && isTestFilePath(file.path)) continue;
-      scanScriptFunctionsForRatchet(file, maxLines, lineCounts, anonymousViolations);
+      const isTestFile = isTestFilePath(file.path);
+      if (!includeTests && isTestFile) continue;
+      scanScriptFunctionsForRatchet(
+        file,
+        maxLines,
+        warnLines,
+        isTestFile,
+        lineCounts,
+        lineLocations,
+        anonymousViolations,
+        anonymousWarnings,
+      );
     }
     const resolved = resolveBaselinePath(options.repoRoot, limits.functionLengthBaselinePath);
     const ratchet = evaluateRatchet({
@@ -361,44 +505,55 @@ export function checkFunctionLineLimits(
       limitRuleName: "function-length-limit",
       allowedExemptReasons: limits.allowedExemptReasons,
     });
-    return [...anonymousViolations, ...ratchet.violations].sort(compareViolations);
+    const warnings = [...anonymousWarnings];
+    if (warnLines !== undefined) {
+      for (const [key, lines] of lineCounts) {
+        if (lines <= warnLines || lines > maxLines) continue;
+        if (
+          Object.hasOwn(ratchet.config.baseline, key) ||
+          Object.hasOwn(ratchet.config.exempt, key)
+        ) {
+          continue;
+        }
+        const location = lineLocations.get(key) ?? { file: key, line: warnLines + 1 };
+        warnings.push({
+          file: location.file,
+          line: location.line,
+          rule: "function-length-warning",
+          message: `${key} spans ${lines} lines (soft advisory ${warnLines}, max ${maxLines}).`,
+        });
+      }
+    }
+    return {
+      violations: [...anonymousViolations, ...ratchet.violations].sort(compareViolations),
+      warnings: warnings.sort(compareViolations),
+    };
   }
 
   const violations: GuardrailViolation[] = [];
+  const warnings: GuardrailViolation[] = [];
   for (const file of files) {
     if (isGeneratedFilePath(file.path)) continue;
-    if (!includeTests && isTestFilePath(file.path)) continue;
+    const isTestFile = isTestFilePath(file.path);
+    if (!includeTests && isTestFile) continue;
     if (JS_SOURCE_PATTERN.test(file.path)) {
-      const sf = ts.createSourceFile(
-        file.path,
-        file.content,
-        ts.ScriptTarget.Latest,
-        true,
-        scriptKindFor(file.path),
-      );
-      const visit = (node: ts.Node): void => {
-        const checked = asCheckedFunction(node);
-        if (checked) {
-          const startLine = sf.getLineAndCharacterOfPosition(checked.getStart(sf)).line + 1;
-          const endLine = sf.getLineAndCharacterOfPosition(checked.getEnd()).line + 1;
-          const span = endLine - startLine + 1;
-          if (span > maxLines) {
-            violations.push({
-              file: file.path,
-              line: startLine,
-              rule: "function-length-limit",
-              message: `${file.path}:${startLine}-${endLine} spans ${span} lines (max ${maxLines}).`,
-            });
-          }
-        }
-        ts.forEachChild(node, visit);
-      };
-      visit(sf);
+      scanZeroDebtScriptFunctions(file, maxLines, warnLines, isTestFile, violations, warnings);
     } else if (file.path.endsWith(".rs")) {
-      violations.push(...scanRustFunctions(file, maxLines, !includeTests));
+      violations.push(...scanRustFunctions(file, maxLines, !includeTests, warnLines, warnings));
     }
   }
-  return violations.sort(compareViolations);
+  return {
+    violations: violations.sort(compareViolations),
+    warnings: warnings.sort(compareViolations),
+  };
+}
+
+export function checkFunctionLineLimits(
+  files: readonly TrackedTextFile[],
+  limits: GuardrailLimitsConfig = { mode: "zero-debt" },
+  options: LimitCheckOptions = {},
+): GuardrailViolation[] {
+  return evaluateFunctionLineLimits(files, limits, options).violations;
 }
 
 export function checkClippyThreshold(
