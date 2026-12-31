@@ -210,10 +210,9 @@ describe("closed-world default-deny command validation", () => {
 });
 
 describe("dynamic argument rejection before and after option separators", () => {
-  it("rejects dynamic arguments across tools, Node globs, cargo --, rustup --, and package managers", () => {
+  it("rejects dynamic arguments across tools, cargo --, rustup --, and disallowed commands", () => {
     withTempRepository((root) => {
       writeTextFile(root, "tools/check.mjs", "export const ok = true;\n");
-      writeTextFile(root, "tools/unit.test.ts", "export const ok = true;\n");
       writeTextFile(root, "README.md", "# Demo\n");
 
       const zeroMutableConfig = createConfig({
@@ -232,7 +231,6 @@ describe("dynamic argument rejection before and after option separators", () => 
 
       for (const safeCommand of [
         'printf "%s\\n" "$VALUE"',
-        "node --test tools/*.test.ts",
         "cargo clippy -- -D warnings",
         "cargo fmt -- --check",
         'rustup toolchain install --profile minimal --component clippy --component rustfmt -- "$CHANNEL"',
@@ -244,14 +242,10 @@ describe("dynamic argument rejection before and after option separators", () => 
         ['tsc "$ARG"', 'dynamic "tsc" argument'],
         ['cargo "$ARG" test', 'unsupported "cargo" subcommand'],
         ['printf "$ARG" ok', 'dynamic or option "printf" format string'],
-        ['node "$ARG" tools/check.mjs', "Unsupported dynamic Node argument"],
-        ['node --test "$ARG"', "Unsupported dynamic Node argument"],
-        ["node --test $ARG*", "Unsupported dynamic Node argument"],
-        ["node --test tools/*$ARG.test.ts", "Unsupported dynamic Node argument"],
-        ['pnpm "$ARG" run check', "Unsupported dynamic package manager subcommand"],
-        ['npm run check "$ARG"', "Unsupported dynamic package manager argument"],
-        ['pnpm install -- "$ARG"', "Unsupported dynamic package manager argument"],
-        ['npm install -- "$ARG"', "Unsupported dynamic package manager argument"],
+        ['node "$ARG" tools/check.mjs', "unsupported Node invocation"],
+        ['node --test "$ARG"', "unsupported Node invocation"],
+        ['pnpm "$ARG" run check', "non-allowlisted command"],
+        ['npm run check "$ARG"', "non-allowlisted command"],
         ["cargo clippy -- -C link-arg=-Wl", 'unsupported "cargo" flag "-C" after "--"'],
         ["cargo test -- --logfile=out.log", 'unsupported "cargo" flag "--logfile" after "--"'],
         ['cargo test -- "$ARG"', 'dynamic "cargo" argument'],
