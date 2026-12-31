@@ -2,6 +2,7 @@ import { lstatSync, readdirSync, type Stats } from "node:fs";
 import path from "node:path";
 import type { ExecutorFreezeConfig } from "../config.ts";
 import { readRegularFileBytesNoFollow } from "../fs-security.ts";
+import type { WorkflowRunBlock } from "./executor-entrypoints.ts";
 import { isDangerousWorkflowEnvironmentKey } from "./executor-environment.ts";
 import { isPlainRecord, parseStrictYamlObject } from "./executor-yaml.ts";
 import {
@@ -32,6 +33,7 @@ export interface WorkflowScanState {
   readonly canonicalRoot: string;
   readonly config: ExecutorFreezeConfig;
   readonly explicitEntrypoints: Set<string>;
+  readonly runBlocks?: WorkflowRunBlock[];
   readonly activeActions: Set<string>;
   readonly visitedActions: Set<string>;
   readonly activeWorkflows: Set<string>;

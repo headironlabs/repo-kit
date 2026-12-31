@@ -1,11 +1,14 @@
 import { readdirSync, realpathSync } from "node:fs";
 import type { ExecutorFreezeConfig } from "../config.ts";
-import { validateShellCommand } from "./executor-commands.ts";
+import {
+  validateManifestsAndCollectEntrypoints,
+  type WorkflowRunBlock,
+} from "./executor-entrypoints.ts";
 import { checkContainerOptions, DANGEROUS_WORKFLOW_ENV_KEYS } from "./executor-environment.ts";
-import { checkManifestFile } from "./executor-manifest.ts";
 import {
   checkTransitiveClosure,
   collectFrozenClosureRoots,
+  toPosixRelative,
   verifyCanonicalFrozenDirectory,
 } from "./executor-validator.ts";
 import {
@@ -186,15 +189,11 @@ function validateStepList(
         : undefined,
     );
     if (command === null) continue;
-    validateShellCommand(
+    state.runBlocks?.push({
+      label: stepLabel,
+      workingDirectory: stepDirectory,
       command,
-      state.canonicalRoot,
-      stepDirectory,
-      stepLabel,
-      state.config,
-      state.explicitEntrypoints,
-      state.problems,
-    );
+    });
   }
 }
 
@@ -341,6 +340,7 @@ export function checkWorkflowFiles(
   config: ExecutorFreezeConfig,
   explicitEntrypoints: Set<string>,
   problems: string[],
+  runBlocks?: WorkflowRunBlock[],
 ): void {
   const workflowsDirectory = verifyCanonicalFrozenDirectory(
     canonicalRoot,
@@ -350,10 +350,13 @@ export function checkWorkflowFiles(
     problems,
   );
   if (!workflowsDirectory) return;
+  const standalone = runBlocks === undefined;
+  const collectedRunBlocks = runBlocks ?? [];
   const state: WorkflowScanState = {
     canonicalRoot,
     config,
     explicitEntrypoints,
+    runBlocks: collectedRunBlocks,
     activeActions: new Set<string>(),
     visitedActions: new Set<string>(),
     activeWorkflows: new Set<string>(),
@@ -372,6 +375,16 @@ export function checkWorkflowFiles(
   for (const workflowPath of [...discoveredWorkflowPaths].sort(compareDeterministicNames)) {
     inspectWorkflowFile(state, workflowPath);
   }
+  if (!standalone || collectedRunBlocks.length === 0) return;
+  const entrypoints = validateManifestsAndCollectEntrypoints(
+    canonicalRoot,
+    config,
+    collectedRunBlocks,
+    problems,
+  );
+  for (const filePath of entrypoints.frozenEntrypointFiles) {
+    explicitEntrypoints.add(toPosixRelative(canonicalRoot, filePath));
+  }
 }
 
 export function validateExecutorFreeze(
@@ -386,30 +399,19 @@ export function validateExecutorFreeze(
   }
   const problems: string[] = [];
   const explicitEntrypoints = new Set<string>();
-  const manifestOptions = { validateCommand: validateShellCommand };
-  checkManifestFile(
+  const runBlocks: WorkflowRunBlock[] = [];
+  checkWorkflowFiles(canonicalRoot, config, explicitEntrypoints, problems, runBlocks);
+  const entrypoints = validateManifestsAndCollectEntrypoints(
     canonicalRoot,
-    "package.json",
     config,
-    true,
-    explicitEntrypoints,
+    runBlocks,
     problems,
-    manifestOptions,
   );
-  for (const manifestPath of config.frozenWorkspaceManifests ?? []) {
-    checkManifestFile(
-      canonicalRoot,
-      manifestPath,
-      config,
-      false,
-      explicitEntrypoints,
-      problems,
-      manifestOptions,
-    );
-  }
-  checkWorkflowFiles(canonicalRoot, config, explicitEntrypoints, problems);
   const closureRoots = collectFrozenClosureRoots(canonicalRoot, config, problems, [
     ...explicitEntrypoints,
+    ...entrypoints.frozenEntrypointFiles.map((filePath) =>
+      toPosixRelative(canonicalRoot, filePath),
+    ),
   ]);
   checkTransitiveClosure(canonicalRoot, config, closureRoots, problems);
   return problems;

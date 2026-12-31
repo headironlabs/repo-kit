@@ -205,7 +205,7 @@ describe("GitHub Actions expression folding", () => {
           okProblems,
           options,
         ),
-        `echo $'it\\'s' "./.github/actions/verify/step.ts" "./.github/actions/verify/data" "$GITHUB_ACTION_PATH_EXTRA" "$__GHA_EXPR__"`,
+        `echo $'it\\'s' "//__REPO_KIT_ROOT__/.github/actions/verify/step.ts" "//__REPO_KIT_ROOT__/.github/actions/verify/data" "$GITHUB_ACTION_PATH_EXTRA" "$__GHA_EXPR__"`,
       );
       assert.deepEqual(okProblems, []);
 
@@ -230,7 +230,7 @@ describe("GitHub Actions expression folding", () => {
     });
   });
 
-  it("rejects cd/pushd before github.action_path and unclosed expressions", () => {
+  it("anchors action_path at repo root and rejects reserved prefix injection or unclosed expressions", () => {
     withTemporaryRepository((root) => {
       const actionDirectory = path.join(root, ".github/actions/verify");
       mkdirSync(actionDirectory, { recursive: true });
@@ -241,26 +241,38 @@ describe("GitHub Actions expression folding", () => {
         prefixDotSlash: true,
       };
       for (const command of [
-        'cd tools && node "${{ github.action_path }}/step.ts"',
-        'pushd tools && node "$GITHUB_ACTION_PATH/step.ts"',
-        'builtin cd tools; node "${{ github.action_path }}/step.ts"',
+        'echo ${HOME}/source && node "${{ github.action_path }}/step.ts"',
+        'echo src/{a,b}/source && node "${{ github.action_path }}/step.ts"',
+        'case "$MODE" in source) echo source ;; esac; node "${{ github.action_path }}/step.ts"',
+        'exec -a source node "${{ github.action_path }}/step.ts"',
+        "# $'\\x41'\nnode \"${{ github.action_path }}/step.ts\"",
+        'node "${{ github.action_path }}/step.ts" && cd tools',
+        'cd "${{ github.action_path }}" && node step.ts',
       ]) {
         const problems: string[] = [];
-        assert.equal(foldGitHubExpressions(command, "Step", problems, options), null, command);
-        expectProblems(problems, ["after changing directory"]);
+        assert.equal(
+          foldGitHubExpressions(command, "Step", problems, options),
+          command.replaceAll(
+            "${{ github.action_path }}",
+            "//__REPO_KIT_ROOT__/.github/actions/verify",
+          ),
+          command,
+        );
+        assert.deepEqual(problems, []);
       }
 
-      const trailingCdProblems: string[] = [];
-      assert.equal(
-        foldGitHubExpressions(
-          'node "${{ github.action_path }}/step.ts" && cd tools',
-          "Step",
-          trailingCdProblems,
-          options,
-        ),
-        'node "./.github/actions/verify/step.ts" && cd tools',
-      );
-      assert.deepEqual(trailingCdProblems, []);
+      for (const injected of [
+        'node "//__REPO_KIT_ROOT__/.github/actions/verify/step.ts"',
+        'node "//__repo_kit_root__/scripts/check.ts"',
+      ]) {
+        const injectionProblems: string[] = [];
+        assert.equal(
+          foldGitHubExpressions(injected, "Step", injectionProblems, options),
+          null,
+          injected,
+        );
+        expectProblems(injectionProblems, ["reserved action-path prefix"]);
+      }
 
       const unclosedProblems: string[] = [];
       assert.equal(foldGitHubExpressions('echo "${{ inputs.x"', "Step", unclosedProblems), null);

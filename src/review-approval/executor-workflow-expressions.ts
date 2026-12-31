@@ -1,11 +1,5 @@
 import path from "node:path";
-import { unwrapCommandSegment } from "./executor-shell-unwrap.ts";
-import { tokenizeShellEvents } from "./executor-shell.ts";
-import {
-  isInsideCanonicalRoot,
-  toPosixRelative,
-  verifyCanonicalFrozenDirectory,
-} from "./executor-validator.ts";
+import { isInsideCanonicalRoot, verifyCanonicalFrozenDirectory } from "./executor-validator.ts";
 
 export interface LocalActionContext {
   readonly actionRelative: string;
@@ -21,6 +15,9 @@ export interface ExpressionFoldActionOptions {
 
 type QuoteMode = "none" | "single" | "ansiSingle" | "double";
 
+export const REPO_ROOT_ACTION_PREFIX = "//__REPO_KIT_ROOT__/";
+
+const REPO_ROOT_ACTION_MARKER = "//__REPO_KIT_ROOT__";
 const ACTION_PATH_EXPRESSION_PATTERN =
   /^github\s*(?:\.\s*action_path|\[\s*['"]action_path['"]\s*])$/i;
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
@@ -30,8 +27,6 @@ const BARE_ACTION_PATH_VAR = "$GITHUB_ACTION_PATH";
 const BRACED_ACTION_PATH_PREFIX = "${GITHUB_ACTION_PATH";
 const IMMUTABLE_COMMIT_SHA_PATTERN = /@[0-9a-f]{40}$/;
 const IMMUTABLE_IMAGE_DIGEST_PATTERN = /@sha256:[0-9a-f]{64}$/;
-const DIRECTORY_CHANGE_COMMANDS = new Set(["cd", "pushd", "popd", "source", "."]);
-const INLINE_DIR_CHANGE_PATTERN = /(?:^|[\s;&|(`])(?:cd|pushd|popd|source|\.)(?:\s|$)/;
 const WORKFLOW_DIRECTORY_PREFIX = ".github/workflows/";
 
 const failNull = (problems: string[], message: string): null => (problems.push(message), null);
@@ -94,26 +89,13 @@ export function validateUsesValue(
 }
 
 function computeSubstitutedActionPath(
-  canonicalRoot: string,
-  baseDirectory: string,
   actionContext: LocalActionContext,
   prefixDotSlash: boolean,
 ): string | null {
-  const baseRelative = toPosixRelative(canonicalRoot, baseDirectory);
-  const rawRelative = baseRelative
-    ? path.posix.relative(baseRelative, actionContext.actionRelative)
-    : actionContext.actionRelative;
-  const normalized = rawRelative || ".";
+  const normalized = actionContext.actionRelative;
   if (!SAFE_SUBSTITUTED_PATH_PATTERN.test(normalized)) return null;
-  if (
-    !prefixDotSlash ||
-    normalized === "." ||
-    normalized.startsWith("./") ||
-    normalized.startsWith("../")
-  ) {
-    return normalized;
-  }
-  return `./${normalized}`;
+  if (!prefixDotSlash) return normalized;
+  return `${REPO_ROOT_ACTION_PREFIX}${normalized}`;
 }
 
 export function findBalancedExpressionEnd(source: string, startIndex: number): number {
@@ -161,39 +143,6 @@ function parseActionPathVariable(
   return { matched: false };
 }
 
-function hasDirectoryChangeBeforeActionPath(
-  markedText: string,
-  marker: string,
-  label: string,
-  problems: string[],
-): boolean {
-  let sawDirectoryChange = false;
-  for (const event of tokenizeShellEvents(markedText)) {
-    if (event.kind === "syntaxError") {
-      problems.push(`${label} shell syntax error near action path: ${event.message}`);
-      return true;
-    }
-    if (event.kind !== "segment") continue;
-    const unwrapped = unwrapCommandSegment(event.tokens);
-    const hasMarker = event.tokens.some((token) => token.value.includes(marker));
-    const hasInlineDirectoryChange = event.tokens.some(
-      (token) =>
-        token.hadDynamicExpansion &&
-        token.value.includes(marker) &&
-        INLINE_DIR_CHANGE_PATTERN.test(token.value),
-    );
-    if (hasMarker && (sawDirectoryChange || hasInlineDirectoryChange)) {
-      problems.push(`${label} must not reference github.action_path after changing directory`);
-      return true;
-    }
-    const commandName = unwrapped.tokens[0]?.value;
-    if (commandName !== undefined && DIRECTORY_CHANGE_COMMANDS.has(commandName)) {
-      sawDirectoryChange = true;
-    }
-  }
-  return false;
-}
-
 function advanceQuoteState(
   rawText: string,
   index: number,
@@ -229,11 +178,12 @@ export function foldGitHubExpressions(
   problems: string[],
   actionOptions?: ExpressionFoldActionOptions,
 ): string | null {
+  if (rawText.toUpperCase().includes(REPO_ROOT_ACTION_MARKER)) {
+    return failNull(problems, `${label} must not contain reserved action-path prefix`);
+  }
   let actionReplacement: string | null = null;
   if (actionOptions) {
     actionReplacement = computeSubstitutedActionPath(
-      actionOptions.canonicalRoot,
-      actionOptions.stepDirectory,
       actionOptions.actionContext,
       actionOptions.prefixDotSlash,
     );
@@ -241,11 +191,7 @@ export function foldGitHubExpressions(
       return failNull(problems, `${label} local action path contains unsupported shell characters`);
     }
   }
-  let marker = "__GHA_ACTION_PATH_MARKER__";
-  while (rawText.includes(marker)) marker += "_X";
   let output = "";
-  let markedOutput = "";
-  let usedActionPath = false;
   const quoteState: { quoteMode: QuoteMode; escaped: boolean; inComment: boolean } = {
     quoteMode: "none",
     escaped: false,
@@ -263,8 +209,6 @@ export function foldGitHubExpressions(
         quoteState.quoteMode === "single" || quoteState.quoteMode === "ansiSingle";
       if (actionReplacement !== null && ACTION_PATH_EXPRESSION_PATTERN.test(innerExpression)) {
         output += actionReplacement;
-        markedOutput += marker;
-        usedActionPath = true;
       } else if (inSingleQuote && !quoteState.inComment) {
         return failNull(
           problems,
@@ -272,7 +216,6 @@ export function foldGitHubExpressions(
         );
       } else {
         output += "$__GHA_EXPR__";
-        markedOutput += "$__GHA_EXPR__";
       }
       index = endIndex + 1;
       quoteState.escaped = false;
@@ -289,8 +232,6 @@ export function foldGitHubExpressions(
       if (parsedVariable === null) return null;
       if (parsedVariable.matched) {
         output += actionReplacement;
-        markedOutput += marker;
-        usedActionPath = true;
         index = parsedVariable.nextIndex;
         continue;
       }
@@ -302,21 +243,12 @@ export function foldGitHubExpressions(
       rawText.startsWith("$'", index)
     ) {
       output += "$'";
-      markedOutput += "$'";
       quoteState.quoteMode = "ansiSingle";
       index += 1;
       continue;
     }
     output += character;
-    markedOutput += character;
     advanceQuoteState(rawText, index, quoteState);
-  }
-  if (
-    usedActionPath &&
-    actionOptions?.prefixDotSlash &&
-    hasDirectoryChangeBeforeActionPath(markedOutput, marker, label, problems)
-  ) {
-    return null;
   }
   return output;
 }

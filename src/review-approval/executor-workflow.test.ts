@@ -5,6 +5,10 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import type { ExecutorFreezeConfig } from "../config.ts";
 import {
+  validateManifestsAndCollectEntrypoints,
+  type WorkflowRunBlock,
+} from "./executor-entrypoints.ts";
+import {
   checkWorkflowFiles,
   DANGEROUS_WORKFLOW_ENV_KEYS,
   parseStrictYamlObject,
@@ -279,12 +283,26 @@ jobs:
       );
       writeTextFile(root, ".github/actions/valid-node/main.js", "export const ok = true;\n");
 
+      writeTextFile(
+        root,
+        "package.json",
+        JSON.stringify({
+          packageManager: "pnpm@12.25.1",
+          engines: { node: ">=26 <27" },
+          scripts: { "check:preflight": "echo ok" },
+        }),
+      );
       const explicitEntrypoints = new Set<string>();
+      const runBlocks: WorkflowRunBlock[] = [];
       const problems: string[] = [];
-      checkWorkflowFiles(root, createConfiguration(), explicitEntrypoints, problems);
+      const config = createConfiguration();
+      checkWorkflowFiles(root, config, explicitEntrypoints, problems, runBlocks);
       expectProblems(problems, ["composite run step must specify an explicit shell"]);
-      assert.ok(explicitEntrypoints.has(".github/actions/valid-composite/step.ts"));
       assert.ok(explicitEntrypoints.has(".github/actions/valid-node/main.js"));
+      const entrypoints = validateManifestsAndCollectEntrypoints(root, config, runBlocks, problems);
+      assert.ok(
+        entrypoints.classifiedEntrypoints.includes(".github/actions/valid-composite/step.ts"),
+      );
     });
   });
 });
