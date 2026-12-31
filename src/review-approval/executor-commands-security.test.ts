@@ -103,13 +103,27 @@ describe("closed-world default-deny command validation", () => {
       writeTextFile(root, "tsconfig.json", "{}\n");
       writeTextFile(root, "src/custom-config.json", "{}\n");
 
+      const zeroMutableConfig = createConfig({
+        allowedSubdirectoryRoots: [],
+        allowedRootFiles: ["tsconfig.json"],
+      });
       assert.deepEqual(runCommand(root, "set -euo pipefail"), []);
       assert.deepEqual(runCommand(root, "printf '%s\\n' ok"), []);
       assert.deepEqual(runCommand(root, "printf -- '-v\\n'"), []);
       assert.deepEqual(runCommand(root, "tsc -p tsconfig.json --noEmit"), []);
-      assert.deepEqual(runCommand(root, "prettier --check README.md"), []);
-      assert.deepEqual(runCommand(root, "prettier -c README.md"), []);
-      assert.deepEqual(runCommand(root, "markdownlint-cli2 README.md"), []);
+      assert.deepEqual(runCommand(root, "prettier --check README.md", zeroMutableConfig), []);
+      assert.deepEqual(runCommand(root, "prettier -c README.md", zeroMutableConfig), []);
+      assert.deepEqual(runCommand(root, "markdownlint-cli2 README.md", zeroMutableConfig), []);
+      assert.ok(
+        runCommand(root, "prettier --check README.md").some((item) =>
+          item.includes("mutable code directories"),
+        ),
+      );
+      assert.ok(
+        runCommand(root, "markdownlint-cli2 README.md").some((item) =>
+          item.includes("mutable code directories"),
+        ),
+      );
       assert.deepEqual(runCommand(root, "cargo test --workspace --locked"), []);
       assert.deepEqual(runCommand(root, "rustc --version"), []);
       assert.deepEqual(runCommand(root, "rustfmt --version"), []);
@@ -202,8 +216,21 @@ describe("dynamic argument rejection before and after option separators", () => 
       writeTextFile(root, "tools/unit.test.ts", "export const ok = true;\n");
       writeTextFile(root, "README.md", "# Demo\n");
 
+      const zeroMutableConfig = createConfig({
+        allowedSubdirectoryRoots: [],
+        allowedRootFiles: ["tsconfig.json"],
+      });
+      assert.deepEqual(
+        runCommand(root, 'prettier --no-config --check -- "$FILE"', zeroMutableConfig),
+        [],
+      );
+      assert.ok(
+        runCommand(root, 'prettier "$ARG" README.md', zeroMutableConfig).some((item) =>
+          item.includes('dynamic "prettier" argument'),
+        ),
+      );
+
       for (const safeCommand of [
-        'prettier --no-config --check -- "$FILE"',
         'printf "%s\\n" "$VALUE"',
         "node --test tools/*.test.ts",
         "cargo clippy -- -D warnings",
@@ -214,7 +241,6 @@ describe("dynamic argument rejection before and after option separators", () => 
       }
 
       for (const [unsafeCommand, expectedFragment] of [
-        ['prettier "$ARG" README.md', 'dynamic "prettier" argument'],
         ['tsc "$ARG"', 'dynamic "tsc" argument'],
         ['cargo "$ARG" test', 'unsupported "cargo" subcommand'],
         ['printf "$ARG" ok', 'dynamic or option "printf" format string'],
