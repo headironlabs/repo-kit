@@ -86,6 +86,70 @@ test("defineRepoKitConfig validates, populates defaults, and deeply freezes a va
   });
   assert.equal(defaulted.guardrails.limits.maxFileLines, 500);
   assert.equal(defaulted.guardrails.limits.maxFunctionLines, 150);
+  assert.equal(defaulted.guardrails.limits.warnFileLines, undefined);
+  assert.equal(defaulted.guardrails.limits.warnFunctionLines, undefined);
+
+  const withSoftLimits = defineRepoKitConfig({
+    ...raw,
+    guardrails: {
+      ...raw.guardrails,
+      limits: { mode: "zero-debt", warnFileLines: 499, warnFunctionLines: 149 },
+    },
+  });
+  assert.equal(withSoftLimits.guardrails.limits.warnFileLines, 499);
+  assert.equal(withSoftLimits.guardrails.limits.warnFunctionLines, 149);
+});
+
+test("defineRepoKitConfig validates warnFileLines and warnFunctionLines", () => {
+  const cfg = baseConfig();
+  for (const invalid of [0, -5, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 500, 501]) {
+    assert.throws(
+      () =>
+        defineRepoKitConfig({
+          ...cfg,
+          guardrails: {
+            ...cfg.guardrails,
+            limits: { mode: "zero-debt", warnFileLines: invalid },
+          },
+        }),
+      /warnFileLines/,
+    );
+  }
+  for (const invalid of [0, -1, 2.2, Number.NaN, Number.POSITIVE_INFINITY, 150, 151]) {
+    assert.throws(
+      () =>
+        defineRepoKitConfig({
+          ...cfg,
+          guardrails: {
+            ...cfg.guardrails,
+            limits: { mode: "zero-debt", warnFunctionLines: invalid },
+          },
+        }),
+      /warnFunctionLines/,
+    );
+  }
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        guardrails: {
+          ...cfg.guardrails,
+          limits: { mode: "zero-debt", maxFileLines: 800, warnFileLines: 800 },
+        },
+      }),
+    /strictly less than maxFileLines \(800\)/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        guardrails: {
+          ...cfg.guardrails,
+          limits: { mode: "zero-debt", maxFunctionLines: 220, warnFunctionLines: 220 },
+        },
+      }),
+    /strictly less than maxFunctionLines \(220\)/,
+  );
 });
 
 test("defineRepoKitConfig rejects invalid repository, actor, and cross-product limit configs", () => {
@@ -296,10 +360,8 @@ test("defineRepoKitConfig validates reviewApproval branch, CI verification, and 
         reviewApproval: {
           ...cfg.reviewApproval!,
           ciVerification: { kind: "unknown" } as unknown as {
-            kind: "native-receipt";
-            unifiedWorkflow: string;
-            jobNamePrefix: string;
-            receiptMarker: string;
+            kind: "ruleset-workflow";
+            trustedWorkflows: ReadonlyArray<{ path: string }>;
           },
         },
       }),
@@ -476,4 +538,106 @@ test("defineRepoKitConfig enforces strict normalization, cross-products, and clo
       }),
     /invalid package name/,
   );
+});
+
+test("defineRepoKitConfig validates executorFreeze.entrypointSeeds paths and duplicates", () => {
+  const cfg = baseConfig();
+  const valid = defineRepoKitConfig({
+    ...cfg,
+    reviewApproval: {
+      ...cfg.reviewApproval!,
+      executorFreeze: {
+        ...cfg.reviewApproval!.executorFreeze,
+        entrypointSeeds: ["scripts/entry.ts", "tools/check.mjs"],
+      },
+    },
+  });
+  assert.deepEqual(valid.reviewApproval?.executorFreeze.entrypointSeeds, [
+    "scripts/entry.ts",
+    "tools/check.mjs",
+  ]);
+  assert.equal(Object.isFrozen(valid.reviewApproval?.executorFreeze.entrypointSeeds), true);
+
+  for (const invalidSeeds of [
+    [""],
+    [" "],
+    ["/abs/entry.ts"],
+    ["../outside.ts"],
+    ["tools/../entry.ts"],
+    ["tools\\entry.ts"],
+    ["tools/entry.ts\n"],
+    ["tools/entry.ts", "tools/entry.ts"],
+    ["tools/Entry.ts", "tools/entry.ts"],
+  ]) {
+    assert.throws(
+      () =>
+        defineRepoKitConfig({
+          ...cfg,
+          reviewApproval: {
+            ...cfg.reviewApproval!,
+            executorFreeze: {
+              ...cfg.reviewApproval!.executorFreeze,
+              entrypointSeeds: invalidSeeds,
+            },
+          },
+        }),
+      /entrypointSeeds/,
+      `expected rejection for entrypointSeeds: ${JSON.stringify(invalidSeeds)}`,
+    );
+  }
+
+  for (const [label, freezeOverrides] of [
+    [
+      "entrypointSeeds overlap",
+      {
+        entrypointSeeds: ["tools/check.ts"],
+        entrypointPolicy: {
+          "tools/check.ts": { kind: "reviewed-check" as const, reason: "Reviewed check" },
+        },
+      },
+    ],
+    [
+      "entrypointSeeds case-folded overlap",
+      {
+        entrypointSeeds: ["Tools/Check.ts"],
+        entrypointPolicy: {
+          "tools/check.ts": { kind: "reviewed-check" as const, reason: "Reviewed check" },
+        },
+      },
+    ],
+    [
+      "exactFiles overlap",
+      {
+        exactFiles: ["pnpm-lock.yaml", "tools/check.ts"],
+        entrypointPolicy: {
+          "tools/check.ts": { kind: "reviewed-check" as const, reason: "Reviewed check" },
+        },
+      },
+    ],
+    [
+      "exactFiles case-folded overlap",
+      {
+        exactFiles: ["pnpm-lock.yaml", "Tools/Check.ts"],
+        entrypointPolicy: {
+          "tools/check.ts": { kind: "reviewed-check" as const, reason: "Reviewed check" },
+        },
+      },
+    ],
+  ] as const) {
+    assert.throws(
+      () =>
+        defineRepoKitConfig({
+          ...cfg,
+          reviewApproval: {
+            ...cfg.reviewApproval!,
+            executorFreeze: {
+              ...cfg.reviewApproval!.executorFreeze,
+              ...freezeOverrides,
+            },
+          },
+        }),
+      /reviewed-check entrypointPolicy/,
+      `expected conflict rejection for ${label}`,
+    );
+  }
 });

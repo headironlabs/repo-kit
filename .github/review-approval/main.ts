@@ -4,7 +4,7 @@ import {
 } from "../../src/review-approval/eligibility.ts";
 import { HEX_COMMIT_SHA_PATTERN } from "../../src/review-approval/provider-cubic.ts";
 import { toSafeErrorMessage } from "../../src/review-approval/secret-redaction.ts";
-import { readStaticRepoKitConfig } from "../../src/review-approval/static-config-loader.ts";
+import { readStaticRepoKitConfig } from "../../src/config-loader.ts";
 import {
   runReviewApprovalWorkflow,
   validateCorrelationId,

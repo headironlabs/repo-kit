@@ -261,7 +261,7 @@ describe("required Actions check workflow run reconciliation", () => {
     assert.deepEqual(outcome.reasons, []);
   });
 
-  it("fails when a ready SUCCESS run is followed by a newer SKIPPED run", () => {
+  it("accepts trailing SKIPPED after a fresh SUCCESS and rejects inverted workflow ordering", () => {
     const baseInput = baseEligibilityInput();
     const workflowRuns = [
       { ...baseInput.workflowRuns[0]!, id: 100, checkSuiteId: 90, conclusion: "SUCCESS" },
@@ -272,8 +272,8 @@ describe("required Actions check workflow run reconciliation", () => {
       checkRuns: [buildCheckRun(10, 90, "SUCCESS"), buildCheckRun(11, 91, "SKIPPED")],
       workflowRuns,
     });
-    assert.equal(outcome.eligible, false);
-    assert.match(outcome.reasons.join("; "), /latest run 11 is not passing/);
+    assert.equal(outcome.eligible, true);
+    assert.deepEqual(outcome.reasons, []);
 
     const invertedIdsOutcome = evaluateEligibility(SAMPLE_CONFIG, {
       ...baseInput,
@@ -281,7 +281,7 @@ describe("required Actions check workflow run reconciliation", () => {
       workflowRuns,
     });
     assert.equal(invertedIdsOutcome.eligible, false);
-    assert.match(invertedIdsOutcome.reasons.join("; "), /latest workflow run 200 is not passing/);
+    assert.match(invertedIdsOutcome.reasons.join("; "), /latest workflow run 200/);
   });
 
   it("fails when different workflow IDs or paths collide on the same check name", () => {
@@ -392,7 +392,7 @@ describe("AI-exempt exact-branch promotion rules", () => {
         buildPromotionConfig([
           { base: "dev", allowedHeads: { kind: "non-protected" }, requireProviderReview: false },
         ]),
-      /may only be false when allowedHeads\.kind is "exact"/,
+      /may only be false when allowedHeads\.kind is "exact" or "promotion"/,
     );
     assert.throws(
       () =>

@@ -11,6 +11,7 @@ export {
   evaluateCodexReviewEvidence,
   evaluateCodexSecurityLane,
   isUneditedComment,
+  matchCodexSuggestionsReviewBody,
   parseCodexReceipt,
   parseCodexReviewState,
   type CodexEvidenceInput,

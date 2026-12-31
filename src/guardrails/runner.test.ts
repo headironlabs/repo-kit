@@ -5,7 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { defineRepoKitConfig } from "../config.ts";
-import { collectTrackedRepositoryFiles, runCoreGuardrails } from "./index.ts";
+import {
+  collectTrackedRepositoryFiles,
+  runCoreGuardrails,
+  runCoreGuardrailsReport,
+} from "./index.ts";
 
 function makeConfig() {
   return defineRepoKitConfig({
@@ -276,12 +280,122 @@ test("runCoreGuardrails enforces NUL/UTF-8 checks and rejects source paths in bi
       ],
     );
 
+    const configWithAssets = defineRepoKitConfig({
+      identity: {
+        repository: "acme/ledger",
+        repositoryId: 1,
+        organizationId: 2,
+        operatorActorIds: [3],
+      },
+      guardrails: {
+        limits: { mode: "zero-debt" },
+        binaryAssetPaths: ["assets/fixture.bin"],
+        naming: { forbiddenRepoTerms: ["secret-word"] },
+        rust: { enforceModuleLayout: true },
+      },
+    });
+    const combinedViolations = runCoreGuardrails({
+      repoRoot: root,
+      config: configWithAssets,
+      binaryAssetPaths: ["assets/non-utf8.bin"],
+    });
+    assert.deepEqual(
+      combinedViolations.map((item) => [item.file, item.rule]),
+      [
+        [".dockerignore", "nul-byte-in-source"],
+        ["README.md", "nul-byte-in-source"],
+        ["bad-encoding.ts", "invalid-utf8-in-source"],
+        ["lib.rs", "nul-byte-in-source"],
+        ["notes.txt", "nul-byte-in-source"],
+        ["payload.dat", "nul-byte-in-source"],
+      ],
+    );
+
     for (const invalid of ["../escape.bin", "lib.rs", ".dockerignore"]) {
       assert.throws(
         () => runCoreGuardrails({ repoRoot: root, config, binaryAssetPaths: [invalid] }),
         /Invalid binaryAssetPaths entry/,
       );
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("runCoreGuardrails applies scanRoots to code checks and excludePaths uniformly", () => {
+  const root = initTempGitRepo("repo-kit-scope-");
+  try {
+    mkdirSync(join(root, "src"), { recursive: true });
+    mkdirSync(join(root, "fixture"), { recursive: true });
+    mkdirSync(join(root, "migrations"), { recursive: true });
+    writeFileSync(join(root, "src/big.ts"), "export const value = 1;\n".repeat(12), "utf8");
+    writeFileSync(join(root, "src/lib.rs"), "pub fn ready() -> bool { true }\n", "utf8");
+    writeFileSync(join(root, "clippy.toml"), "too-many-lines-threshold = 150\n", "utf8");
+    writeFileSync(join(root, "fixture/big.ts"), "export const value = 1;\n".repeat(12), "utf8");
+    writeFileSync(join(root, "fixture/binary.dat"), Buffer.from([0x01, 0x00, 0x02]));
+    writeFileSync(
+      join(root, "migrations/init.sql"),
+      "CREATE TABLE public.items (id integer);\n",
+      "utf8",
+    );
+    execFileSync("git", ["add", "."], { cwd: root });
+
+    const config = defineRepoKitConfig({
+      identity: {
+        repository: "acme/ledger",
+        repositoryId: 1,
+        organizationId: 2,
+        operatorActorIds: [3],
+      },
+      guardrails: {
+        limits: { mode: "zero-debt", maxFileLines: 5 },
+        scanRoots: ["src"],
+        excludePaths: ["fixture"],
+        sql: { allowedSchemas: ["ledger"], runtimeGrantees: [] },
+      },
+    });
+    const violations = runCoreGuardrails({ repoRoot: root, config });
+    assert.deepEqual(
+      violations.map((item) => [item.file, item.rule]),
+      [
+        ["migrations/init.sql", "sql-schema"],
+        ["src/big.ts", "file-size-limit"],
+      ],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("runCoreGuardrailsReport separates soft warnings from blocking violations", () => {
+  const root = initTempGitRepo("repo-kit-soft-warnings-");
+  try {
+    writeFileSync(join(root, "advisory.ts"), "export const value = 1;\n".repeat(7), "utf8");
+    execFileSync("git", ["add", "."], { cwd: root });
+    const config = defineRepoKitConfig({
+      identity: {
+        repository: "acme/ledger",
+        repositoryId: 1,
+        organizationId: 2,
+        operatorActorIds: [3],
+      },
+      guardrails: {
+        limits: {
+          mode: "zero-debt",
+          warnFileLines: 5,
+          maxFileLines: 10,
+          warnFunctionLines: 5,
+          maxFunctionLines: 10,
+        },
+      },
+    });
+    const report = runCoreGuardrailsReport({ repoRoot: root, config });
+    assert.deepEqual(report.violations, []);
+    assert.deepEqual(
+      report.warnings.map((entry) => [entry.file, entry.rule]),
+      [["advisory.ts", "file-size-warning"]],
+    );
+    assert.deepEqual(runCoreGuardrails({ repoRoot: root, config }), []);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

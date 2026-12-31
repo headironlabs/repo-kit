@@ -1,11 +1,23 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { defineRepoKitConfig, loadRepoKitConfig } from "./config-loader.ts";
+import {
+  defineRepoKitConfig,
+  loadRepoKitConfig,
+  readStaticRepoKitConfig,
+} from "./config-loader.ts";
 import { runGuardrailsCli, type CliIo } from "./guardrails/cli.ts";
 
 async function withTempDirectory(
@@ -125,7 +137,7 @@ describe("loadRepoKitConfig", () => {
       );
       await assert.rejects(
         () => loadRepoKitConfig(root, "missing.config.ts"),
-        /plain RepoKitConfig/,
+        /must have a default export/,
       );
       await assert.rejects(
         () => loadRepoKitConfig(root, "primitive.config.ts"),
@@ -134,6 +146,41 @@ describe("loadRepoKitConfig", () => {
       await assert.rejects(
         () => loadRepoKitConfig(root, "incomplete.config.ts"),
         /identity, guardrails/,
+      );
+    }));
+
+  it("supports static const bindings and rejects dynamic code execution and hard links", () =>
+    withTempDirectory("repo-kit-loader-static-", async (root) => {
+      const markerPath = join(root, "executed.marker");
+      const constConfig = [
+        'import { defineRepoKitConfig } from "@headironlabs/repo-kit/config";',
+        'const terms = ["disallowed-term"] as const;',
+        "const config = {",
+        '  identity: { repository: "acme/ledger", repositoryId: 101, organizationId: 202, operatorActorIds: [303] },',
+        '  guardrails: { limits: { mode: "zero-debt" }, naming: { forbiddenRepoTerms: terms } },',
+        "};",
+        "export default defineRepoKitConfig(config);",
+      ].join("\n");
+      writeFileSync(join(root, "const.config.ts"), constConfig, "utf8");
+      const syncLoaded = readStaticRepoKitConfig(root, "const.config.ts");
+      const asyncLoaded = await loadRepoKitConfig(root, "const.config.ts");
+      assert.deepEqual(asyncLoaded, syncLoaded);
+      assert.deepEqual(syncLoaded.guardrails.naming?.forbiddenRepoTerms, ["disallowed-term"]);
+
+      const sideEffect = [
+        'import { writeFileSync } from "node:fs";',
+        `writeFileSync(${JSON.stringify(markerPath)}, "boom");`,
+        "export default {};",
+      ].join("\n");
+      writeFileSync(join(root, "effect.config.ts"), sideEffect, "utf8");
+      await assert.rejects(() => loadRepoKitConfig(root, "effect.config.ts"), /disallowed/i);
+      assert.equal(readFileSync(join(root, "const.config.ts"), "utf8").length > 0, true);
+      assert.throws(() => readFileSync(markerPath));
+
+      linkSync(join(root, "const.config.ts"), join(root, "hardlink.config.ts"));
+      await assert.rejects(
+        () => loadRepoKitConfig(root, "hardlink.config.ts"),
+        /regular unlinked file/i,
       );
     }));
 });
@@ -217,7 +264,7 @@ describe("runGuardrailsCli", () => {
         );
         assert.equal(exitCode, 2);
         assert.equal(captured.stdout.length, 0);
-        assert.match(captured.stderr.join(""), /plain RepoKitConfig/);
+        assert.match(captured.stderr.join(""), /must have a default export/);
         assert.doesNotMatch(captured.stderr.join(""), /\n\s+at /);
       },
       true,
@@ -319,6 +366,66 @@ describe("runGuardrailsCli policy declarations and entrypoint", () => {
         const dirtyConfigCapture = createMemoryIo();
         assert.equal(await runGuardrailsCli(["--workspace-root", root], dirtyConfigCapture.io), 1);
         assert.match(dirtyConfigCapture.stdout.join(""), /repo-kit\.config\.ts/);
+      },
+      true,
+    ));
+
+  it("masks inline forbiddenRepoTerms on exported const config without masking other fields", () =>
+    withTempDirectory(
+      "repo-kit-cli-const-policy-",
+      async (root) => {
+        const cleanConstConfig = [
+          "const config = {",
+          '  identity: { repository: "acme/ledger", repositoryId: 101, organizationId: 202, operatorActorIds: [303], app: { id: 1, slug: "bot", displayName: "clean", botLogin: "bot[bot]" } },',
+          '  guardrails: { limits: { mode: "zero-debt" }, naming: { forbiddenRepoTerms: ["disallowed-term"] } },',
+          "};",
+          "export default config;",
+          "",
+        ].join("\n");
+        writeFileSync(join(root, "repo-kit.config.ts"), cleanConstConfig, "utf8");
+        writeFileSync(join(root, "index.ts"), "export const ok = 1;\n", "utf8");
+        execFileSync("git", ["add", "."], { cwd: root });
+
+        const cleanCapture = createMemoryIo();
+        assert.equal(await runGuardrailsCli(["--workspace-root", root], cleanCapture.io), 0);
+        assert.match(cleanCapture.stdout.join(""), /0 violations/);
+
+        const dirtyConstConfig = cleanConstConfig.replace(
+          'displayName: "clean"',
+          'displayName: "disallowed-term"',
+        );
+        writeFileSync(join(root, "repo-kit.config.ts"), dirtyConstConfig, "utf8");
+        execFileSync("git", ["add", "repo-kit.config.ts"], { cwd: root });
+
+        const dirtyCapture = createMemoryIo();
+        assert.equal(await runGuardrailsCli(["--workspace-root", root], dirtyCapture.io), 1);
+        assert.match(dirtyCapture.stdout.join(""), /repo-kit\.config\.ts/);
+      },
+      true,
+    ));
+
+  it("applies excludePaths to CLI forbiddenRepoTerms scanning", () =>
+    withTempDirectory(
+      "repo-kit-cli-exclude-terms-",
+      async (root) => {
+        mkdirSync(join(root, "fixture"), { recursive: true });
+        writeFileSync(
+          join(root, "repo-kit.config.ts"),
+          validConfigSource(
+            'excludePaths: ["fixture"], naming: { forbiddenRepoTerms: ["disallowed-term"] }',
+          ),
+          "utf8",
+        );
+        writeFileSync(
+          join(root, "fixture/sample.ts"),
+          'export const note = "disallowed-term";\n',
+          "utf8",
+        );
+        execFileSync("git", ["add", "."], { cwd: root });
+
+        const cleanCapture = createMemoryIo();
+        assert.equal(await runGuardrailsCli(["--workspace-root", root], cleanCapture.io), 0);
+        assert.match(cleanCapture.stdout.join(""), /0 violations/);
       },
       true,
     ));

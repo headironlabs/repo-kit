@@ -23,6 +23,8 @@ export interface CubicReviewReportEvidence {
   readonly state: string;
   readonly body: string;
   readonly submittedAt: string | null;
+  readonly effectivePublishedAt?: string | null;
+  readonly tampered?: boolean;
 }
 
 export interface CubicEvidenceInput {
@@ -137,7 +139,9 @@ export function evaluateCubicReviewEvidence(input: CubicEvidenceInput): string[]
   if (checkRun.headSha !== headSha) {
     reasons.push(`Cubic check run SHA (${checkRun.headSha}) does not match HEAD (${headSha})`);
   }
-  if (checkRun.status !== "COMPLETED" || checkRun.conclusion !== "SUCCESS") {
+  const normalizedStatus = checkRun.status.toUpperCase();
+  const normalizedConclusion = checkRun.conclusion?.toUpperCase() ?? null;
+  if (normalizedStatus !== "COMPLETED" || normalizedConclusion !== "SUCCESS") {
     reasons.push(
       `Cubic check run is not passing (status=${checkRun.status}, conclusion=${checkRun.conclusion ?? "null"})`,
     );
@@ -165,8 +169,12 @@ export function evaluateCubicReviewEvidence(input: CubicEvidenceInput): string[]
     if (reviewReport.commitSha !== headSha) {
       reasons.push("Cubic review report commit does not match HEAD");
     }
-    if (reviewReport.state !== "COMMENTED" && reviewReport.state !== "APPROVED") {
+    const normalizedReviewState = reviewReport.state.toUpperCase();
+    if (normalizedReviewState !== "COMMENTED" && normalizedReviewState !== "APPROVED") {
       reasons.push(`Cubic review report state "${reviewReport.state}" is ineligible`);
+    }
+    if (reviewReport.tampered === true) {
+      reasons.push("Cubic review report failed edit-provenance verification");
     }
     if (!isCleanCubicReviewBody(reviewReport.body, headSha)) {
       reasons.push("Cubic review report body is not a clean current-head report");
@@ -182,6 +190,8 @@ export function evaluateCubicReviewEvidence(input: CubicEvidenceInput): string[]
     const submittedMilliseconds = reviewReport.submittedAt
       ? Date.parse(reviewReport.submittedAt)
       : Number.NaN;
+    const effectiveRaw = reviewReport.effectivePublishedAt ?? reviewReport.submittedAt;
+    const effectiveMilliseconds = effectiveRaw ? Date.parse(effectiveRaw) : Number.NaN;
     if (
       !Number.isFinite(submittedMilliseconds) ||
       (Number.isFinite(startedMilliseconds) && submittedMilliseconds < startedMilliseconds) ||
@@ -189,14 +199,22 @@ export function evaluateCubicReviewEvidence(input: CubicEvidenceInput): string[]
     ) {
       reasons.push("Cubic review report submission timestamp is outside check run bounds");
     }
+    if (
+      !Number.isFinite(effectiveMilliseconds) ||
+      (Number.isFinite(submittedMilliseconds) && effectiveMilliseconds < submittedMilliseconds)
+    ) {
+      reasons.push("Cubic review report effective publication timestamp is invalid");
+    }
     if (latestBaseChangeAt !== null) {
       const baseChangeMilliseconds = Date.parse(latestBaseChangeAt);
       if (
         !Number.isFinite(baseChangeMilliseconds) ||
         !Number.isFinite(startedMilliseconds) ||
         !Number.isFinite(submittedMilliseconds) ||
+        !Number.isFinite(effectiveMilliseconds) ||
         startedMilliseconds <= baseChangeMilliseconds ||
-        submittedMilliseconds <= baseChangeMilliseconds
+        submittedMilliseconds <= baseChangeMilliseconds ||
+        effectiveMilliseconds <= baseChangeMilliseconds
       ) {
         reasons.push("Cubic review predates latest pull request base-branch change");
       }

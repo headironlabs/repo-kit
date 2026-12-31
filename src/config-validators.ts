@@ -1,9 +1,35 @@
-import type { ReviewApprovalConfig } from "./config.ts";
+import type { ReviewApprovalConfig } from "./config-types.ts";
 
 const ASCII_CONTROL_PATTERN = /[\x00-\x1f\x7f]/;
 const BARE_PACKAGE_PATTERN = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 const ENV_KEY_PATTERN = /^[A-Z][A-Z0-9_]*$/;
 const DOCS_EXTENSION_PATTERN = /^\.[a-z0-9]+$/i;
+const WORKFLOW_PATH_PATTERN = /^\.github\/workflows\/[^/]+\.ya?ml$/i;
+const SAFE_BRANCH_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
+
+function assertValidBranchName(value: unknown, label: string): asserts value is string {
+  assertCleanString(value, label);
+  assertValid(
+    SAFE_BRANCH_REF_PATTERN.test(value) &&
+      !value.includes("..") &&
+      !value.includes("//") &&
+      !value.endsWith("/") &&
+      !value.endsWith(".") &&
+      !value.endsWith(".lock"),
+    `${label} must be a valid Git branch name: ${value}`,
+  );
+}
+
+function assertValidBranchPrefix(value: unknown, label: string): asserts value is string {
+  assertCleanString(value, label);
+  assertValid(
+    SAFE_BRANCH_REF_PATTERN.test(value) &&
+      !value.includes("..") &&
+      !value.includes("//") &&
+      !value.endsWith(".lock"),
+    `${label} must be a valid Git branch prefix: ${value}`,
+  );
+}
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -91,6 +117,126 @@ function assertSingleSegmentName(value: unknown, label: string, forbidLeadingDot
   );
 }
 
+function validateWorkflowFreezePolicies(freeze: ReviewApprovalConfig["executorFreeze"]): void {
+  if (freeze.privilegedWorkflowSecrets !== undefined) {
+    assertValid(
+      isPlainObject(freeze.privilegedWorkflowSecrets),
+      "executorFreeze.privilegedWorkflowSecrets must be an object",
+    );
+    const seenWorkflowKeys = new Set<string>();
+    for (const [workflowPath, secretNames] of Object.entries(freeze.privilegedWorkflowSecrets)) {
+      assertNormalizedRelativeFilePath(workflowPath, "privilegedWorkflowSecrets key");
+      assertValid(
+        WORKFLOW_PATH_PATTERN.test(workflowPath),
+        `privilegedWorkflowSecrets key must be a workflow file under .github/workflows/: ${workflowPath}`,
+      );
+      const foldedWorkflow = workflowPath.toLowerCase();
+      assertValid(
+        !seenWorkflowKeys.has(foldedWorkflow),
+        `duplicate privilegedWorkflowSecrets workflow key: ${workflowPath}`,
+      );
+      seenWorkflowKeys.add(foldedWorkflow);
+      assertNonEmptyStrings(secretNames, `privilegedWorkflowSecrets[${workflowPath}]`);
+      const seenSecrets = new Set<string>();
+      for (const secretName of secretNames) {
+        assertValid(
+          ENV_KEY_PATTERN.test(secretName),
+          `privilegedWorkflowSecrets[${workflowPath}] must use UPPER_SNAKE_CASE: ${secretName}`,
+        );
+        const normalizedSecret = secretName.toUpperCase();
+        assertValid(
+          normalizedSecret !== "GITHUB_TOKEN",
+          `privilegedWorkflowSecrets[${workflowPath}] must not list standard GITHUB_TOKEN`,
+        );
+        assertValid(
+          !seenSecrets.has(normalizedSecret),
+          `duplicate secret "${secretName}" in privilegedWorkflowSecrets[${workflowPath}]`,
+        );
+        seenSecrets.add(normalizedSecret);
+      }
+    }
+  }
+  if (freeze.nonPullRequestWorkflows !== undefined) {
+    assertOptionalStringArray(
+      freeze.nonPullRequestWorkflows,
+      "executorFreeze.nonPullRequestWorkflows",
+    );
+    const seenWorkflows = new Set<string>();
+    for (const workflowPath of freeze.nonPullRequestWorkflows) {
+      assertNormalizedRelativeFilePath(workflowPath, "executorFreeze.nonPullRequestWorkflows[]");
+      assertValid(
+        WORKFLOW_PATH_PATTERN.test(workflowPath),
+        `executorFreeze.nonPullRequestWorkflows entry must be a workflow file under .github/workflows/: ${workflowPath}`,
+      );
+      const folded = workflowPath.toLowerCase();
+      assertValid(
+        !seenWorkflows.has(folded),
+        `duplicate executorFreeze.nonPullRequestWorkflows entry: ${workflowPath}`,
+      );
+      seenWorkflows.add(folded);
+    }
+  }
+  if (freeze.entrypointPolicy !== undefined) {
+    assertValid(
+      isPlainObject(freeze.entrypointPolicy),
+      "executorFreeze.entrypointPolicy must be an object",
+    );
+    const seenEntries = new Set<string>();
+    for (const [entryPath, rule] of Object.entries(freeze.entrypointPolicy)) {
+      assertNormalizedRelativeFilePath(entryPath, "executorFreeze.entrypointPolicy key");
+      const folded = entryPath.toLowerCase();
+      assertValid(
+        !seenEntries.has(folded),
+        `duplicate executorFreeze.entrypointPolicy entry: ${entryPath}`,
+      );
+      seenEntries.add(folded);
+      assertValid(
+        isPlainObject(rule),
+        `executorFreeze.entrypointPolicy[${entryPath}] must be an object`,
+      );
+      if (rule.kind === "frozen-executor") continue;
+      if (rule.kind === "reviewed-check") {
+        assertCleanString(rule.reason, `executorFreeze.entrypointPolicy[${entryPath}].reason`);
+        continue;
+      }
+      throw new Error(
+        `Invalid RepoKitConfig: unsupported entrypointPolicy kind for ${entryPath}: ${String((rule as { kind?: unknown }).kind)}`,
+      );
+    }
+  }
+  if (freeze.entrypointSeeds !== undefined) {
+    assertOptionalStringArray(freeze.entrypointSeeds, "executorFreeze.entrypointSeeds");
+    const seenSeeds = new Set<string>();
+    for (const seedPath of freeze.entrypointSeeds) {
+      assertNormalizedRelativeFilePath(seedPath, "executorFreeze.entrypointSeeds[]");
+      const folded = seedPath.toLowerCase();
+      assertValid(
+        !seenSeeds.has(folded),
+        `duplicate executorFreeze.entrypointSeeds entry: ${seedPath}`,
+      );
+      seenSeeds.add(folded);
+    }
+  }
+  if (freeze.entrypointPolicy !== undefined) {
+    const reviewedCheckPaths = new Set<string>();
+    for (const [entryPath, rule] of Object.entries(freeze.entrypointPolicy)) {
+      if (rule.kind === "reviewed-check") reviewedCheckPaths.add(entryPath.toLowerCase());
+    }
+    for (const seedPath of freeze.entrypointSeeds ?? []) {
+      assertValid(
+        !reviewedCheckPaths.has(seedPath.toLowerCase()),
+        `executorFreeze.entrypointSeeds entry "${seedPath}" conflicts with reviewed-check entrypointPolicy`,
+      );
+    }
+    for (const exactFile of freeze.exactFiles ?? []) {
+      assertValid(
+        !reviewedCheckPaths.has(exactFile.toLowerCase()),
+        `executorFreeze.exactFiles entry "${exactFile}" conflicts with reviewed-check entrypointPolicy`,
+      );
+    }
+  }
+}
+
 function validateExecutorFreeze(freeze: ReviewApprovalConfig["executorFreeze"]): void {
   assertValid(isPlainObject(freeze), "reviewApproval.executorFreeze must be an object");
   assertValid(
@@ -129,26 +275,22 @@ function validateExecutorFreeze(freeze: ReviewApprovalConfig["executorFreeze"]):
       Array.isArray(freeze.frozenWorkspaceManifests),
       "executorFreeze.frozenWorkspaceManifests must be an array",
     );
+    const seenManifests = new Set<string>();
     for (const manifestPath of freeze.frozenWorkspaceManifests) {
       assertNormalizedRelativeFilePath(manifestPath, "executorFreeze.frozenWorkspaceManifests[]");
+      assertValid(
+        /^[^/].*\/package\.json$/.test(manifestPath),
+        `executorFreeze.frozenWorkspaceManifests entry must be a subdirectory package.json: ${manifestPath}`,
+      );
+      const folded = manifestPath.toLowerCase();
+      assertValid(
+        !seenManifests.has(folded),
+        `duplicate executorFreeze.frozenWorkspaceManifests entry: ${manifestPath}`,
+      );
+      seenManifests.add(folded);
     }
   }
-  if (freeze.privilegedWorkflowSecrets !== undefined) {
-    assertValid(
-      isPlainObject(freeze.privilegedWorkflowSecrets),
-      "executorFreeze.privilegedWorkflowSecrets must be an object",
-    );
-    for (const [workflowPath, secretNames] of Object.entries(freeze.privilegedWorkflowSecrets)) {
-      assertNormalizedRelativeFilePath(workflowPath, "privilegedWorkflowSecrets key");
-      assertNonEmptyStrings(secretNames, `privilegedWorkflowSecrets[${workflowPath}]`);
-      for (const secretName of secretNames) {
-        assertValid(
-          ENV_KEY_PATTERN.test(secretName),
-          `privilegedWorkflowSecrets[${workflowPath}] must use UPPER_SNAKE_CASE: ${secretName}`,
-        );
-      }
-    }
-  }
+  validateWorkflowFreezePolicies(freeze);
   if (freeze.frozenPackageJsonFields !== undefined) {
     assertNonEmptyStrings(freeze.frozenPackageJsonFields, "executorFreeze.frozenPackageJsonFields");
   }
@@ -215,6 +357,7 @@ export function validateReviewApproval(review: ReviewApprovalConfig): void {
     Array.isArray(review.targetBranches) && review.targetBranches.length > 0,
     "reviewApproval.targetBranches must be non-empty",
   );
+  const promotionPrefixesByBase = new Map<string, string[]>();
   for (const rule of review.targetBranches) {
     assertValid(isPlainObject(rule), "reviewApproval.targetBranches[] must be an object");
     assertCleanString(rule.base, "reviewApproval.targetBranches[].base");
@@ -233,6 +376,34 @@ export function validateReviewApproval(review: ReviewApprovalConfig): void {
           "reviewApproval.targetBranches[].allowedHeads.forbiddenPrefixes",
         );
       }
+    } else if (allowedHeads.kind === "promotion") {
+      assertValidBranchPrefix(
+        allowedHeads.prefix,
+        "reviewApproval.targetBranches[].allowedHeads.prefix",
+      );
+      assertValidBranchName(
+        allowedHeads.sourceBranch,
+        "reviewApproval.targetBranches[].allowedHeads.sourceBranch",
+      );
+      assertValid(
+        allowedHeads.sourceBranch !== rule.base,
+        "promotion sourceBranch must differ from base branch",
+      );
+      assertValid(
+        !allowedHeads.sourceBranch.startsWith(allowedHeads.prefix),
+        "promotion sourceBranch must not start with promotion prefix",
+      );
+      const existingPrefixes = promotionPrefixesByBase.get(rule.base) ?? [];
+      const overlappingPrefix = existingPrefixes.find(
+        (existing) =>
+          existing.startsWith(allowedHeads.prefix) || allowedHeads.prefix.startsWith(existing),
+      );
+      assertValid(
+        overlappingPrefix === undefined,
+        `overlapping promotion prefixes for base "${rule.base}": "${overlappingPrefix}" and "${allowedHeads.prefix}"`,
+      );
+      existingPrefixes.push(allowedHeads.prefix);
+      promotionPrefixesByBase.set(rule.base, existingPrefixes);
     } else {
       throw new Error(
         `Invalid RepoKitConfig: unsupported allowedHeads.kind: ${String((allowedHeads as { kind?: unknown }).kind)}`,
@@ -246,9 +417,13 @@ export function validateReviewApproval(review: ReviewApprovalConfig): void {
         "Invalid RepoKitConfig: reviewApproval.targetBranches[].requireProviderReview must be a boolean",
       );
     }
-    if (rule.requireProviderReview === false && allowedHeads.kind !== "exact") {
+    if (
+      rule.requireProviderReview === false &&
+      allowedHeads.kind !== "exact" &&
+      allowedHeads.kind !== "promotion"
+    ) {
       throw new Error(
-        'Invalid RepoKitConfig: reviewApproval.targetBranches[].requireProviderReview may only be false when allowedHeads.kind is "exact"',
+        'Invalid RepoKitConfig: reviewApproval.targetBranches[].requireProviderReview may only be false when allowedHeads.kind is "exact" or "promotion"',
       );
     }
   }
@@ -280,13 +455,6 @@ export function validateReviewApproval(review: ReviewApprovalConfig): void {
         assertPositiveSafeInt(workflow.workflowId, "trustedWorkflows[].workflowId");
       }
     }
-  } else if (review.ciVerification.kind === "native-receipt") {
-    assertNormalizedRelativeFilePath(
-      review.ciVerification.unifiedWorkflow,
-      "ciVerification.unifiedWorkflow",
-    );
-    assertCleanString(review.ciVerification.jobNamePrefix, "ciVerification.jobNamePrefix");
-    assertCleanString(review.ciVerification.receiptMarker, "ciVerification.receiptMarker");
   } else {
     throw new Error(
       `Invalid RepoKitConfig: unsupported ciVerification.kind: ${String((review.ciVerification as { kind?: unknown }).kind)}`,

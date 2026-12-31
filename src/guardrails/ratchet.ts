@@ -11,9 +11,10 @@ import {
 import { dirname } from "node:path";
 import {
   assertExistingAncestorDirectories,
+  assertRegularDirectory,
   ensureRegularDirectoryTree,
-} from "../deps/fs-guards.ts";
-import { assertRegularDirectory, pathEntryExists } from "../deps/install-lock.ts";
+  pathEntryExists,
+} from "../fs-security.ts";
 import { compareViolations, type GuardrailViolation } from "./scanners.ts";
 
 export const DEFAULT_EXEMPT_REASONS = [

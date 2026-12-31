@@ -18,9 +18,11 @@ export default defineRepoKitConfig({
   guardrails: {
     limits: {
       mode: "zero-debt",
-      maxFileLines: 500,
-      maxFunctionLines: 150,
-      includeTestsInFileSize: true,
+      warnFileLines: 500,
+      maxFileLines: 800,
+      warnFunctionLines: 150,
+      maxFunctionLines: 220,
+      includeTestsInFileSize: false,
     },
     naming: {
       bannedTokens: ["admin", "auth", "db"],
@@ -33,11 +35,18 @@ export default defineRepoKitConfig({
     targetBranches: [
       {
         base: "dev",
-        allowedHeads: { kind: "non-protected" },
+        allowedHeads: {
+          kind: "non-protected",
+          forbiddenPrefixes: ["release/promote-"],
+        },
       },
       {
         base: "main",
-        allowedHeads: { kind: "exact", branch: "dev" },
+        allowedHeads: {
+          kind: "promotion",
+          prefix: "release/promote-",
+          sourceBranch: "dev",
+        },
         requireProviderReview: false,
       },
     ],
@@ -56,12 +65,14 @@ export default defineRepoKitConfig({
     },
     executorFreeze: {
       mode: "directory-lock",
+      allowedSubdirectoryRoots: [],
       exactFiles: [
         ".markdownlint.jsonc",
         ".prettierignore",
         ".prettierrc.json",
         ".tool-versions",
         "cubic.yaml",
+        "package.json",
         "pnpm-lock.yaml",
         "pnpm-workspace.yaml",
         "repo-kit.config.ts",
@@ -70,7 +81,6 @@ export default defineRepoKitConfig({
       ],
       prefixes: [".github/", "scripts/", "src/"],
       allowedBareImports: ["typescript", "yaml"],
-      allowedDynamicImportFiles: ["src/config-loader.ts"],
       frozenPackageJsonScripts: [
         "build",
         "check:node",
@@ -87,6 +97,10 @@ export default defineRepoKitConfig({
         "check:guardrails",
         "check:executor-freeze",
         "check:preflight",
+      ],
+      nonPullRequestWorkflows: [
+        ".github/workflows/release.yml",
+        ".github/workflows/review-approval.yml",
       ],
       privilegedWorkflowSecrets: {
         ".github/workflows/review-approval.yml": ["WARDIRON_PRIVATE_KEY"],

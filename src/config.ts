@@ -1,6 +1,14 @@
+import type {
+  GuardrailLimitsConfig,
+  GuardrailsConfig,
+  RepoKitConfig,
+  RepositoryIdentityConfig,
+} from "./config-types.ts";
 import {
   assertCleanString,
   assertNonEmptyStrings,
+  assertNormalizedDirectoryPrefix,
+  assertNormalizedRelativeFilePath,
   assertOptionalStringArray,
   assertPositiveSafeInt,
   assertSafeRelativePath,
@@ -8,154 +16,7 @@ import {
   validateReviewApproval,
 } from "./config-validators.ts";
 
-export interface AppIdentityConfig {
-  readonly id: number;
-  readonly slug: string;
-  readonly displayName?: string;
-  readonly botLogin: string;
-  readonly clientIdEnv?: string;
-  readonly privateKeyEnv?: string;
-}
-
-export interface RepositoryIdentityConfig {
-  readonly repository: `${string}/${string}`;
-  readonly repositoryId: number;
-  readonly organizationId: number;
-  readonly operatorActorIds: readonly number[];
-  readonly app?: AppIdentityConfig;
-}
-
-export interface GuardrailLimitsConfig {
-  readonly mode: "zero-debt" | "ratchet";
-  readonly maxFileLines?: number;
-  readonly maxFunctionLines?: number;
-  readonly includeTestsInFileSize?: boolean;
-  readonly fileSizeBaselinePath?: string;
-  readonly functionLengthBaselinePath?: string;
-  readonly allowedExemptReasons?: readonly string[];
-}
-
-export interface GuardrailAllowlistEntry {
-  readonly pathPrefix: string;
-  readonly identifier: string;
-  readonly reason: string;
-}
-
-export interface GuardrailNamingConfig {
-  readonly bannedTokens?: readonly string[];
-  readonly scopedExtraBannedTokens?: Readonly<Record<string, readonly string[]>>;
-  readonly forbiddenRepoTerms?: readonly string[];
-  readonly allowlist?: readonly GuardrailAllowlistEntry[];
-}
-
-export interface GuardrailRustConfig {
-  readonly enforceModuleLayout: boolean;
-  readonly zeroIoLeafCrates?: readonly string[];
-  readonly crateDependencyAllowlist?: Readonly<Record<string, readonly string[]>>;
-  readonly forbiddenLockPackages?: readonly string[];
-}
-
-export interface GuardrailSqlConfig {
-  readonly allowedSchemas: readonly string[];
-  readonly runtimeGrantees: readonly string[];
-  readonly enforcePluralTableNames?: boolean;
-  readonly forbidBooleanColumnPrefixes?: boolean;
-  readonly enforceLockOrderBy?: boolean;
-}
-
-export interface GuardrailOpenApiExemptions {
-  readonly pathPrefixes?: readonly string[];
-  readonly deprecatedOperationIds?: readonly string[];
-  readonly emptyRequestBodySchemas?: readonly string[];
-}
-
-export interface GuardrailOpenApiConfig {
-  readonly specGlobs: readonly string[];
-  readonly requiredPathPrefixes: readonly string[];
-  readonly allowedLeafExtensions?: readonly string[];
-  readonly extraBannedActionSegments?: readonly string[];
-  readonly sameOriginDownloadPathPatterns?: readonly string[];
-  readonly forbidDeprecated?: boolean;
-  readonly frozenCompatExemptions?: GuardrailOpenApiExemptions;
-}
-
-export interface GuardrailRegistryDocConfig {
-  readonly path: string;
-}
-
-export interface GuardrailsConfig {
-  readonly limits: GuardrailLimitsConfig;
-  readonly naming?: GuardrailNamingConfig;
-  readonly rust?: GuardrailRustConfig;
-  readonly sql?: GuardrailSqlConfig;
-  readonly openapi?: GuardrailOpenApiConfig;
-  readonly registryDoc?: GuardrailRegistryDocConfig;
-}
-
-export interface BranchAdmissionRule {
-  readonly base: string;
-  readonly allowedHeads:
-    | {
-        readonly kind: "non-protected";
-        readonly forbiddenPrefixes?: readonly string[];
-      }
-    | { readonly kind: "exact"; readonly branch: string };
-  readonly requireProviderReview?: boolean;
-}
-
-export interface ReviewProvidersConfig {
-  readonly accepted: readonly ("codex" | "cubic")[];
-  readonly enforceSecurityReviewWhenPresent?: boolean;
-}
-
-export type CiVerificationPolicy =
-  | {
-      readonly kind: "ruleset-workflow";
-      readonly trustedWorkflows: ReadonlyArray<{
-        readonly path: string;
-        readonly workflowId?: number;
-      }>;
-    }
-  | {
-      readonly kind: "native-receipt";
-      readonly unifiedWorkflow: string;
-      readonly jobNamePrefix: string;
-      readonly receiptMarker: string;
-    };
-
-export interface ExecutorFreezeConfig {
-  readonly mode: "directory-lock" | "entrypoint-closure";
-  readonly exactFiles: readonly string[];
-  readonly prefixes: readonly string[];
-  readonly allowedBareImports: readonly string[];
-  readonly frozenPackageJsonScripts: readonly string[];
-  readonly frozenWorkspaceManifests?: readonly string[];
-  readonly privilegedWorkflowSecrets?: Readonly<Record<string, readonly string[]>>;
-  readonly allowedRootFiles?: readonly string[];
-  readonly allowedSubdirectoryRoots?: readonly string[];
-  readonly protectedRootExact?: readonly string[];
-  readonly protectedRootPrefixes?: readonly string[];
-  readonly frozenPackageJsonFields?: readonly string[];
-  readonly forbiddenLifecycleScripts?: readonly string[];
-  readonly allowedDocsExtensions?: readonly string[];
-  readonly allowedDynamicImportFiles?: readonly string[];
-}
-
-export interface ReviewApprovalConfig {
-  readonly workflowFile?: string;
-  readonly controlBranch?: string;
-  readonly environment?: string;
-  readonly targetBranches: readonly BranchAdmissionRule[];
-  readonly reviewProviders: ReviewProvidersConfig;
-  readonly ciVerification: CiVerificationPolicy;
-  readonly executorFreeze: ExecutorFreezeConfig;
-}
-
-export interface RepoKitConfig {
-  readonly identity: RepositoryIdentityConfig;
-  readonly guardrails: GuardrailsConfig;
-  readonly reviewApproval?: ReviewApprovalConfig;
-}
+export type * from "./config-types.ts";
 
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -220,6 +81,20 @@ function validateLimits(limits: GuardrailLimitsConfig): void {
     Number.isInteger(maxFunctionLines) && maxFunctionLines >= 1 && maxFunctionLines <= 1000,
     "guardrails.limits.maxFunctionLines must be an integer between 1 and 1000",
   );
+  if (limits.warnFileLines !== undefined) {
+    assertPositiveSafeInt(limits.warnFileLines, "guardrails.limits.warnFileLines");
+    assertValid(
+      limits.warnFileLines < maxFileLines,
+      `guardrails.limits.warnFileLines must be strictly less than maxFileLines (${maxFileLines})`,
+    );
+  }
+  if (limits.warnFunctionLines !== undefined) {
+    assertPositiveSafeInt(limits.warnFunctionLines, "guardrails.limits.warnFunctionLines");
+    assertValid(
+      limits.warnFunctionLines < maxFunctionLines,
+      `guardrails.limits.warnFunctionLines must be strictly less than maxFunctionLines (${maxFunctionLines})`,
+    );
+  }
   if (limits.mode === "zero-debt") {
     assertValid(
       limits.fileSizeBaselinePath === undefined && limits.functionLengthBaselinePath === undefined,
@@ -252,8 +127,43 @@ function assertSafeOpenApiGlob(pattern: string, label: string): void {
   }
 }
 
+function validateScopePaths(
+  paths: readonly string[] | undefined,
+  label: string,
+  requireNonEmpty: boolean,
+): void {
+  if (paths === undefined) return;
+  if (requireNonEmpty) {
+    assertNonEmptyStrings(paths, label);
+  } else {
+    assertOptionalStringArray(paths, label);
+  }
+  const seen = new Set<string>();
+  for (const entry of paths) {
+    assertNormalizedDirectoryPrefix(entry, `${label}[]`);
+    const normalized = (entry.endsWith("/") ? entry.slice(0, -1) : entry)
+      .normalize("NFC")
+      .toLowerCase();
+    assertValid(!seen.has(normalized), `duplicate ${label} entry: ${entry}`);
+    seen.add(normalized);
+  }
+}
+
 function validateGuardrails(guardrails: GuardrailsConfig): void {
   validateLimits(guardrails.limits);
+  validateScopePaths(guardrails.scanRoots, "guardrails.scanRoots", true);
+  validateScopePaths(guardrails.excludePaths, "guardrails.excludePaths", false);
+  assertOptionalStringArray(guardrails.binaryAssetPaths, "guardrails.binaryAssetPaths");
+  const seenBinaryAssetPaths = new Set<string>();
+  for (const entry of guardrails.binaryAssetPaths ?? []) {
+    assertNormalizedRelativeFilePath(entry, "guardrails.binaryAssetPaths[]");
+    const foldKey = entry.normalize("NFC").toLowerCase();
+    assertValid(
+      !seenBinaryAssetPaths.has(foldKey),
+      `duplicate guardrails.binaryAssetPaths entry: ${entry}`,
+    );
+    seenBinaryAssetPaths.add(foldKey);
+  }
   if (guardrails.naming?.bannedTokens !== undefined) {
     assertNonEmptyStrings(guardrails.naming.bannedTokens, "guardrails.naming.bannedTokens");
   }
@@ -283,7 +193,11 @@ function validateGuardrails(guardrails: GuardrailsConfig): void {
     for (const schema of guardrails.sql.allowedSchemas) {
       assertValid(SCHEMA_NAME_PATTERN.test(schema), `invalid SQL schema name: ${schema}`);
     }
-    assertNonEmptyStrings(guardrails.sql.runtimeGrantees, "guardrails.sql.runtimeGrantees");
+    assertValid(
+      Array.isArray(guardrails.sql.runtimeGrantees),
+      "guardrails.sql.runtimeGrantees must be an array",
+    );
+    assertOptionalStringArray(guardrails.sql.runtimeGrantees, "guardrails.sql.runtimeGrantees");
   }
   if (guardrails.openapi !== undefined) {
     assertNonEmptyStrings(guardrails.openapi.specGlobs, "guardrails.openapi.specGlobs");
@@ -339,9 +253,6 @@ function validateGuardrails(guardrails: GuardrailsConfig): void {
       }
     }
   }
-  if (guardrails.registryDoc !== undefined) {
-    assertSafeRelativePath(guardrails.registryDoc.path, "guardrails.registryDoc.path");
-  }
 }
 
 function deepFreeze<T>(value: T, seen = new WeakSet<object>()): Readonly<T> {
@@ -368,6 +279,20 @@ export function defineRepoKitConfig(input: RepoKitConfig): Readonly<RepoKitConfi
     ...cloned,
     guardrails: {
       ...cloned.guardrails,
+      ...(cloned.guardrails.scanRoots !== undefined
+        ? {
+            scanRoots: cloned.guardrails.scanRoots.map((entry) =>
+              entry.endsWith("/") ? entry.slice(0, -1) : entry,
+            ),
+          }
+        : {}),
+      ...(cloned.guardrails.excludePaths !== undefined
+        ? {
+            excludePaths: cloned.guardrails.excludePaths.map((entry) =>
+              entry.endsWith("/") ? entry.slice(0, -1) : entry,
+            ),
+          }
+        : {}),
       limits: {
         ...cloned.guardrails.limits,
         maxFileLines: cloned.guardrails.limits.maxFileLines ?? 500,

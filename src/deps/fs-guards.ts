@@ -5,8 +5,6 @@ import {
   constants,
   existsSync,
   fstatSync,
-  lstatSync,
-  mkdirSync,
   openSync,
   readdirSync,
   readSync,
@@ -14,41 +12,19 @@ import {
   writeSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { assertRegularDirectory, pathEntryExists } from "./install-lock.ts";
+import {
+  assertExistingAncestorDirectories,
+  assertRegularNonSymlinkFile,
+  ensureRegularDirectoryTree,
+} from "../fs-security.ts";
+
+export {
+  assertExistingAncestorDirectories,
+  assertRegularNonSymlinkFile,
+  ensureRegularDirectoryTree,
+};
 
 const HASH_CHUNK_BYTES = 1024 * 1024;
-
-export function assertRegularNonSymlinkFile(filePath: string): void {
-  const info = lstatSync(filePath);
-  if (info.isSymbolicLink() || !info.isFile()) {
-    throw new Error(`Expected regular non-symlink file: ${filePath}`);
-  }
-}
-
-export function assertExistingAncestorDirectories(dirPath: string, root: string): void {
-  const resolvedRoot = resolve(root);
-  const resolvedDir = resolve(dirPath);
-  if (resolvedDir === resolvedRoot || resolvedDir.startsWith(resolvedRoot + sep)) {
-    const parts = resolvedDir.slice(resolvedRoot.length).split(sep).filter(Boolean);
-    let cursor = resolvedRoot;
-    for (const part of parts) {
-      cursor = join(cursor, part);
-      if (!pathEntryExists(cursor)) break;
-      assertRegularDirectory(cursor);
-    }
-    return;
-  }
-  if (pathEntryExists(resolvedDir)) {
-    assertRegularDirectory(resolvedDir);
-  }
-}
-
-export function ensureRegularDirectoryTree(dirPath: string, root: string): void {
-  assertExistingAncestorDirectories(dirPath, root);
-  mkdirSync(dirPath, { recursive: true });
-  assertExistingAncestorDirectories(dirPath, root);
-  assertRegularDirectory(dirPath);
-}
 
 function resolveExistingPrefix(targetPath: string): string {
   let cursor = resolve(targetPath);

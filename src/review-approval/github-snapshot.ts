@@ -1,19 +1,14 @@
-import type { PackageJsonDiffInput } from "./executor-policy.ts";
+import type { CheckRunSummary, WorkflowRunSummary } from "./ci-verification.ts";
+import type { PackageJsonDiffInput } from "../executor-freeze/policy.ts";
 import * as gh from "./github-client.ts";
+import type { CubicCheckRunEvidence } from "./provider-cubic.ts";
 import {
-  isUneditedComment,
-  parseCodexReceipt,
-  parseCodexReviewState,
-  type CodexReceiptEvidence,
-} from "./provider-codex.ts";
-import type { CubicCheckRunEvidence, CubicReviewReportEvidence } from "./provider-cubic.ts";
-import {
-  CODEX_BOT_USER_ID,
-  CUBIC_APP_ID,
-  CUBIC_BOT_USER_ID,
-  type ReviewCommentAuthor,
-  type ReviewThreadSummary,
-} from "./thread-policy.ts";
+  fetchProviderEvidence as fetchProviderEvidenceWithLoader,
+  type ProviderEvidenceSnapshot,
+} from "./review-publication.ts";
+import type { ReviewCommentAuthor, ReviewThreadSummary } from "./thread-policy.ts";
+
+export type { CheckRunSummary, ProviderEvidenceSnapshot, WorkflowRunSummary };
 
 type JsonObject = Record<string, unknown>;
 type Options = gh.GitHubRequestOptions;
@@ -23,37 +18,8 @@ export interface SnapshotReviewCommentAuthor extends ReviewCommentAuthor {
 export interface SnapshotReviewThread extends ReviewThreadSummary {
   readonly resolvedBy: SnapshotReviewCommentAuthor | null;
 }
-export interface CheckRunSummary {
-  readonly id?: number;
-  readonly name: string;
-  readonly appId: number | null;
-  readonly checkSuiteId: number | null;
-  readonly status: string;
-  readonly conclusion: string | null;
-}
-export interface DetailedCheckRun extends CheckRunSummary, CubicCheckRunEvidence {}
-export interface WorkflowRunSummary {
-  readonly id: number;
-  readonly workflowId: number | null;
-  readonly path: string | null;
-  readonly checkSuiteId: number | null;
-  readonly event: string;
-  readonly status: string;
-  readonly conclusion: string | null;
-  readonly headSha: string;
-  readonly pullRequestNumbers: readonly number[];
-}
-export interface ProviderEvidenceSnapshot {
-  readonly codex: {
-    readonly commentBody: string | null;
-    readonly codeReceipt: CodexReceiptEvidence | null;
-    readonly securityReceipt: CodexReceiptEvidence | null;
-  };
-  readonly cubic: {
-    readonly checkRun: CubicCheckRunEvidence | null;
-    readonly reviewReport: CubicReviewReportEvidence | null;
-  };
-}
+export interface DetailedCheckRun
+  extends Omit<CheckRunSummary, "startedAt" | "completedAt">, CubicCheckRunEvidence {}
 export interface RepositoryBlobResult {
   readonly exists: boolean;
   readonly isRegularBlob: boolean;
@@ -68,8 +34,6 @@ export interface ChangedFilesSnapshot {
 }
 
 const BASE_EVENTS = new Set(["base_ref_changed", "base_ref_force_pushed"]);
-const CODEX_LOGINS = new Set(["chatgpt-codex-connector", "chatgpt-codex-connector[bot]"]);
-const CUBIC_LOGINS = new Set(["cubic-dev-ai", "cubic-dev-ai[bot]"]);
 const str = (value: unknown): string | null => (typeof value === "string" ? value : null);
 const num = (value: unknown): number | null => (typeof value === "number" ? value : null);
 const THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){nodes{id isResolved resolvedBy{__typename login ... on User{databaseId}} comments(first:100){nodes{createdAt body author{__typename login}} pageInfo{hasNextPage endCursor}}} pageInfo{hasNextPage endCursor}}}}}`;
@@ -85,17 +49,6 @@ function mapAuthor(raw: unknown): SnapshotReviewCommentAuthor | null {
     login: entry.login,
     ...(entry.databaseId !== undefined ? { databaseId: num(entry.databaseId) } : {}),
   };
-}
-
-function isBot(user: unknown, knownId: number, logins: ReadonlySet<string>): boolean {
-  const record = gh.asObject(user);
-  return (
-    record !== null &&
-    (record.id === knownId ||
-      (record.type === "Bot" &&
-        typeof record.login === "string" &&
-        logins.has(record.login.trim().toLowerCase())))
-  );
 }
 
 export async function fetchReviewThreads(
@@ -245,21 +198,9 @@ export async function fetchAllWorkflowRuns(
           .map((entry) => num(gh.asObject(entry)?.number))
           .filter((value): value is number => value !== null)
       : [],
+    createdAt: str(row.created_at),
+    updatedAt: str(row.updated_at),
   }));
-}
-
-function selectReceipt(
-  list: readonly CodexReceiptEvidence[],
-  headSha: string,
-): CodexReceiptEvidence | null {
-  const matches = list.filter((receipt) =>
-    receipt.commitPrefix.length === 40
-      ? receipt.commitPrefix === headSha
-      : headSha.startsWith(receipt.commitPrefix),
-  );
-  return matches.length > 0
-    ? (matches.find((receipt) => receipt.edited === true) ?? matches[matches.length - 1]!)
-    : (list[list.length - 1] ?? null);
 }
 
 export async function fetchProviderEvidence(
@@ -269,72 +210,14 @@ export async function fetchProviderEvidence(
   options: Options,
   preloadedCheckRuns?: readonly DetailedCheckRun[],
 ): Promise<ProviderEvidenceSnapshot> {
-  const [comments, reviews, checkRuns] = await Promise.all([
-    gh.paginateRestArray<JsonObject>(
-      `/repos/${repository}/issues/${pullRequestNumber}/comments?per_page=100`,
-      options,
-    ),
-    gh.paginateRestArray<JsonObject>(
-      `/repos/${repository}/pulls/${pullRequestNumber}/reviews?per_page=100`,
-      options,
-    ),
-    preloadedCheckRuns
-      ? Promise.resolve(preloadedCheckRuns)
-      : fetchAllCheckRuns(repository, headSha, options),
-  ]);
-  if (comments.truncated || reviews.truncated) throw new Error("Provider evidence truncated");
-  let commentBody: string | null = null;
-  const codeReceipts: CodexReceiptEvidence[] = [];
-  const securityReceipts: CodexReceiptEvidence[] = [];
-  for (const comment of comments.items) {
-    if (!isBot(comment.user, CODEX_BOT_USER_ID, CODEX_LOGINS) || typeof comment.body !== "string")
-      continue;
-    if (parseCodexReviewState(comment.body) !== null) commentBody = comment.body;
-    const receipt = parseCodexReceipt(comment.body);
-    if (!receipt?.cleanPrefix) continue;
-    const createdAt = str(comment.created_at) ?? "";
-    const edited = !isUneditedComment({
-      createdAt,
-      updatedAt: str(comment.updated_at),
-      lastEditedAt: str(comment.last_edited_at),
-    });
-    (receipt.kind === "security" ? securityReceipts : codeReceipts).push({
-      commitPrefix: receipt.cleanPrefix,
-      createdAt,
-      edited,
-    });
-  }
-  const cubicRuns = checkRuns.filter(
-    (run) =>
-      run.appId === CUBIC_APP_ID &&
-      run.name === "cubic · AI code reviewer" &&
-      run.headSha === headSha,
+  return fetchProviderEvidenceWithLoader(
+    repository,
+    pullRequestNumber,
+    headSha,
+    options,
+    preloadedCheckRuns,
+    () => fetchAllCheckRuns(repository, headSha, options),
   );
-  const cubicReviews = reviews.items.filter(
-    (review) =>
-      isBot(review.user, CUBIC_BOT_USER_ID, CUBIC_LOGINS) &&
-      review.commit_id === headSha &&
-      typeof review.body === "string",
-  );
-  const latestCubic = cubicReviews[cubicReviews.length - 1];
-  return {
-    codex: {
-      commentBody,
-      codeReceipt: selectReceipt(codeReceipts, headSha),
-      securityReceipt: selectReceipt(securityReceipts, headSha),
-    },
-    cubic: {
-      checkRun: cubicRuns[cubicRuns.length - 1] ?? null,
-      reviewReport: latestCubic
-        ? {
-            commitSha: String(latestCubic.commit_id),
-            state: String(latestCubic.state ?? ""),
-            body: String(latestCubic.body),
-            submittedAt: str(latestCubic.submitted_at),
-          }
-        : null,
-    },
-  };
 }
 
 interface TreeEntry {

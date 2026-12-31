@@ -1,46 +1,44 @@
-import type { BranchAdmissionRule, RepoKitConfig } from "../config.ts";
-import { evaluateExecutorChanges, type ExecutorChangeInput } from "./executor-policy.ts";
+import type { RepoKitConfig } from "../config.ts";
+import { parseStrictIsoTimestamp } from "./approval-intent.ts";
+import {
+  GITHUB_ACTIONS_APP_ID,
+  evaluateRequiredChecks,
+  type CheckRunSummary,
+  type RequiredCheck,
+  type RequiredChecksInput,
+  type WorkflowRunSummary,
+} from "./ci-verification.ts";
+import { evaluateExecutorChanges, type ExecutorChangeInput } from "../executor-freeze/policy.ts";
+import { asObject } from "./github-client.ts";
 import {
   evaluateAcceptedProviders,
   type AcceptedProvidersEvaluationInput,
   type CodexReviewState,
 } from "./provider-evidence.ts";
 import {
+  evaluateBranchTarget,
+  evaluateBranchTargetPolicy,
+  type PromotionProvenanceStatus,
+} from "./promotion-provenance.ts";
+import {
   evaluateReviewThreadDispositions,
   type ReviewProviderName,
   type ReviewThreadSummary,
 } from "./thread-policy.ts";
 
-export type ApprovalMode = "verify" | "approve";
+export {
+  GITHUB_ACTIONS_APP_ID,
+  evaluateBranchTarget,
+  evaluateRequiredChecks,
+  type CheckRunSummary,
+  type RequiredCheck,
+  type RequiredChecksInput,
+  type WorkflowRunSummary,
+};
 
-export const GITHUB_ACTIONS_APP_ID = 15368;
+export type ApprovalMode = "verify" | "intent" | "approve" | "invalidate";
+
 const HEX_COMMIT_SHA_PATTERN = /^[a-f0-9]{40}$/;
-
-export interface RequiredCheck {
-  readonly context: string;
-  readonly integrationId: number | null;
-}
-
-export interface CheckRunSummary {
-  readonly id?: number;
-  readonly name: string;
-  readonly appId: number | null;
-  readonly checkSuiteId: number | null;
-  readonly status: string;
-  readonly conclusion: string | null;
-}
-
-export interface WorkflowRunSummary {
-  readonly id: number;
-  readonly workflowId: number | null;
-  readonly path: string | null;
-  readonly checkSuiteId: number | null;
-  readonly event: string;
-  readonly status: string;
-  readonly conclusion: string | null;
-  readonly headSha: string;
-  readonly pullRequestNumbers: readonly number[];
-}
 
 export interface EligibilityInput {
   readonly mode: ApprovalMode;
@@ -64,6 +62,7 @@ export interface EligibilityInput {
   readonly latestBaseChangeAt: string | null;
   readonly unresolvedThreads: number;
   readonly reviewThreads: readonly ReviewThreadSummary[];
+  readonly promotionProvenance?: PromotionProvenanceStatus;
 }
 
 export interface EligibilityOutcome {
@@ -145,219 +144,6 @@ export function parseNextLinkPath(linkHeader: string | null): string | null {
   return null;
 }
 
-function evaluateBranchTargetPolicy(
-  baseRef: string,
-  headRefName: string,
-  rules: readonly BranchAdmissionRule[],
-): { readonly reasons: string[]; readonly requireProviderReview: boolean } {
-  const baseRules = rules.filter((rule) => rule.base === baseRef);
-  if (baseRules.length === 0) {
-    const allowed = [...new Set(rules.map((rule) => rule.base))].join(", ");
-    return {
-      reasons: [`Base branch "${baseRef}" is not allowed (expected one of: ${allowed})`],
-      requireProviderReview: true,
-    };
-  }
-  const protectedBases = new Set(rules.map((rule) => rule.base));
-  const reasons: string[] = [];
-  const matched: BranchAdmissionRule[] = [];
-  for (const rule of baseRules) {
-    if (rule.allowedHeads.kind === "exact") {
-      if (headRefName === rule.allowedHeads.branch) matched.push(rule);
-      else
-        reasons.push(
-          `Pull requests targeting ${baseRef} must originate from branch "${rule.allowedHeads.branch}" (found "${headRefName || "empty"}")`,
-        );
-    } else if (!headRefName || protectedBases.has(headRefName)) {
-      reasons.push(
-        `Pull requests targeting ${baseRef} must originate from a non-protected branch (found "${headRefName || "empty"}")`,
-      );
-    } else {
-      const forbiddenPrefix = rule.allowedHeads.forbiddenPrefixes?.find((prefix) =>
-        headRefName.startsWith(prefix),
-      );
-      if (forbiddenPrefix !== undefined)
-        reasons.push(
-          `Head branch "${headRefName}" uses forbidden prefix "${forbiddenPrefix}" for base "${baseRef}"`,
-        );
-      else matched.push(rule);
-    }
-  }
-  if (matched.length === 0) return { reasons, requireProviderReview: true };
-  return {
-    reasons: [],
-    requireProviderReview: !matched.every((rule) => rule.requireProviderReview === false),
-  };
-}
-
-export function evaluateBranchTarget(
-  baseRef: string,
-  headRefName: string,
-  rules: readonly BranchAdmissionRule[],
-): string[] {
-  return evaluateBranchTargetPolicy(baseRef, headRefName, rules).reasons;
-}
-
-function isTrustedWorkflow(
-  workflowRun: WorkflowRunSummary,
-  trustedWorkflows: ReadonlyArray<{ readonly path: string; readonly workflowId?: number }>,
-): boolean {
-  return trustedWorkflows.some(
-    (entry) =>
-      workflowRun.path === entry.path &&
-      (entry.workflowId === undefined || workflowRun.workflowId === entry.workflowId),
-  );
-}
-
-export function evaluateRequiredChecks(
-  config: Readonly<RepoKitConfig>,
-  input: EligibilityInput,
-): string[] {
-  const reviewApproval = config.reviewApproval;
-  if (!reviewApproval || reviewApproval.ciVerification.kind !== "ruleset-workflow") {
-    return ["Repository configuration does not use ruleset-workflow CI verification"];
-  }
-  if (input.requiredChecks.length === 0) {
-    return [`No required status checks configured for branch ${input.baseRef}`];
-  }
-  const trustedWorkflows = reviewApproval.ciVerification.trustedWorkflows;
-  const reasons: string[] = [];
-
-  for (const required of input.requiredChecks) {
-    const appSuffix =
-      required.integrationId !== null ? ` (integration ${required.integrationId})` : "";
-    const matchingRuns = input.checkRuns.filter(
-      (run) =>
-        run.name === required.context &&
-        (required.integrationId === null || run.appId === required.integrationId),
-    );
-    if (matchingRuns.length === 0) {
-      reasons.push(
-        `Required check "${required.context}"${appSuffix} is missing on ${input.headSha}`,
-      );
-      continue;
-    }
-    const matchedWorkflows = new Map<CheckRunSummary, WorkflowRunSummary>();
-    let hasWorkflowFailure = false;
-    for (const run of matchingRuns) {
-      if (run.status !== "COMPLETED") {
-        reasons.push(
-          `Required check "${required.context}"${appSuffix} has non-completed run (status=${run.status}, conclusion=${run.conclusion ?? "null"}) on ${input.headSha}`,
-        );
-      }
-      if (required.integrationId !== GITHUB_ACTIONS_APP_ID && run.appId !== GITHUB_ACTIONS_APP_ID) {
-        continue;
-      }
-      if (run.checkSuiteId === null) {
-        reasons.push(`Required Actions check "${required.context}" is missing check_suite.id`);
-        hasWorkflowFailure = true;
-        continue;
-      }
-      const suiteRuns = input.workflowRuns.filter(
-        (workflowRun) =>
-          workflowRun.checkSuiteId === run.checkSuiteId && workflowRun.headSha === input.headSha,
-      );
-      if (suiteRuns.length !== 1) {
-        reasons.push(
-          `Required Actions check "${required.context}" (suite ${run.checkSuiteId}) matched ${suiteRuns.length} workflow run(s)`,
-        );
-        hasWorkflowFailure = true;
-        continue;
-      }
-      const workflowRun = suiteRuns[0]!;
-      matchedWorkflows.set(run, workflowRun);
-      if (!isTrustedWorkflow(workflowRun, trustedWorkflows)) {
-        reasons.push(
-          `Required Actions check "${required.context}" came from untrusted workflow (${workflowRun.workflowId ?? "null"} / ${workflowRun.path ?? "null"})`,
-        );
-        hasWorkflowFailure = true;
-      }
-      if (workflowRun.event !== "pull_request") {
-        reasons.push(
-          `Required Actions check "${required.context}" workflow event is "${workflowRun.event}" (expected "pull_request")`,
-        );
-        hasWorkflowFailure = true;
-      }
-      if (workflowRun.status !== "COMPLETED") {
-        reasons.push(
-          `Required Actions check "${required.context}" workflow run ${workflowRun.id} is not completed`,
-        );
-        hasWorkflowFailure = true;
-      }
-      if (!workflowRun.pullRequestNumbers.includes(input.pullRequestNumber)) {
-        reasons.push(
-          `Required Actions check "${required.context}" workflow run ${workflowRun.id} is not associated with pull request #${input.pullRequestNumber}`,
-        );
-        hasWorkflowFailure = true;
-      }
-    }
-    if (hasWorkflowFailure || matchingRuns.some((run) => run.status !== "COMPLETED")) continue;
-    if (matchedWorkflows.size > 0 && matchedWorkflows.size !== matchingRuns.length) {
-      reasons.push(
-        `Required check "${required.context}"${appSuffix} mixes GitHub Actions and non-Actions runs`,
-      );
-      continue;
-    }
-    const allSucceeded = matchingRuns.every(
-      (run) =>
-        run.conclusion === "SUCCESS" &&
-        (!matchedWorkflows.has(run) || matchedWorkflows.get(run)!.conclusion === "SUCCESS"),
-    );
-    if (allSucceeded) continue;
-    if (matchingRuns.length === 1) {
-      const onlyRun = matchingRuns[0]!;
-      const onlyWorkflow = matchedWorkflows.get(onlyRun);
-      reasons.push(
-        onlyRun.conclusion !== "SUCCESS"
-          ? `Required check "${required.context}"${appSuffix} has non-passing run (conclusion=${onlyRun.conclusion ?? "null"})`
-          : `Required Actions check "${required.context}" workflow run ${onlyWorkflow!.id} is not passing`,
-      );
-      continue;
-    }
-    if (
-      !matchingRuns.every(
-        (run) => typeof run.id === "number" && Number.isSafeInteger(run.id) && run.id > 0,
-      )
-    ) {
-      reasons.push(
-        `Required check "${required.context}"${appSuffix} has non-passing runs without monotonic IDs`,
-      );
-      continue;
-    }
-    const latestRunId = Math.max(...matchingRuns.map((run) => run.id!));
-    const latestRuns = matchingRuns.filter((run) => run.id === latestRunId);
-    if (latestRuns.length !== 1 || latestRuns[0]!.conclusion !== "SUCCESS") {
-      reasons.push(
-        `Required check "${required.context}"${appSuffix} latest run ${latestRunId} is not passing`,
-      );
-    } else if (matchedWorkflows.size > 0) {
-      const latestWorkflow = matchedWorkflows.get(latestRuns[0]!);
-      const uniqueRunIds = [...new Set([...matchedWorkflows.values()].map((run) => run.id))];
-      const latestWorkflowRunId = uniqueRunIds.length > 0 ? Math.max(...uniqueRunIds) : 0;
-      const uniqueWorkflowDefinitions = new Set(
-        [...matchedWorkflows.values()].map(
-          (run) => `${run.workflowId ?? "null"}:${run.path ?? ""}`,
-        ),
-      );
-      if (uniqueWorkflowDefinitions.size !== 1) {
-        reasons.push(
-          `Required Actions check "${required.context}" matched multiple workflow definitions (${[...uniqueWorkflowDefinitions].join(", ")})`,
-        );
-      } else if (
-        !latestWorkflow ||
-        latestWorkflowRunId <= 0 ||
-        latestWorkflow.id !== latestWorkflowRunId ||
-        latestWorkflow.conclusion !== "SUCCESS"
-      ) {
-        reasons.push(
-          `Required Actions check "${required.context}" latest workflow run ${latestWorkflowRunId} is not passing`,
-        );
-      }
-    }
-  }
-  return reasons;
-}
-
 export function evaluateEligibility(
   config: Readonly<RepoKitConfig>,
   input: EligibilityInput,
@@ -389,11 +175,35 @@ export function evaluateEligibility(
     reviewApproval.targetBranches,
   );
   reasons.push(...branchPolicy.reasons);
+  if (branchPolicy.promotionRules.length > 0) {
+    if (input.promotionProvenance === undefined) {
+      reasons.push("Promotion pull request requires verified two-parent merge provenance");
+    } else {
+      reasons.push(...input.promotionProvenance.reasons);
+      if (!input.promotionProvenance.verified && input.promotionProvenance.reasons.length === 0) {
+        reasons.push("Promotion pull request provenance verification failed");
+      }
+    }
+  }
   if (!HEX_COMMIT_SHA_PATTERN.test(input.headSha)) {
     reasons.push(`Invalid pull request head SHA: ${input.headSha}`);
   }
-  if (input.mode === "approve" && input.confirmedHead !== input.headSha) {
-    reasons.push(`Approve requires confirmed_head matching current head ${input.headSha}`);
+  switch (input.mode) {
+    case "approve":
+      if (input.confirmedHead !== input.headSha) {
+        reasons.push(`Approve requires confirmed_head matching current head ${input.headSha}`);
+      }
+      break;
+    case "intent":
+      if (input.confirmedHead !== undefined && input.confirmedHead !== input.headSha) {
+        reasons.push(`Intent requires confirmed_head matching current head ${input.headSha}`);
+      }
+      break;
+    case "invalidate":
+      reasons.push(
+        'Mode "invalidate" withdraws stale approvals rather than evaluating eligibility',
+      );
+      break;
   }
   if (!input.dismissStaleReviewsOnPush) {
     reasons.push(
@@ -497,4 +307,150 @@ export async function submitAndRevalidateApproval(
     );
   }
   return { reviewId: created.id };
+}
+
+export interface LiveBotApproval {
+  readonly id: number;
+  readonly commitId: string;
+}
+
+interface ParsedBotReview {
+  readonly id: number;
+  readonly state: string;
+  readonly commitId: string;
+  readonly timestamp: number;
+}
+
+const POSITIVE_INTEGER_PATTERN = /^[1-9][0-9]*$/;
+
+function collectBotReviews(
+  reviews: readonly unknown[],
+  botLogin: string,
+  excludedStates: ReadonlySet<string>,
+  approvedOnly = false,
+): ParsedBotReview[] {
+  const targetLogin = botLogin.trim().toLowerCase();
+  const parsed: ParsedBotReview[] = [];
+  for (const rawReview of reviews) {
+    const review = asObject(rawReview);
+    const user = asObject(review?.user);
+    if (!review || !user || user.type !== "Bot") continue;
+    const login = typeof user.login === "string" ? user.login.trim().toLowerCase() : "";
+    const state = typeof review.state === "string" ? review.state.toUpperCase() : "";
+    if (
+      login !== targetLogin ||
+      excludedStates.has(state) ||
+      (approvedOnly && state !== "APPROVED")
+    )
+      continue;
+    if (typeof review.id !== "number" || !Number.isSafeInteger(review.id) || review.id <= 0) {
+      throw new Error(`Invalid bot review ID for ${botLogin}: ${String(review.id)}`);
+    }
+    const timestamp = parseStrictIsoTimestamp(review.submitted_at, "bot review submitted_at");
+    const commitId = typeof review.commit_id === "string" ? review.commit_id : "";
+    parsed.push({ id: review.id, state, commitId, timestamp });
+  }
+  return parsed;
+}
+
+export function findFreshBotApproval(
+  reviews: readonly unknown[],
+  botLogin: string,
+  headSha: string,
+  latestBaseChangeAt: string | null = null,
+): LiveBotApproval | null {
+  const decisive = collectBotReviews(reviews, botLogin, new Set(["COMMENTED", "PENDING"]));
+  decisive.sort((left, right) => left.timestamp - right.timestamp || left.id - right.id);
+  const latest = decisive.at(-1);
+  if (!latest || latest.state !== "APPROVED" || latest.commitId !== headSha) return null;
+  if (
+    latestBaseChangeAt !== null &&
+    latest.timestamp <= parseStrictIsoTimestamp(latestBaseChangeAt, "latestBaseChangeAt")
+  ) {
+    return null;
+  }
+  return { id: latest.id, commitId: latest.commitId };
+}
+
+export function findStaleBotApprovals(
+  reviews: readonly unknown[],
+  botLogin: string,
+  headSha: string,
+  latestBaseChangeAt: string | null = null,
+): LiveBotApproval[] {
+  const baseMs =
+    latestBaseChangeAt === null
+      ? null
+      : parseStrictIsoTimestamp(latestBaseChangeAt, "latestBaseChangeAt");
+  return collectBotReviews(reviews, botLogin, new Set(["COMMENTED", "PENDING"]), true)
+    .filter((r) => r.commitId !== headSha || (baseMs !== null && r.timestamp <= baseMs))
+    .map(({ id, commitId }) => ({ id, commitId }));
+}
+
+function parsePositiveSafeInteger(rawValue: string | number | undefined, label: string): number {
+  const parsed =
+    typeof rawValue === "number"
+      ? rawValue
+      : typeof rawValue === "string" && POSITIVE_INTEGER_PATTERN.test(rawValue)
+        ? Number(rawValue)
+        : Number.NaN;
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) throw new Error(`Invalid or missing ${label}`);
+  return parsed;
+}
+
+function isGitHubActionsEnvironment(env: Readonly<Record<string, string | undefined>>): boolean {
+  const rawFlag = env.GITHUB_ACTIONS;
+  if (rawFlag === undefined || rawFlag === "" || rawFlag === "false") return false;
+  if (rawFlag === "true") return true;
+  throw new Error(`Invalid GITHUB_ACTIONS value "${rawFlag}" (expected "true", "false", or empty)`);
+}
+
+function assertEnvironmentInteger(
+  env: Readonly<Record<string, string | undefined>>,
+  key: string,
+  expected: number,
+): void {
+  const actual = parsePositiveSafeInteger(env[key], key);
+  if (actual !== expected) throw new Error(`${key} ${actual} does not match ${expected}`);
+}
+
+export function validateWorkflowContext(
+  config: Readonly<RepoKitConfig>,
+  environment: Readonly<Record<string, string | undefined>>,
+  actorIdOverride?: number | string,
+): number {
+  const allowedActors = new Set(config.identity.operatorActorIds);
+  const envActorRaw = environment.GITHUB_ACTOR_ID;
+  if (actorIdOverride === undefined && envActorRaw === undefined)
+    throw new Error("Missing operator actor identifier (GITHUB_ACTOR_ID)");
+  const envActor =
+    envActorRaw === undefined
+      ? undefined
+      : parsePositiveSafeInteger(envActorRaw, "GITHUB_ACTOR_ID");
+  const explicit =
+    actorIdOverride === undefined
+      ? undefined
+      : parsePositiveSafeInteger(actorIdOverride, "actorId");
+  if (envActor !== undefined && explicit !== undefined && envActor !== explicit)
+    throw new Error("Configured actorId does not match GITHUB_ACTOR_ID");
+  const resolvedActorId = explicit ?? envActor!;
+  if (!allowedActors.has(resolvedActorId))
+    throw new Error(`Operator actor ID ${resolvedActorId} is not allowed for this repository`);
+  if (!isGitHubActionsEnvironment(environment)) return resolvedActorId;
+  if (environment.GITHUB_REPOSITORY !== config.identity.repository)
+    throw new Error(
+      `GITHUB_REPOSITORY "${environment.GITHUB_REPOSITORY ?? ""}" does not match "${config.identity.repository}"`,
+    );
+  assertEnvironmentInteger(environment, "GITHUB_REPOSITORY_ID", config.identity.repositoryId);
+  assertEnvironmentInteger(
+    environment,
+    "GITHUB_REPOSITORY_OWNER_ID",
+    config.identity.organizationId,
+  );
+  const controlBranch = config.reviewApproval?.controlBranch;
+  if (!controlBranch) throw new Error("reviewApproval.controlBranch is required in GitHub Actions");
+  const expectedRef = `refs/heads/${controlBranch}`;
+  if (environment.GITHUB_REF !== expectedRef)
+    throw new Error(`GITHUB_REF "${environment.GITHUB_REF ?? ""}" does not match "${expectedRef}"`);
+  return resolvedActorId;
 }
