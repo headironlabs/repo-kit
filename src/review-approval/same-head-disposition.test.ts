@@ -18,22 +18,24 @@ const SHORT_HEAD = HEAD_SHA.slice(0, 7);
 const COLLIDING_OTHER_SHA = `${SHORT_HEAD}fffffffffffffffffffffffffffffffff`;
 const OPERATOR_ID = 19648989;
 const OTHER_USER_ID = 22222222;
-
 const CODEX_ACTOR = {
   __typename: "Bot",
   login: "chatgpt-codex-connector[bot]",
   databaseId: CODEX_BOT_USER_ID,
 };
-const OPERATOR_ACTOR = {
-  __typename: "User",
-  login: "maintainer",
-  databaseId: OPERATOR_ID,
-};
-const OTHER_ACTOR = {
-  __typename: "User",
-  login: "contributor",
-  databaseId: OTHER_USER_ID,
-};
+const OPERATOR_ACTOR = { __typename: "User", login: "maintainer", databaseId: OPERATOR_ID };
+const OTHER_ACTOR = { __typename: "User", login: "contributor", databaseId: OTHER_USER_ID };
+const STANDARD_DETAILS = [
+  "<details> <summary>ℹ️ About Codex in GitHub</summary>",
+  "<br/>",
+  "[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/settings/general). Reviews are triggered when you",
+  "- Open a pull request for review",
+  "- Mark a draft as ready",
+  '- Comment "@codex review".',
+  "If Codex has suggestions, it will comment; otherwise it will react with 👍.",
+  'Codex can also answer questions or update the PR. Try commenting "@codex address that feedback".',
+  "</details>",
+].join("\n");
 
 function makeSuggestionsBody(options?: {
   commit?: string;
@@ -41,7 +43,7 @@ function makeSuggestionsBody(options?: {
   turnMarker?: string;
   extraProse?: string;
 }): string {
-  const parts = [
+  return [
     "<!-- codex-review-receipt:v1 -->",
     "",
     "### 💡 Codex Review",
@@ -49,30 +51,13 @@ function makeSuggestionsBody(options?: {
     "Here are some automated review suggestions for this pull request.",
     "",
     `**Reviewed commit:** \`${options?.commit ?? SHORT_HEAD}\``,
-  ];
-  if (options?.withDetails !== false) {
-    parts.push(
-      "",
-      "<details> <summary>ℹ️ About Codex in GitHub</summary>",
-      "<br/>",
-      "Your team has set up Codex to review pull requests in this repo.",
-      "</details>",
-    );
-  }
-  if (options?.extraProse) {
-    parts.push("", options.extraProse);
-  }
-  if (options?.turnMarker) {
-    parts.push("", options.turnMarker);
-  }
-  return parts.join("\n");
+    ...(options?.withDetails !== false ? ["", STANDARD_DETAILS] : []),
+    ...(options?.extraProse ? ["", options.extraProse] : []),
+    ...(options?.turnMarker ? ["", options.turnMarker] : []),
+  ].join("\n");
 }
 
 function makeSummaryBody(options?: {
-  commitSha?: string;
-  status?: string;
-  hasAnyFindings?: boolean;
-  hasUnresolvedFindings?: boolean;
   codeCompletedAt?: string;
   securityReview?: {
     commitSha: string;
@@ -83,13 +68,13 @@ function makeSummaryBody(options?: {
   };
 }): string {
   const codeCompletedAt = options?.codeCompletedAt ?? "2026-12-27T01:00:00Z";
-  const securityCompletedAt = options?.securityReview?.completedAt ?? "2026-12-27T01:00:00Z";
+  const secAt = options?.securityReview?.completedAt ?? "2026-12-27T01:00:00Z";
   const payload = {
     code_review: {
-      commit_sha: options?.commitSha ?? HEAD_SHA,
-      status: options?.status ?? "completed",
-      has_any_findings: options?.hasAnyFindings ?? true,
-      has_unresolved_findings: options?.hasUnresolvedFindings ?? true,
+      commit_sha: HEAD_SHA,
+      status: "completed",
+      has_any_findings: true,
+      has_unresolved_findings: true,
     },
     ...(options?.securityReview
       ? {
@@ -108,64 +93,62 @@ function makeSummaryBody(options?: {
     `| 📝 **Code Review** | ✅ **Completed** <relative-time datetime="${codeCompletedAt}">${codeCompletedAt}</relative-time> |`,
     ...(options?.securityReview
       ? [
-          `| 🔒 **Security Review** | ✅ **Completed** <relative-time datetime="${securityCompletedAt}">${securityCompletedAt}</relative-time> |`,
+          `| 🔒 **Security Review** | ✅ **Completed** <relative-time datetime="${secAt}">${secAt}</relative-time> |`,
         ]
       : []),
   ].join("\n");
 }
 
-function makeHeadReview(overrides: Partial<CodexHeadReviewEvidence> = {}): CodexHeadReviewEvidence {
-  return {
-    id: "PRR_head",
-    state: "COMMENTED",
-    body: makeSuggestionsBody(),
-    commitOid: HEAD_SHA,
-    submittedAt: "2026-12-27T01:00:10Z",
-    author: CODEX_ACTOR,
-    commentsTotalCount: 1,
-    includesCreatedEdit: false,
-    lastEditedAt: null,
-    editorPresent: false,
-    editCount: 0,
-    editsHasNextPage: false,
-    ...overrides,
-  };
-}
+const makeHeadReview = (
+  overrides: Partial<CodexHeadReviewEvidence> = {},
+): CodexHeadReviewEvidence => ({
+  id: "PRR_head",
+  state: "COMMENTED",
+  body: makeSuggestionsBody(),
+  commitOid: HEAD_SHA,
+  submittedAt: "2026-12-27T01:00:10Z",
+  author: CODEX_ACTOR,
+  commentsTotalCount: 1,
+  includesCreatedEdit: false,
+  lastEditedAt: null,
+  editorPresent: false,
+  editCount: 0,
+  editsHasNextPage: false,
+  ...overrides,
+});
 
-function makeComment(
+const makeComment = (
   overrides: Partial<CodexHeadThreadCommentEvidence> = {},
-): CodexHeadThreadCommentEvidence {
-  return {
-    id: "PRRC_root",
-    createdAt: "2026-12-27T01:00:10Z",
-    body: "Consider tightening this boundary check.",
-    isMinimized: false,
-    pullRequestReviewId: "PRR_head",
-    author: CODEX_ACTOR,
-    includesCreatedEdit: false,
-    lastEditedAt: null,
-    editorPresent: false,
-    editCount: 0,
-    editsHasNextPage: false,
+): CodexHeadThreadCommentEvidence => ({
+  id: "PRRC_root",
+  createdAt: "2026-12-27T01:00:10Z",
+  body: "Consider tightening this boundary check.",
+  isMinimized: false,
+  pullRequestReviewId: "PRR_head",
+  author: CODEX_ACTOR,
+  includesCreatedEdit: false,
+  lastEditedAt: null,
+  editorPresent: false,
+  editCount: 0,
+  editsHasNextPage: false,
+  ...overrides,
+});
+
+const makeReply = (overrides: Partial<CodexHeadThreadCommentEvidence> = {}) =>
+  makeComment({
+    id: "PRRC_reply",
+    createdAt: "2026-12-27T01:05:00Z",
+    body: "Declined: keeping the existing boundary invariant.",
+    pullRequestReviewId: null,
+    author: OPERATOR_ACTOR,
     ...overrides,
-  };
-}
+  });
 
 function makeThread(
   overrides: Partial<CodexHeadThreadEvidence> = {},
   replyOverrides: Partial<CodexHeadThreadCommentEvidence> = {},
 ): CodexHeadThreadEvidence {
-  const comments = overrides.comments ?? [
-    makeComment(),
-    makeComment({
-      id: "PRRC_reply",
-      createdAt: "2026-12-27T01:05:00Z",
-      body: "Declined: keeping the existing boundary invariant.",
-      pullRequestReviewId: null,
-      author: OPERATOR_ACTOR,
-      ...replyOverrides,
-    }),
-  ];
+  const comments = overrides.comments ?? [makeComment(), makeReply(replyOverrides)];
   return {
     id: "PRRT_one",
     isResolved: true,
@@ -176,8 +159,22 @@ function makeThread(
   };
 }
 
-function evaluateWith(overrides: Parameters<typeof evaluateCodexReviewEvidence>[0]) {
-  return evaluateCodexReviewEvidence(overrides);
+function assertAllRejected(
+  cases: ReadonlyArray<Partial<Parameters<typeof evaluateCodexReviewEvidence>[0]>>,
+): void {
+  for (const override of cases) {
+    const verdict = evaluateCodexReviewEvidence({
+      headSha: HEAD_SHA,
+      commentBody: makeSummaryBody(),
+      latestBaseChangeAt: null,
+      unresolvedThreadCount: 0,
+      operatorActorIds: [OPERATOR_ID],
+      headReviews: [makeHeadReview()],
+      headThreads: [makeThread()],
+      ...override,
+    });
+    assert.ok(verdict.reasons.length > 0, `Expected rejection for ${JSON.stringify(override)}`);
+  }
 }
 
 describe("same-head Codex code review disposition acceptance", () => {
@@ -192,14 +189,13 @@ describe("same-head Codex code review disposition acceptance", () => {
       matchCodexSuggestionsReviewBody(makeSuggestionsBody({ extraProse: "Standalone note." })),
       null,
     );
-
     for (const body of [
       withTurn,
       makeSuggestionsBody(),
       withoutDetails,
       makeSuggestionsBody({ commit: HEAD_SHA }),
     ]) {
-      const verdict = evaluateWith({
+      const verdict = evaluateCodexReviewEvidence({
         headSha: HEAD_SHA,
         commentBody: makeSummaryBody(),
         latestBaseChangeAt: "2026-12-27T00:50:00Z",
@@ -210,7 +206,11 @@ describe("same-head Codex code review disposition acceptance", () => {
       });
       assert.deepEqual(verdict.reasons, []);
     }
-
+    const cleanSecurityBody = [
+      "<!-- codex-review-receipt:v1 -->",
+      "Codex Security Review: No security issues were found in this pull request.",
+      `**Reviewed commit:** \`${SHORT_HEAD}\``,
+    ].join("\n");
     const deferred = evaluateAcceptedProviders(
       { accepted: ["codex"], enforceSecurityReviewWhenPresent: true },
       {
@@ -220,7 +220,10 @@ describe("same-head Codex code review disposition acceptance", () => {
         codex: {
           commentBody: makeSummaryBody(),
           operatorActorIds: [OPERATOR_ID],
-          headReviews: [makeHeadReview()],
+          headReviews: [
+            makeHeadReview(),
+            makeHeadReview({ id: "PRR_sec", body: cleanSecurityBody, commentsTotalCount: 0 }),
+          ],
           headThreads: [
             makeThread({}, { body: "Deferred to the follow-up boundary cleanup slice." }),
           ],
@@ -232,114 +235,120 @@ describe("same-head Codex code review disposition acceptance", () => {
   });
 });
 
-describe("same-head Codex code review disposition rejections", () => {
-  it("rejects security findings on HEAD and security marker comments", () => {
-    const securitySummary = evaluateWith({
-      headSha: HEAD_SHA,
-      commentBody: makeSummaryBody({
-        securityReview: {
-          commitSha: HEAD_SHA,
-          status: "completed",
-          hasAnyFindings: true,
-          hasUnresolvedFindings: false,
-          completedAt: "2026-12-27T01:02:00Z",
-        },
-      }),
-      latestBaseChangeAt: null,
-      unresolvedThreadCount: 0,
-      operatorActorIds: [OPERATOR_ID],
-      headReviews: [makeHeadReview()],
-      headThreads: [makeThread()],
-    });
-    assert.ok(securitySummary.reasons.length > 0);
-
-    const securityMarker = evaluateWith({
-      headSha: HEAD_SHA,
-      commentBody: makeSummaryBody(),
-      latestBaseChangeAt: null,
-      unresolvedThreadCount: 0,
-      operatorActorIds: [OPERATOR_ID],
-      headReviews: [makeHeadReview()],
-      headThreads: [
-        makeThread({
-          comments: [
-            makeComment({ body: "<!-- codex-security-review-finding:v1 -->\nFinding text" }),
-            makeComment({
-              id: "PRRC_reply",
-              createdAt: "2026-12-27T01:05:00Z",
-              body: "Declined.",
-              author: OPERATOR_ACTOR,
-            }),
-          ],
+describe("same-head Codex code review security and actor rejections", () => {
+  it("rejects security findings, unlinked security markers, and tainted security reviews", () => {
+    const cleanSecurityBody = [
+      "<!-- codex-review-receipt:v1 -->",
+      "Codex Security Review: No security issues were found in this pull request.",
+      `**Reviewed commit:** \`${SHORT_HEAD}\``,
+    ].join("\n");
+    assertAllRejected([
+      {
+        commentBody: makeSummaryBody({
+          securityReview: {
+            commitSha: HEAD_SHA,
+            status: "completed",
+            hasAnyFindings: true,
+            hasUnresolvedFindings: false,
+            completedAt: "2026-12-27T01:02:00Z",
+          },
         }),
-      ],
-    });
-    assert.ok(securityMarker.reasons.length > 0);
+      },
+      {
+        headThreads: [
+          makeThread(),
+          makeThread({
+            id: "PRRT_unlinked_security",
+            comments: [
+              makeComment({
+                id: "PRRC_sec",
+                pullRequestReviewId: null,
+                body: "<!-- codex-security-review-finding:v1 -->\nUnlinked finding",
+              }),
+            ],
+          }),
+        ],
+      },
+      {
+        headReviews: [
+          makeHeadReview(),
+          makeHeadReview({
+            id: "PRR_sec",
+            body: cleanSecurityBody,
+            commentsTotalCount: 0,
+            includesCreatedEdit: true,
+          }),
+        ],
+      },
+      {
+        headReviews: [
+          makeHeadReview(),
+          makeHeadReview({
+            id: "PRR_sec",
+            body: cleanSecurityBody,
+            commentsTotalCount: 0,
+            state: "CHANGES_REQUESTED",
+          }),
+        ],
+      },
+      {
+        headReviews: [
+          makeHeadReview(),
+          makeHeadReview({ id: "PRR_sec", body: cleanSecurityBody, commentsTotalCount: 1 }),
+        ],
+      },
+      {
+        headReviews: [
+          makeHeadReview(),
+          makeHeadReview({
+            id: "PRR_sec",
+            body: `${cleanSecurityBody}\nExtra prose`,
+            commentsTotalCount: 0,
+          }),
+        ],
+      },
+      {
+        headReviews: [
+          makeHeadReview({ id: "PRR_other", commitOid: COLLIDING_OTHER_SHA }),
+          makeHeadReview(),
+          makeHeadReview({ id: "PRR_sec", body: cleanSecurityBody, commentsTotalCount: 0 }),
+        ],
+      },
+    ]);
   });
 
-  it("rejects untrusted actors, missing operatorActorIds, and non-declined replies", () => {
-    const cases: Array<Partial<Parameters<typeof evaluateCodexReviewEvidence>[0]>> = [
+  it("rejects untrusted actors, missing operatorActorIds, unclosed comments, and non-declined replies", () => {
+    assertAllRejected([
       { operatorActorIds: [] },
       { operatorActorIds: undefined },
       { headThreads: [makeThread({ resolvedBy: OTHER_ACTOR })] },
       { headThreads: [makeThread({}, { author: OTHER_ACTOR })] },
       { headThreads: [makeThread({}, { body: "Fixed in commit abc1234." })] },
       { headThreads: [makeThread({}, { body: "<!-- declined -->" })] },
+      { headThreads: [makeThread({}, { body: "<!-- declined" })] },
+      { headThreads: [makeThread({}, { body: "<!-- ok --> <!-- declined" })] },
+      { headThreads: [makeThread({}, { body: "This is not declined." })] },
       {
         headThreads: [
-          makeThread(
-            {
-              comments: [
-                makeComment(),
-                makeComment({
-                  id: "PRRC_reply",
-                  createdAt: "2026-12-27T01:05:00Z",
-                  body: "Declined.",
-                  author: { __typename: "Bot", login: "maintainer", databaseId: OPERATOR_ID },
-                }),
-              ],
-            },
-            {},
-          ),
+          makeThread({}, { author: { __typename: "Bot", login: "x", databaseId: OPERATOR_ID } }),
         ],
       },
-    ];
-    for (const override of cases) {
-      const verdict = evaluateWith({
-        headSha: HEAD_SHA,
-        commentBody: makeSummaryBody(),
-        latestBaseChangeAt: null,
-        unresolvedThreadCount: 0,
-        operatorActorIds: [OPERATOR_ID],
-        headReviews: [makeHeadReview()],
-        headThreads: [makeThread()],
-        ...override,
-      });
-      assert.ok(verdict.reasons.length > 0, `Expected rejection for ${JSON.stringify(override)}`);
-    }
+    ]);
   });
+});
 
-  it("rejects edits, minimization, extra prose, incomplete links, states, ambiguity, and staleness", () => {
-    const cases: Array<Partial<Parameters<typeof evaluateCodexReviewEvidence>[0]>> = [
+describe("same-head Codex code review integrity rejections", () => {
+  it("rejects edits, minimization, smuggled details, incomplete links, states, ambiguity, and staleness", () => {
+    const smuggledDetails = `${makeSuggestionsBody({ withDetails: false })}\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\nConsider adding a null check here.\n</details>`;
+    assertAllRejected([
       { headReviews: [makeHeadReview({ includesCreatedEdit: true })] },
       { headReviews: [makeHeadReview({ editCount: 1 })] },
       { headThreads: [makeThread({}, { includesCreatedEdit: true })] },
       { headThreads: [makeThread({}, { isMinimized: true })] },
       {
-        headThreads: [
-          makeThread({
-            comments: [
-              makeComment({ isMinimized: true }),
-              makeComment({
-                id: "PRRC_reply",
-                createdAt: "2026-12-27T01:05:00Z",
-                body: "Declined.",
-                author: OPERATOR_ACTOR,
-              }),
-            ],
-          }),
-        ],
+        headThreads: [makeThread({ comments: [makeComment({ isMinimized: true }), makeReply()] })],
       },
+      { headReviews: [makeHeadReview({ body: smuggledDetails })] },
       {
         headReviews: [
           makeHeadReview({ body: makeSuggestionsBody({ commit: HEAD_SHA.slice(0, 6) }) }),
@@ -368,20 +377,7 @@ describe("same-head Codex code review disposition rejections", () => {
           edited: true,
         },
       },
-    ];
-    for (const override of cases) {
-      const verdict = evaluateWith({
-        headSha: HEAD_SHA,
-        commentBody: makeSummaryBody(),
-        latestBaseChangeAt: null,
-        unresolvedThreadCount: 0,
-        operatorActorIds: [OPERATOR_ID],
-        headReviews: [makeHeadReview()],
-        headThreads: [makeThread()],
-        ...override,
-      });
-      assert.ok(verdict.reasons.length > 0, `Expected rejection for ${JSON.stringify(override)}`);
-    }
+    ]);
   });
 });
 
@@ -393,6 +389,10 @@ describe("fetchProviderEvidence same-head Codex GraphQL loader", () => {
         status: 200,
         headers: { "Content-Type": "application/json" },
       });
+    const page = (nodes: unknown[]) => ({
+      nodes,
+      pageInfo: { hasNextPage: false, endCursor: null },
+    });
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = String(input);
       if (url.includes("/issues/79/comments")) {
@@ -439,37 +439,16 @@ describe("fetchProviderEvidence same-head Codex GraphQL loader", () => {
           totalCount: 2,
           nodes: [
             {
-              id: "PRRC_root",
-              createdAt: "2026-12-27T01:00:10Z",
-              lastEditedAt: null,
-              includesCreatedEdit: false,
-              isMinimized: false,
-              body: "Suggestion body.",
+              ...makeComment(),
+              editor: null,
               pullRequestReview: { id: "PRR_head" },
-              author: CODEX_ACTOR,
-              editor: null,
               userContentEdits: cleanEdits,
             },
-            {
-              id: "PRRC_reply",
-              createdAt: "2026-12-27T01:05:00Z",
-              lastEditedAt: null,
-              includesCreatedEdit: false,
-              isMinimized: false,
-              body: "Declined: intentional boundary.",
-              pullRequestReview: null,
-              author: OPERATOR_ACTOR,
-              editor: null,
-              userContentEdits: cleanEdits,
-            },
+            { ...makeReply(), editor: null, pullRequestReview: null, userContentEdits: cleanEdits },
           ],
           pageInfo: { hasNextPage: false, endCursor: null },
         },
       };
-      const page = (nodes: unknown[]) => ({
-        nodes,
-        pageInfo: { hasNextPage: false, endCursor: null },
-      });
       return json({
         data: {
           repository: {

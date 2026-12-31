@@ -61,7 +61,7 @@ export interface SameHeadCodeDispositionInput {
   readonly headReviews: readonly CodexHeadReviewEvidence[] | undefined;
   readonly headThreads: readonly CodexHeadThreadEvidence[] | undefined;
   readonly matchSuggestionsBody: (body: string) => string | null;
-  readonly isCleanSecurityBody: (body: string) => boolean;
+  readonly matchCleanSecurityBody: (body: string) => string | null;
   readonly stripComments: (body: string) => string;
 }
 
@@ -77,6 +77,7 @@ const CODEX_LOGINS = new Set(["chatgpt-codex-connector", "chatgpt-codex-connecto
 const CUBIC_LOGINS = new Set(["cubic-dev-ai", "cubic-dev-ai[bot]"]);
 const CUBIC_ADDRESSED_PATTERN = /✅\s*Addressed in\s+\[`[a-f0-9]{7,40}`\]/;
 const DISPOSITION_KEYWORD_PATTERN = /\b(?:deferred|declined)\b/i;
+const NEGATED_DISPOSITION_PATTERN = /\bnot\s+(?:deferred|declined)\b/i;
 
 function isValidAuthorField(author: unknown): author is ReviewCommentAuthor | null {
   if (author === null) return true;
@@ -340,8 +341,30 @@ function hasValidSameHeadThreadDisposition(
     if (!Number.isFinite(replyMs) || replyMs <= rootMs) return false;
     if (comment.isMinimized !== false || !isStrictlyUnedited(comment)) return false;
     if (!isTrustedOperatorActor(comment.author, trustedIds)) return false;
-    return DISPOSITION_KEYWORD_PATTERN.test(stripComments(comment.body));
+    const cleanedBody = stripComments(comment.body);
+    if (cleanedBody.includes("<!--")) return false;
+    if (NEGATED_DISPOSITION_PATTERN.test(cleanedBody)) return false;
+    return DISPOSITION_KEYWORD_PATTERN.test(cleanedBody);
   });
+}
+
+function isAllowedHeadReviewState(state: string): boolean {
+  const normalizedState = state.toUpperCase();
+  return normalizedState === "COMMENTED" || normalizedState === "APPROVED";
+}
+
+function matchesUniqueHeadPrefix(
+  prefix: string | null,
+  headSha: string,
+  knownCommitOids: ReadonlySet<string>,
+): boolean {
+  if (prefix === null) return false;
+  const matchesHead = prefix.length === 40 ? prefix === headSha : headSha.startsWith(prefix);
+  if (!matchesHead) return false;
+  for (const oid of knownCommitOids) {
+    if (oid !== headSha && oid.startsWith(prefix)) return false;
+  }
+  return true;
 }
 
 export function hasValidSameHeadCodeDispositions(input: SameHeadCodeDispositionInput): boolean {
@@ -367,44 +390,18 @@ export function hasValidSameHeadCodeDispositions(input: SameHeadCodeDispositionI
     codexHeadReviews.push(review);
   }
 
-  const headReviewIds = new Set(codexHeadReviews.map((review) => review.id));
   for (const review of codexHeadReviews) {
     if (CODEX_SECURITY_FINDING_MARKER_PATTERN.test(review.body)) return false;
   }
   for (const thread of input.headThreads) {
-    const linksToHeadCodexReview = thread.comments.some(
-      (comment) =>
-        comment.pullRequestReviewId !== null && headReviewIds.has(comment.pullRequestReviewId),
-    );
-    if (
-      linksToHeadCodexReview &&
-      thread.comments.some((comment) => CODEX_SECURITY_FINDING_MARKER_PATTERN.test(comment.body))
-    ) {
+    if (thread.comments.some((c) => CODEX_SECURITY_FINDING_MARKER_PATTERN.test(c.body))) {
       return false;
     }
   }
 
-  const nonSecurityReviews = codexHeadReviews.filter(
-    (review) => !input.isCleanSecurityBody(review.body),
-  );
-  if (nonSecurityReviews.length === 0) return false;
-
-  for (const review of nonSecurityReviews) {
-    const normalizedState = review.state.toUpperCase();
-    if (normalizedState !== "COMMENTED" && normalizedState !== "APPROVED") return false;
-    if (!isStrictlyUnedited(review)) return false;
-    if (baseChangeMs !== null) {
-      const submittedMs = parseTimestamp(review.submittedAt);
-      if (!Number.isFinite(submittedMs) || submittedMs <= baseChangeMs) return false;
-    }
-    const prefix = input.matchSuggestionsBody(review.body);
-    if (prefix === null) return false;
-    const prefixMatchesHead =
-      prefix.length === 40 ? prefix === input.headSha : input.headSha.startsWith(prefix);
-    if (!prefixMatchesHead) return false;
-    for (const oid of knownCommitOids) {
-      if (oid !== input.headSha && oid.startsWith(prefix)) return false;
-    }
+  let nonSecurityReviewCount = 0;
+  for (const review of codexHeadReviews) {
+    if (!isAllowedHeadReviewState(review.state) || !isStrictlyUnedited(review)) return false;
     if (
       typeof review.commentsTotalCount !== "number" ||
       !Number.isSafeInteger(review.commentsTotalCount) ||
@@ -412,18 +409,32 @@ export function hasValidSameHeadCodeDispositions(input: SameHeadCodeDispositionI
     ) {
       return false;
     }
+    if (baseChangeMs !== null) {
+      const submittedMs = parseTimestamp(review.submittedAt);
+      if (!Number.isFinite(submittedMs) || submittedMs <= baseChangeMs) return false;
+    }
+    const securityPrefix = input.matchCleanSecurityBody(review.body);
+    if (securityPrefix !== null) {
+      if (!matchesUniqueHeadPrefix(securityPrefix, input.headSha, knownCommitOids)) return false;
+      const hasAnyLinkedThread = input.headThreads.some((thread) =>
+        thread.comments.some((comment) => comment.pullRequestReviewId === review.id),
+      );
+      if (review.commentsTotalCount !== 0 || hasAnyLinkedThread) return false;
+      continue;
+    }
+    nonSecurityReviewCount += 1;
+    const prefix = input.matchSuggestionsBody(review.body);
+    if (!matchesUniqueHeadPrefix(prefix, input.headSha, knownCommitOids)) return false;
     const linkedThreads = input.headThreads.filter((thread) => {
       const rootInfo = findRootComment(thread.comments);
       return rootInfo !== null && rootInfo.root.pullRequestReviewId === review.id;
     });
-    if (linkedThreads.length < 1 || linkedThreads.length < review.commentsTotalCount) {
-      return false;
-    }
+    if (linkedThreads.length < 1 || linkedThreads.length < review.commentsTotalCount) return false;
     for (const thread of linkedThreads) {
       if (!hasValidSameHeadThreadDisposition(thread, trustedIds, input.stripComments)) {
         return false;
       }
     }
   }
-  return true;
+  return nonSecurityReviewCount > 0;
 }
