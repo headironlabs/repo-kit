@@ -3,12 +3,8 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadRepoKitConfig } from "../config-loader.ts";
-import {
-  collectFrozenClosureRoots,
-  deriveExecutorFreezePaths,
-  toPosixRelative,
-} from "./executor-validator.ts";
-import { validateExecutorFreeze } from "./executor-workflow.ts";
+import { deriveExecutorFreezePaths, toPosixRelative } from "./executor-validator.ts";
+import { inspectExecutorFreeze } from "./executor-workflow.ts";
 
 export interface ExecutorFreezeCliIo {
   readonly writeStdout: (text: string) => void;
@@ -102,14 +98,17 @@ export async function runCheckExecutorFreezeCli(
         `Config file "${parsed.configPath}" is missing reviewApproval.executorFreeze`,
       );
     }
-    const problems = validateExecutorFreeze(parsed.root, executorFreeze);
+    const inspection = inspectExecutorFreeze(parsed.root, executorFreeze);
+    const { problems } = inspection;
     if (problems.length === 0) {
       if (parsed.printClosure) {
-        const canonicalRoot = realpathSync(parsed.root);
-        const seedProblems: string[] = [];
-        const roots = collectFrozenClosureRoots(canonicalRoot, executorFreeze, seedProblems);
-        if (seedProblems.length > 0) throw new Error(seedProblems.join("; "));
-        const seedPaths = roots.map((filePath) => toPosixRelative(canonicalRoot, filePath));
+        if (inspection.canonicalRoot === null) {
+          throw new Error(`Cannot resolve repository root "${parsed.root}"`);
+        }
+        const canonicalRoot = inspection.canonicalRoot;
+        const seedPaths = inspection.closureRoots.map((filePath) =>
+          toPosixRelative(canonicalRoot, filePath),
+        );
         const closure = deriveExecutorFreezePaths(canonicalRoot, seedPaths);
         io.writeStdout(`${JSON.stringify(closure, null, 2)}\n`);
         return 0;

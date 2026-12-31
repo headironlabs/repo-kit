@@ -208,6 +208,35 @@ describe("runCheckExecutorFreezeCli", () => {
         "tools/helper.ts",
       ]);
       assert.equal(closureCapture.stderr.length, 0);
+
+      writeFileSync(
+        join(root, "tools/runner"),
+        'import { helper } from "./helper.js";\nconsole.log(helper);\n',
+        "utf8",
+      );
+      writeFileSync(
+        join(root, "package.json"),
+        JSON.stringify({
+          packageManager: "pnpm@12.25.1",
+          engines: { node: ">=26 <27" },
+          scripts: { "check:preflight": "node tools/runner" },
+        }),
+        "utf8",
+      );
+      const extensionlessClosure = createMemoryIo();
+      assert.equal(
+        await runCheckExecutorFreezeCli(
+          ["--root", root, "--print-closure"],
+          extensionlessClosure.io,
+        ),
+        0,
+      );
+      assert.deepEqual(JSON.parse(extensionlessClosure.stdout.join("")), [
+        "tools/check.ts",
+        "tools/helper.ts",
+        "tools/runner",
+      ]);
+      assert.equal(extensionlessClosure.stderr.length, 0);
     }));
 
   it("exits 1 and prints deterministic diagnostics on freeze problems", () =>

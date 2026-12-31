@@ -374,15 +374,25 @@ export function checkWorkflowFiles(
   }
 }
 
-export function validateExecutorFreeze(
+export interface ExecutorFreezeInspection {
+  readonly canonicalRoot: string | null;
+  readonly closureRoots: readonly string[];
+  readonly problems: string[];
+}
+
+export function inspectExecutorFreeze(
   repositoryRoot: string,
   config: ExecutorFreezeConfig,
-): string[] {
+): ExecutorFreezeInspection {
   let canonicalRoot: string;
   try {
     canonicalRoot = realpathSync(repositoryRoot);
   } catch {
-    return [`Cannot resolve repository root "${repositoryRoot}"`];
+    return {
+      canonicalRoot: null,
+      closureRoots: [],
+      problems: [`Cannot resolve repository root "${repositoryRoot}"`],
+    };
   }
   const problems: string[] = [];
   const explicitEntrypoints = new Set<string>();
@@ -412,5 +422,12 @@ export function validateExecutorFreeze(
     ...explicitEntrypoints,
   ]);
   checkTransitiveClosure(canonicalRoot, config, closureRoots, problems);
-  return problems;
+  return { canonicalRoot, closureRoots, problems };
+}
+
+export function validateExecutorFreeze(
+  repositoryRoot: string,
+  config: ExecutorFreezeConfig,
+): string[] {
+  return inspectExecutorFreeze(repositoryRoot, config).problems;
 }
