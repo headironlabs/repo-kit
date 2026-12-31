@@ -290,21 +290,21 @@ function parseTimestamp(value: string | null | undefined): number {
 
 function findRootComment(
   comments: readonly CodexHeadThreadCommentEvidence[],
-): { readonly root: CodexHeadThreadCommentEvidence; readonly rootMs: number } | null {
+): { readonly root: CodexHeadThreadCommentEvidence; readonly rootMilliseconds: number } | null {
   if (comments.length === 0) return null;
   let root = comments[0]!;
-  let rootMs = parseTimestamp(root.createdAt);
-  if (!Number.isFinite(rootMs)) return null;
+  let rootMilliseconds = parseTimestamp(root.createdAt);
+  if (!Number.isFinite(rootMilliseconds)) return null;
   for (let index = 1; index < comments.length; index += 1) {
     const candidate = comments[index]!;
-    const candidateMs = parseTimestamp(candidate.createdAt);
-    if (!Number.isFinite(candidateMs)) return null;
-    if (candidateMs < rootMs) {
+    const candidateMilliseconds = parseTimestamp(candidate.createdAt);
+    if (!Number.isFinite(candidateMilliseconds)) return null;
+    if (candidateMilliseconds < rootMilliseconds) {
       root = candidate;
-      rootMs = candidateMs;
+      rootMilliseconds = candidateMilliseconds;
     }
   }
-  return { root, rootMs };
+  return { root, rootMilliseconds };
 }
 
 function hasValidSameHeadThreadDisposition(
@@ -327,7 +327,7 @@ function hasValidSameHeadThreadDisposition(
   }
   const rootInfo = findRootComment(thread.comments);
   if (!rootInfo) return false;
-  const { root, rootMs } = rootInfo;
+  const { root, rootMilliseconds } = rootInfo;
   if (
     root.isMinimized !== false ||
     !isStrictlyUnedited(root) ||
@@ -337,8 +337,8 @@ function hasValidSameHeadThreadDisposition(
   }
   return thread.comments.some((comment) => {
     if (comment.id === root.id) return false;
-    const replyMs = parseTimestamp(comment.createdAt);
-    if (!Number.isFinite(replyMs) || replyMs <= rootMs) return false;
+    const replyMilliseconds = parseTimestamp(comment.createdAt);
+    if (!Number.isFinite(replyMilliseconds) || replyMilliseconds <= rootMilliseconds) return false;
     if (comment.isMinimized !== false || !isStrictlyUnedited(comment)) return false;
     if (!isTrustedOperatorActor(comment.author, trustedIds)) return false;
     const cleanedBody = stripComments(comment.body);
@@ -375,9 +375,9 @@ export function hasValidSameHeadCodeDispositions(input: SameHeadCodeDispositionI
     if (!isSafePositiveId(actorId)) return false;
     trustedIds.add(actorId);
   }
-  const baseChangeMs =
+  const baseChangeMilliseconds =
     input.latestBaseChangeAt === null ? null : parseTimestamp(input.latestBaseChangeAt);
-  if (baseChangeMs !== null && !Number.isFinite(baseChangeMs)) return false;
+  if (baseChangeMilliseconds !== null && !Number.isFinite(baseChangeMilliseconds)) return false;
 
   const knownCommitOids = new Set<string>();
   const oldCommitReviewIds = new Set<string>();
@@ -428,9 +428,13 @@ export function hasValidSameHeadCodeDispositions(input: SameHeadCodeDispositionI
     ) {
       return false;
     }
-    if (baseChangeMs !== null) {
-      const submittedMs = parseTimestamp(review.submittedAt);
-      if (!Number.isFinite(submittedMs) || submittedMs <= baseChangeMs) return false;
+    if (baseChangeMilliseconds !== null) {
+      const submittedMilliseconds = parseTimestamp(review.submittedAt);
+      if (
+        !Number.isFinite(submittedMilliseconds) ||
+        submittedMilliseconds <= baseChangeMilliseconds
+      )
+        return false;
     }
     const securityPrefix = input.matchCleanSecurityBody(review.body);
     if (securityPrefix !== null) {
