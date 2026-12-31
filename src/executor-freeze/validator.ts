@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { ExecutorFreezeConfig } from "../config.ts";
 import { readRegularFileBytesNoFollow } from "../fs-security.ts";
-import { isFrozenExecutorPath } from "./executor-policy.ts";
+import { isFrozenExecutorPath } from "./policy.ts";
 import {
   collectRegularDirectoryFiles,
   extractBarePackageName,
@@ -13,8 +13,8 @@ import {
   verifyCanonicalFrozenFile,
   verifyCanonicalRegularFile,
   verifyCanonicalRoot,
-} from "./executor-resolver.ts";
-import { extractModuleSpecifiers, type ExtractedModuleSpecifiers } from "./executor-specifiers.ts";
+} from "./resolver.ts";
+import { extractModuleSpecifiers, type ExtractedModuleSpecifiers } from "./specifiers.ts";
 
 export {
   collectRegularDirectoryFiles,

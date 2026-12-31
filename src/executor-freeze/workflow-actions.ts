@@ -2,14 +2,14 @@ import { lstatSync, readdirSync, type Stats } from "node:fs";
 import path from "node:path";
 import type { ExecutorFreezeConfig } from "../config.ts";
 import { readRegularFileBytesNoFollow } from "../fs-security.ts";
-import { isDangerousWorkflowEnvironmentKey } from "./executor-environment.ts";
-import { isPlainRecord, parseStrictYamlObject } from "./executor-yaml.ts";
+import { isDangerousWorkflowEnvironmentKey } from "./environment.ts";
+import { isPlainRecord, parseStrictYamlObject } from "./yaml.ts";
 import {
   SOURCE_FILE_PATTERN,
   toPosixRelative,
   verifyCanonicalFrozenDirectory,
   verifyCanonicalFrozenFile,
-} from "./executor-validator.ts";
+} from "./validator.ts";
 import {
   isLocalWorkflowUsesPath,
   isUnsafeRelativePath,
@@ -17,7 +17,7 @@ import {
   validateRemoteUsesPin,
   validateUsesValue,
   type LocalActionContext,
-} from "./executor-workflow-expressions.ts";
+} from "./workflow-expressions.ts";
 
 export {
   isLocalWorkflowUsesPath,

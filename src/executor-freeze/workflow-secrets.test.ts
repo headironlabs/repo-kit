@@ -4,11 +4,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { ExecutorFreezeConfig } from "../config.ts";
-import { validateExecutorFreeze } from "./executor-workflow.ts";
+import { validateExecutorFreeze } from "./workflow.ts";
 import {
   evaluateWorkflowSecurityPolicy,
   validateConfiguredWorkflowInventory,
-} from "./executor-workflow-secrets.ts";
+} from "./workflow-secrets.ts";
 
 const BASE_CONFIG: ExecutorFreezeConfig = {
   mode: "directory-lock",

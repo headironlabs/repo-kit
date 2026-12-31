@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, relative, resolve } from "node:path";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -8,13 +8,25 @@ import * as executorFreeze from "./index.ts";
 
 const MODULE_DIRECTORY = dirname(fileURLToPath(import.meta.url));
 const ALLOWED_DIRECT_EXPORTS = new Set([
-  "../review-approval/check-executor-freeze-cli.ts",
-  "../review-approval/executor-policy.ts",
-  "../review-approval/executor-validator.ts",
-  "../review-approval/executor-workflow-secrets.ts",
-  "../review-approval/executor-workflow.ts",
+  "./cli.ts",
+  "./policy.ts",
+  "./workflow-secrets.ts",
+  "./workflow.ts",
 ]);
+const EXPECTED_EXPORT_KEYS = [
+  "DEFAULT_FORBIDDEN_LIFECYCLE_SCRIPTS",
+  "DEFAULT_FROZEN_PACKAGE_JSON_FIELDS",
+  "TRUSTED_NON_PULL_REQUEST_WORKFLOW_EVENTS",
+  "evaluateExecutorChanges",
+  "evaluatePackageJsonPolicy",
+  "evaluateWorkflowSecurityPolicy",
+  "isFrozenExecutorPath",
+  "runCheckExecutorFreezeCli",
+  "validateExecutorFreeze",
+  "validateWorkflowPrivilegedSecrets",
+];
 const FORBIDDEN_TRANSITIVE_SEGMENTS = [
+  "review-approval",
   "simulator",
   "workflow-runner",
   "pull-request-evaluator",
@@ -55,24 +67,15 @@ function collectTransitiveLocalImports(entryPath: string): string[] {
 }
 
 describe("executor-freeze barrel", () => {
-  it("re-exports policy, validator, workflow, secret, and CLI modules", () => {
+  it("re-exports only the intentional high-level public API", () => {
+    assert.deepEqual(Object.keys(executorFreeze).sort(), EXPECTED_EXPORT_KEYS);
     for (const exportName of [
       "isFrozenExecutorPath",
       "evaluateExecutorChanges",
       "evaluatePackageJsonPolicy",
-      "parseStrictJsonObject",
-      "checkTransitiveClosure",
-      "collectFrozenClosureRoots",
-      "extractModuleSpecifiers",
-      "checkWorkflowFiles",
-      "parseStrictYamlObject",
       "validateExecutorFreeze",
-      "extractWorkflowTriggers",
-      "findUntrustedWorkflowTriggers",
       "validateWorkflowPrivilegedSecrets",
-      "isConfiguredNonPullRequestWorkflow",
       "evaluateWorkflowSecurityPolicy",
-      "validateConfiguredWorkflowInventory",
       "runCheckExecutorFreezeCli",
     ]) {
       assert.equal(
@@ -81,14 +84,26 @@ describe("executor-freeze barrel", () => {
         `Expected executor-freeze export "${exportName}" to be a function`,
       );
     }
+    assert.ok(Array.isArray(executorFreeze.DEFAULT_FROZEN_PACKAGE_JSON_FIELDS));
+    assert.ok(Array.isArray(executorFreeze.DEFAULT_FORBIDDEN_LIFECYCLE_SCRIPTS));
     assert.ok(executorFreeze.TRUSTED_NON_PULL_REQUEST_WORKFLOW_EVENTS instanceof Set);
-    assert.ok(executorFreeze.DANGEROUS_WORKFLOW_ENV_KEYS instanceof Set);
   });
 
-  it("restricts direct exports and excludes simulator and review-approval protocol modules", () => {
+  it("restricts direct exports and keeps the directory independent of review-approval", () => {
     const entryPath = resolve(MODULE_DIRECTORY, "index.ts");
     const directSpecifiers = collectRelativeSpecifiers(entryPath);
     assert.deepEqual(new Set(directSpecifiers), ALLOWED_DIRECT_EXPORTS);
+
+    for (const fileName of readdirSync(MODULE_DIRECTORY)) {
+      if (!fileName.endsWith(".ts")) continue;
+      const specifiers = collectRelativeSpecifiers(join(MODULE_DIRECTORY, fileName));
+      for (const specifier of specifiers) {
+        assert.ok(
+          !(specifier.startsWith("..") && specifier.includes("review-approval")),
+          `executor-freeze file "${fileName}" must not import "${specifier}"`,
+        );
+      }
+    }
 
     const reachable = collectTransitiveLocalImports(entryPath);
     assert.ok(reachable.length >= 5, "Expected executor-freeze transitive graph to be populated");

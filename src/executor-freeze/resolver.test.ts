@@ -24,7 +24,7 @@ import {
   verifyCanonicalFrozenFile,
   verifyCanonicalRegularFile,
   verifyCanonicalRoot,
-} from "./executor-resolver.ts";
+} from "./resolver.ts";
 
 const FREEZE_CONFIG: ExecutorFreezeConfig = {
   mode: "directory-lock",

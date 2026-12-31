@@ -1,5 +1,5 @@
 import type { ExecutorFreezeConfig } from "../config.ts";
-import { isPlainRecord } from "./executor-yaml.ts";
+import { isPlainRecord } from "./yaml.ts";
 
 export const TRUSTED_NON_PULL_REQUEST_WORKFLOW_EVENTS = new Set([
   "workflow_dispatch",

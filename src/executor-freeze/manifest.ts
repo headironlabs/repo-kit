@@ -16,7 +16,7 @@ import {
   getEffectiveFrozenPackageJsonFields,
   isFrozenExecutorPath,
   parseStrictJsonObject,
-} from "./executor-policy.ts";
+} from "./policy.ts";
 import {
   SOURCE_FILE_PATTERN,
   STRICT_NODE_SHEBANG_PATTERN,
@@ -24,7 +24,7 @@ import {
   toPosixRelative,
   verifyCanonicalFrozenFile,
   verifyCanonicalRegularFile,
-} from "./executor-validator.ts";
+} from "./validator.ts";
 
 export interface CheckManifestOptions {
   readonly nonScriptKeysLocked?: boolean;

@@ -1,5 +1,5 @@
 import type { CheckRunSummary, WorkflowRunSummary } from "./ci-verification.ts";
-import type { PackageJsonDiffInput } from "./executor-policy.ts";
+import type { PackageJsonDiffInput } from "../executor-freeze/policy.ts";
 import * as gh from "./github-client.ts";
 import type { CubicCheckRunEvidence } from "./provider-cubic.ts";
 import {

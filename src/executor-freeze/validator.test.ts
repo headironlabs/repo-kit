@@ -4,11 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { ExecutorFreezeConfig } from "../config.ts";
-import {
-  checkTransitiveClosure,
-  collectFrozenClosureRoots,
-  toPosixRelative,
-} from "./executor-validator.ts";
+import { checkTransitiveClosure, collectFrozenClosureRoots, toPosixRelative } from "./validator.ts";
 
 function createConfig(overrides: Partial<ExecutorFreezeConfig> = {}): ExecutorFreezeConfig {
   return {

@@ -1,7 +1,7 @@
 import { type Dirent, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import type { ExecutorFreezeConfig } from "../config.ts";
-import { isFrozenExecutorPath, parseStrictJsonObject } from "./executor-policy.ts";
+import { isFrozenExecutorPath, parseStrictJsonObject } from "./policy.ts";
 
 export const INDEX_EXTENSIONS = [
   ".ts",

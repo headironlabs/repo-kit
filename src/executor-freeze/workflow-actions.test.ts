@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { ExecutorFreezeConfig } from "../config.ts";
-import { parseStrictYamlObject } from "./executor-yaml.ts";
+import { parseStrictYamlObject } from "./yaml.ts";
 import {
   checkEnvironmentMapping,
   inspectLocalAction,
@@ -12,8 +12,8 @@ import {
   resolveWorkingDirectory,
   validateUsesValue,
   type WorkflowScanState,
-} from "./executor-workflow-actions.ts";
-import { substituteActionPathExpressions } from "./executor-workflow-expressions.ts";
+} from "./workflow-actions.ts";
+import { substituteActionPathExpressions } from "./workflow-expressions.ts";
 
 function createConfiguration(overrides: Partial<ExecutorFreezeConfig> = {}): ExecutorFreezeConfig {
   return {

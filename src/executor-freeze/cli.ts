@@ -3,7 +3,7 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadRepoKitConfig } from "../config-loader.ts";
-import { validateExecutorFreeze } from "./executor-workflow.ts";
+import { validateExecutorFreeze } from "./workflow.ts";
 
 export interface ExecutorFreezeCliIo {
   readonly writeStdout: (text: string) => void;

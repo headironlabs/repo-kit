@@ -1,5 +1,5 @@
-import { isPlainRecord } from "./executor-yaml.ts";
-import { findBalancedExpressionEnd } from "./executor-workflow-expressions.ts";
+import { isPlainRecord } from "./yaml.ts";
+import { findBalancedExpressionEnd } from "./workflow-expressions.ts";
 
 const CODE_EVALUATING_INPUT_KEYS = new Set([
   "script",

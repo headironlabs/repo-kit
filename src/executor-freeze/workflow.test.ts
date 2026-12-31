@@ -9,7 +9,7 @@ import {
   DANGEROUS_WORKFLOW_ENV_KEYS,
   parseStrictYamlObject,
   validateExecutorFreeze,
-} from "./executor-workflow.ts";
+} from "./workflow.ts";
 
 const PINNED_SHA = "0123456789abcdef0123456789abcdef01234567";
 const PINNED_DIGEST = `sha256:${"a".repeat(64)}`;
