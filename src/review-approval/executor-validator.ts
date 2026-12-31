@@ -37,7 +37,7 @@ export const TEST_FILE_PATTERN = /\.test\.[cm]?[jt]sx?$/i;
 const BINARY_EXTENSION_PATTERN = /\.(?:node|wasm)$/i;
 const INERT_EXTENSION_PATTERN =
   /\.(?:json|jsonc|ya?ml|toml|lock|md|txt|sh|bash|zsh|sql|css|html|svg|png|jpe?g|webp|otf|woff2?)$/i;
-const STRICT_NODE_SHEBANG_PATTERN =
+export const STRICT_NODE_SHEBANG_PATTERN =
   /^#!\s*(?:\/usr\/bin\/env\s+node|\/(?:usr\/)?(?:local\/)?bin\/node)\s*$/;
 const ROOT_METADATA_BASENAMES = new Set([
   "LICENSE",

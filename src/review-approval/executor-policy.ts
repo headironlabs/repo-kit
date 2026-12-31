@@ -37,8 +37,13 @@ export const DEFAULT_FORBIDDEN_LIFECYCLE_SCRIPTS = [
   "pnpm:devPreinstall",
 ] as const;
 
-const DEFAULT_ALLOWED_ROOT_FILES = ["README.md", "AGENTS.md", "LICENSE", "package.json"] as const;
-const DEFAULT_ALLOWED_SUBDIRECTORY_ROOTS = ["docs", "packages", "apps", "src"] as const;
+export const DEFAULT_ALLOWED_ROOT_FILES = [
+  "README.md",
+  "AGENTS.md",
+  "LICENSE",
+  "package.json",
+] as const;
+export const DEFAULT_ALLOWED_SUBDIRECTORY_ROOTS = ["docs", "packages", "apps", "src"] as const;
 const DEFAULT_ALLOWED_DOCS_EXTENSIONS = [
   ".md",
   ".svg",

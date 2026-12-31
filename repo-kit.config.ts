@@ -58,12 +58,14 @@ export default defineRepoKitConfig({
     },
     executorFreeze: {
       mode: "directory-lock",
+      allowedSubdirectoryRoots: [],
       exactFiles: [
         ".markdownlint.jsonc",
         ".prettierignore",
         ".prettierrc.json",
         ".tool-versions",
         "cubic.yaml",
+        "package.json",
         "pnpm-lock.yaml",
         "pnpm-workspace.yaml",
         "repo-kit.config.ts",
