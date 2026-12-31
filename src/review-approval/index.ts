@@ -39,26 +39,16 @@ export {
   type WorkflowRunSummary,
 } from "./eligibility.ts";
 export { verifyCubicReviewPublication } from "./review-publication.ts";
-export * from "./executor-policy.ts";
 export {
-  SOURCE_FILE_PATTERN,
-  TEST_FILE_PATTERN,
-  checkTransitiveClosure,
-  collectFrozenClosureRoots,
-  extractModuleSpecifiers,
-  verifyCanonicalFrozenDirectory,
-  verifyCanonicalFrozenFile,
-  verifyCanonicalRegularFile,
-  verifyCanonicalRoot,
-  type ExtractedModuleSpecifiers,
-} from "./executor-validator.ts";
-export {
-  DANGEROUS_WORKFLOW_ENV_KEYS,
-  checkWorkflowFiles,
-  parseStrictYamlObject,
+  DEFAULT_FORBIDDEN_LIFECYCLE_SCRIPTS,
+  DEFAULT_FROZEN_PACKAGE_JSON_FIELDS,
+  evaluateExecutorChanges,
+  evaluatePackageJsonPolicy,
+  isFrozenExecutorPath,
   validateExecutorFreeze,
-  type WorkflowScanState,
-} from "./executor-workflow.ts";
+  type ExecutorChangeInput,
+  type PackageJsonDiffInput,
+} from "../executor-freeze/index.ts";
 export {
   DEFAULT_GITHUB_API_BASE_URL,
   GitHubHttpError,

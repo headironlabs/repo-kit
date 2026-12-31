@@ -12,12 +12,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { ExecutorFreezeConfig } from "../config.ts";
-import {
-  checkManifestFile,
-  readManifestObject,
-  registerFrozenNodeEntrypoint,
-} from "./executor-manifest.ts";
-import { isFrozenExecutorPath } from "./executor-policy.ts";
+import { checkManifestFile, readManifestObject, registerFrozenNodeEntrypoint } from "./manifest.ts";
+import { isFrozenExecutorPath } from "./policy.ts";
 
 function createConfig(overrides: Partial<ExecutorFreezeConfig> = {}): ExecutorFreezeConfig {
   return {

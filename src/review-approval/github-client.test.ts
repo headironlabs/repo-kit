@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { ExecutorFreezeConfig } from "../config.ts";
-import { evaluateExecutorChanges } from "./executor-policy.ts";
+import { evaluateExecutorChanges } from "../executor-freeze/policy.ts";
 import {
   GitHubHttpError,
   fetchBranchPolicy,

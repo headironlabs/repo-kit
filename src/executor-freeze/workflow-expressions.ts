@@ -1,5 +1,5 @@
 import path from "node:path";
-import { isInsideCanonicalRoot, verifyCanonicalFrozenDirectory } from "./executor-validator.ts";
+import { isInsideCanonicalRoot, verifyCanonicalFrozenDirectory } from "./validator.ts";
 
 export interface LocalActionContext {
   readonly actionRelative: string;

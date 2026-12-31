@@ -7,10 +7,6 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { defineRepoKitConfig } from "../config.ts";
 import { runApprovePullRequestCli, type ApprovePullRequestCliIo } from "./approve-pr-cli.ts";
-import {
-  runCheckExecutorFreezeCli,
-  type ExecutorFreezeCliIo,
-} from "./check-executor-freeze-cli.ts";
 import { readStaticRepoKitConfig } from "../config-loader.ts";
 
 const PINNED_HEAD_SHA = "0123456789abcdef0123456789abcdef01234567";
@@ -28,7 +24,7 @@ async function withTemporaryDirectory(
 }
 
 function createMemoryIo(): {
-  readonly io: ExecutorFreezeCliIo & ApprovePullRequestCliIo;
+  readonly io: ApprovePullRequestCliIo;
   readonly stdout: string[];
   readonly stderr: string[];
 } {
@@ -90,26 +86,6 @@ function configSourceWithFreeze(options?: {
   ].join("\n");
 }
 
-function writeMinimalFreezeRepository(root: string, toolSource: string): void {
-  mkdirSync(join(root, "tools"), { recursive: true });
-  mkdirSync(join(root, ".github/workflows"), { recursive: true });
-  writeFileSync(
-    join(root, "package.json"),
-    JSON.stringify({
-      packageManager: "pnpm@12.25.1",
-      engines: { node: ">=26 <27" },
-      scripts: { "check:preflight": "node tools/check.ts" },
-    }),
-    "utf8",
-  );
-  writeFileSync(join(root, "tools/check.ts"), toolSource, "utf8");
-  writeFileSync(
-    join(root, ".github/workflows/ci.yml"),
-    "name: CI\non: pull_request\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node --run=check:preflight\n",
-    "utf8",
-  );
-}
-
 describe("defineRepoKitConfig allowedDynamicImportFiles validation", () => {
   it("accepts unique normalized paths and rejects duplicates or traversal", () => {
     const baseReview = {
@@ -167,82 +143,6 @@ describe("defineRepoKitConfig allowedDynamicImportFiles validation", () => {
       );
     }
   });
-});
-
-describe("runCheckExecutorFreezeCli", () => {
-  it("exits 0 on a clean repository and respects custom --config", () =>
-    withTemporaryDirectory("repo-kit-freeze-cli-ok-", async (root) => {
-      writeMinimalFreezeRepository(root, 'import { parse } from "yaml";\nexport { parse };\n');
-      mkdirSync(join(root, "config"), { recursive: true });
-      writeFileSync(join(root, "repo-kit.config.ts"), configSourceWithFreeze(), "utf8");
-      writeFileSync(join(root, "config/custom.config.ts"), configSourceWithFreeze(), "utf8");
-
-      const defaultCapture = createMemoryIo();
-      assert.equal(await runCheckExecutorFreezeCli(["--root", root], defaultCapture.io), 0);
-      assert.match(defaultCapture.stdout.join(""), /0 problems/);
-      assert.equal(defaultCapture.stderr.length, 0);
-
-      const customCapture = createMemoryIo();
-      assert.equal(
-        await runCheckExecutorFreezeCli(
-          ["--root", root, "--config", "config/custom.config.ts"],
-          customCapture.io,
-        ),
-        0,
-      );
-      assert.match(customCapture.stdout.join(""), /0 problems/);
-    }));
-
-  it("exits 1 and prints deterministic diagnostics on freeze problems", () =>
-    withTemporaryDirectory("repo-kit-freeze-cli-fail-", async (root) => {
-      writeMinimalFreezeRepository(root, 'import "unallowlisted-package";\n');
-      writeFileSync(join(root, "repo-kit.config.ts"), configSourceWithFreeze(), "utf8");
-
-      const capture = createMemoryIo();
-      assert.equal(await runCheckExecutorFreezeCli(["--root", root], capture.io), 1);
-      assert.match(capture.stdout.join(""), /unallowlisted package "unallowlisted-package"/);
-      assert.match(capture.stderr.join(""), /1 problem/);
-    }));
-
-  it("exits 2 when executorFreeze config is missing or arguments are invalid", () =>
-    withTemporaryDirectory("repo-kit-freeze-cli-config-", async (root) => {
-      writeFileSync(
-        join(root, "repo-kit.config.ts"),
-        configSourceWithFreeze({ includeReviewApproval: false }),
-        "utf8",
-      );
-      const missingCapture = createMemoryIo();
-      assert.equal(await runCheckExecutorFreezeCli(["--root", root], missingCapture.io), 2);
-      assert.match(missingCapture.stderr.join(""), /missing reviewApproval\.executorFreeze/);
-
-      for (const badArgs of [
-        ["--unknown"],
-        ["--root"],
-        ["--config", "--root"],
-        ["--root", root, "--root", root],
-        ["--config", "a.ts", "--config", "b.ts"],
-        ["--root", "bad\0root"],
-        ["unexpected-positional"],
-      ]) {
-        const capture = createMemoryIo();
-        assert.equal(await runCheckExecutorFreezeCli(badArgs, capture.io), 2);
-        assert.equal(capture.stdout.length, 0);
-        assert.ok(capture.stderr.join("").trim().length > 0);
-      }
-    }));
-
-  it("executes directly through a symlinked entrypoint", () =>
-    withTemporaryDirectory("repo-kit-freeze-cli-link-", async (root) => {
-      if (process.platform === "win32") return;
-      const realCliPath = fileURLToPath(new URL("./check-executor-freeze-cli.ts", import.meta.url));
-      const symlinkPath = join(root, "check-executor-freeze-link.ts");
-      symlinkSync(realCliPath, symlinkPath);
-      const outcome = spawnSync(process.execPath, [symlinkPath, "--unknown"], {
-        encoding: "utf8",
-      });
-      assert.equal(outcome.status, 2);
-      assert.match(outcome.stderr, /Unknown or unexpected argument/);
-    }));
 });
 
 describe("runApprovePullRequestCli", () => {

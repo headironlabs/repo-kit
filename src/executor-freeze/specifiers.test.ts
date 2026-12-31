@@ -4,7 +4,7 @@ import {
   extractBarePackageName,
   extractModuleSpecifiers,
   UNSAFE_SPECIFIER_PATTERN,
-} from "./executor-specifiers.ts";
+} from "./specifiers.ts";
 
 describe("executor module specifiers: syntax forms", () => {
   it("extracts static imports, re-exports, import type, and reference paths", () => {

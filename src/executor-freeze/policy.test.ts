@@ -6,7 +6,7 @@ import {
   evaluatePackageJsonPolicy,
   isFrozenExecutorPath,
   parseStrictJsonObject,
-} from "./executor-policy.ts";
+} from "./policy.ts";
 
 const FREEZE_CONFIG: ExecutorFreezeConfig = {
   mode: "directory-lock",

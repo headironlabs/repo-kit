@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { ExecutorFreezeConfig } from "../config.ts";
-import { checkWorkflowFiles } from "./executor-workflow.ts";
+import { checkWorkflowFiles } from "./workflow.ts";
 
 const PINNED_SHA = "0123456789abcdef0123456789abcdef01234567";
 

@@ -8,7 +8,7 @@ import {
   type RequiredChecksInput,
   type WorkflowRunSummary,
 } from "./ci-verification.ts";
-import { evaluateExecutorChanges, type ExecutorChangeInput } from "./executor-policy.ts";
+import { evaluateExecutorChanges, type ExecutorChangeInput } from "../executor-freeze/policy.ts";
 import { asObject } from "./github-client.ts";
 import {
   evaluateAcceptedProviders,

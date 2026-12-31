@@ -13,8 +13,8 @@ import {
   type RequiredCheck,
   type WorkflowRunSummary,
 } from "./eligibility.ts";
-import { isFrozenExecutorPath } from "./executor-policy.ts";
-import { validateExecutorFreeze } from "./executor-workflow.ts";
+import { isFrozenExecutorPath } from "../executor-freeze/policy.ts";
+import { validateExecutorFreeze } from "../executor-freeze/workflow.ts";
 import {
   asObject,
   fetchBranchPolicy,

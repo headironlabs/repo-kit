@@ -1,19 +1,15 @@
 import { readdirSync, realpathSync } from "node:fs";
 import type { ExecutorFreezeConfig } from "../config.ts";
-import { checkContainerOptions, DANGEROUS_WORKFLOW_ENV_KEYS } from "./executor-environment.ts";
-import {
-  checkManifestFile,
-  readManifestObject,
-  registerFrozenNodeEntrypoint,
-} from "./executor-manifest.ts";
-import { hasZeroMutableCodeDirectories, isFrozenExecutorPath } from "./executor-policy.ts";
+import { checkContainerOptions, DANGEROUS_WORKFLOW_ENV_KEYS } from "./environment.ts";
+import { checkManifestFile, readManifestObject, registerFrozenNodeEntrypoint } from "./manifest.ts";
+import { hasZeroMutableCodeDirectories, isFrozenExecutorPath } from "./policy.ts";
 import {
   checkTransitiveClosure,
   collectFrozenClosureRoots,
   toPosixRelative,
   verifyCanonicalFrozenDirectory,
   verifyCanonicalFrozenFile,
-} from "./executor-validator.ts";
+} from "./validator.ts";
 import {
   checkEnvironmentMapping,
   compareDeterministicNames,
@@ -25,19 +21,19 @@ import {
   type CompositeStepValidator,
   type LocalActionContext,
   type WorkflowScanState,
-} from "./executor-workflow-actions.ts";
+} from "./workflow-actions.ts";
 import {
   hasDisallowedRunExpression,
   validateContainerImage,
   validateRemoteUsesPin,
-} from "./executor-workflow-expressions.ts";
-import { isDisallowedRemoteAction, validateActionInputs } from "./executor-workflow-inputs.ts";
+} from "./workflow-expressions.ts";
+import { isDisallowedRemoteAction, validateActionInputs } from "./workflow-inputs.ts";
 import {
   evaluateWorkflowSecurityPolicy,
   isConfiguredNonPullRequestWorkflow,
   validateConfiguredWorkflowInventory,
-} from "./executor-workflow-secrets.ts";
-import { isPlainRecord, parseStrictYamlObject } from "./executor-yaml.ts";
+} from "./workflow-secrets.ts";
+import { isPlainRecord, parseStrictYamlObject } from "./yaml.ts";
 
 export { DANGEROUS_WORKFLOW_ENV_KEYS, parseStrictYamlObject, type WorkflowScanState };
 

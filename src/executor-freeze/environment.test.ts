@@ -6,7 +6,7 @@ import {
   DANGEROUS_ENVIRONMENT_PREFIX_PATTERNS,
   DANGEROUS_WORKFLOW_ENV_KEYS,
   isDangerousWorkflowEnvironmentKey,
-} from "./executor-environment.ts";
+} from "./environment.ts";
 
 describe("dangerous workflow environment key classification", () => {
   it("classifies expanded dangerous keys, config keys, and prefix patterns", () => {
