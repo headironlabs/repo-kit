@@ -1,7 +1,11 @@
 import { readdirSync, realpathSync } from "node:fs";
 import type { ExecutorFreezeConfig } from "../config.ts";
 import { checkContainerOptions, DANGEROUS_WORKFLOW_ENV_KEYS } from "./executor-environment.ts";
-import { checkManifestFile } from "./executor-manifest.ts";
+import {
+  checkManifestFile,
+  readManifestObject,
+  registerFrozenNodeEntrypoint,
+} from "./executor-manifest.ts";
 import {
   checkTransitiveClosure,
   collectFrozenClosureRoots,
@@ -36,6 +40,134 @@ export { DANGEROUS_WORKFLOW_ENV_KEYS, parseStrictYamlObject, type WorkflowScanSt
 
 const WORKFLOW_FILE_PATTERN = /\.ya?ml$/i;
 const ALLOWED_WORKFLOW_SHELLS = new Set(["bash", "sh"]);
+const DIRECT_NODE_COMMAND_PATTERN = /^node ([A-Za-z0-9_./-]+)$/;
+const ACTION_PATH_NODE_COMMAND_PATTERN =
+  /^node (?:"\$\{\{\s*github\.action_path\s*\}\}\/([A-Za-z0-9_./-]+)"|\$\{\{\s*github\.action_path\s*\}\}\/([A-Za-z0-9_./-]+))$/;
+const NODE_RUN_SCRIPT_PATTERN = /^node --run(?:=| )([A-Za-z0-9:_-]+)$/;
+const UBUNTU_RUNNER_PATTERN = /^ubuntu-/i;
+
+function isSafeRelativeEntrypoint(target: string): boolean {
+  if (!target || target.startsWith("/") || target.endsWith("/")) return false;
+  return !target.split("/").some((segment) => !segment || segment === "." || segment === "..");
+}
+
+function validateEntrypointClosureRun(
+  state: WorkflowScanState,
+  rawCommand: string,
+  stepDirectory: string,
+  stepLabel: string,
+  actionContext: LocalActionContext | undefined,
+  seenScripts: Set<string>,
+): void {
+  const trimmed = rawCommand.trim();
+  if (!trimmed || rawCommand.includes("\r") || rawCommand.includes("\n")) {
+    state.problems.push(
+      `${stepLabel} in entrypoint-closure mode must use canonical "node <frozen-script>" or "node --run=<frozen-package-script>" (use mode "directory-lock" or a frozen local action for shell scripts)`,
+    );
+    return;
+  }
+  if (actionContext !== undefined) {
+    const actionMatch = ACTION_PATH_NODE_COMMAND_PATTERN.exec(trimmed);
+    if (actionMatch) {
+      const target = actionMatch[1] ?? actionMatch[2]!;
+      if (!isSafeRelativeEntrypoint(target)) {
+        state.problems.push(`${stepLabel} uses invalid or unsafe entrypoint path "${target}"`);
+        return;
+      }
+      registerFrozenNodeEntrypoint(
+        state.canonicalRoot,
+        actionContext.actionDirectory,
+        target,
+        stepLabel,
+        state.config,
+        state.explicitEntrypoints,
+        state.problems,
+      );
+      return;
+    }
+  }
+  const directMatch = DIRECT_NODE_COMMAND_PATTERN.exec(trimmed);
+  if (directMatch) {
+    const target = directMatch[1]!;
+    if (!isSafeRelativeEntrypoint(target)) {
+      state.problems.push(`${stepLabel} uses invalid or unsafe entrypoint path "${target}"`);
+      return;
+    }
+    registerFrozenNodeEntrypoint(
+      state.canonicalRoot,
+      stepDirectory,
+      target,
+      stepLabel,
+      state.config,
+      state.explicitEntrypoints,
+      state.problems,
+    );
+    return;
+  }
+  const runScriptMatch = NODE_RUN_SCRIPT_PATTERN.exec(trimmed);
+  if (runScriptMatch && actionContext === undefined && stepDirectory === state.canonicalRoot) {
+    const scriptName = runScriptMatch[1]!;
+    if (!state.config.exactFiles.includes("package.json")) {
+      state.problems.push(
+        `${stepLabel} in entrypoint-closure mode uses "node --run=${scriptName}" without "package.json" in exactFiles`,
+      );
+      return;
+    }
+    if (!state.config.frozenPackageJsonScripts.includes(scriptName)) {
+      state.problems.push(
+        `${stepLabel} in entrypoint-closure mode uses unfrozen package.json script "${scriptName}"`,
+      );
+      return;
+    }
+    if (seenScripts.has(scriptName)) {
+      state.problems.push(
+        `${stepLabel} in entrypoint-closure mode has cyclic package.json script "${scriptName}"`,
+      );
+      return;
+    }
+    const loaded = readManifestObject(
+      state.canonicalRoot,
+      "package.json",
+      state.config,
+      true,
+      state.problems,
+    );
+    if (!loaded || !Object.hasOwn(loaded.manifest, "scripts")) return;
+    if (!isPlainRecord(loaded.manifest.scripts)) return;
+    const scripts = loaded.manifest.scripts;
+    for (const prefix of ["pre", "post"] as const) {
+      if (Object.hasOwn(scripts, `${prefix}${scriptName}`)) {
+        state.problems.push(
+          `${stepLabel} in entrypoint-closure mode forbids hook "${prefix}${scriptName}" in package.json`,
+        );
+        return;
+      }
+    }
+    if (!Object.hasOwn(scripts, scriptName) || typeof scripts[scriptName] !== "string") {
+      state.problems.push(
+        `${stepLabel} in entrypoint-closure mode references missing or non-string package.json script "${scriptName}"`,
+      );
+      return;
+    }
+    seenScripts.add(scriptName);
+    try {
+      validateEntrypointClosureRun(
+        state,
+        scripts[scriptName],
+        state.canonicalRoot,
+        `${stepLabel} (package.json script "${scriptName}")`,
+        undefined,
+        seenScripts,
+      );
+    } finally {
+      seenScripts.delete(scriptName);
+    }
+    return;
+  }
+  state.problems.push(
+    `${stepLabel} in entrypoint-closure mode must use canonical "node <frozen-script>" or "node --run=<frozen-package-script>" (use mode "directory-lock" or a frozen local action for shell scripts)`,
+  );
+}
 
 function checkContainerSpecification(
   rawContainer: unknown,
@@ -93,17 +225,19 @@ const validateCompositeStepsAdapter: CompositeStepValidator = (
   state,
   steps,
   defaultDirectory,
-  _defaultShell,
+  defaultShell,
   label,
   actionContext,
 ) => {
-  validateStepList(state, steps, defaultDirectory, label, actionContext);
+  validateStepList(state, steps, defaultDirectory, defaultShell, false, label, actionContext);
 };
 
 function validateStepList(
   state: WorkflowScanState,
   steps: readonly unknown[],
   defaultDirectory: string,
+  defaultShell: unknown,
+  isUbuntuRunner: boolean,
   label: string,
   actionContext?: LocalActionContext,
 ): void {
@@ -161,13 +295,37 @@ function validateStepList(
     ) {
       continue;
     }
-    resolveWorkingDirectory(
+    const stepDirectory = resolveWorkingDirectory(
       rawStep["working-directory"],
       defaultDirectory,
       state.canonicalRoot,
       actionContext,
       stepLabel,
       state.problems,
+    );
+    if (state.config.mode !== "entrypoint-closure" || !stepDirectory) continue;
+    const effectiveShell = rawStep.shell !== undefined ? rawStep.shell : defaultShell;
+    if (effectiveShell === undefined) {
+      if (actionContext === undefined && !isUbuntuRunner) {
+        state.problems.push(
+          `${stepLabel} in entrypoint-closure mode must specify an explicit POSIX shell ("bash" or "sh")`,
+        );
+        continue;
+      }
+    } else if (
+      typeof effectiveShell !== "string" ||
+      !ALLOWED_WORKFLOW_SHELLS.has(effectiveShell.trim()) ||
+      effectiveShell.includes("${{")
+    ) {
+      continue;
+    }
+    validateEntrypointClosureRun(
+      state,
+      rawStep.run,
+      stepDirectory,
+      stepLabel,
+      actionContext,
+      new Set(),
     );
   }
 }
@@ -177,6 +335,7 @@ function validateWorkflowJobs(
   workflow: Record<string, unknown>,
   relativeWorkflow: string,
   workflowDirectory: string,
+  workflowDefaultShell: unknown,
 ): void {
   if (workflow.jobs === undefined) return;
   if (!isPlainRecord(workflow.jobs)) {
@@ -245,7 +404,18 @@ function validateWorkflowJobs(
       state.problems.push(`${jobLabel} steps must be a list`);
       continue;
     }
-    validateStepList(state, rawJob.steps, jobDirectory ?? workflowDirectory, jobLabel);
+    const jobDefaultShell =
+      jobDefaults?.shell !== undefined ? jobDefaults.shell : workflowDefaultShell;
+    const isUbuntuRunner =
+      typeof rawJob["runs-on"] === "string" && UBUNTU_RUNNER_PATTERN.test(rawJob["runs-on"].trim());
+    validateStepList(
+      state,
+      rawJob.steps,
+      jobDirectory ?? workflowDirectory,
+      jobDefaultShell,
+      isUbuntuRunner,
+      jobLabel,
+    );
   }
 }
 
@@ -303,6 +473,7 @@ function inspectWorkflowFile(
       loaded.document,
       relativeWorkflow,
       workflowDirectory ?? state.canonicalRoot,
+      workflowDefaults?.shell,
     );
     state.visitedWorkflows.add(loaded.fullPath);
   } finally {

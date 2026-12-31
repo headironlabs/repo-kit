@@ -10,7 +10,7 @@ const PINNED_SHA = "0123456789abcdef0123456789abcdef01234567";
 
 function createConfiguration(overrides: Partial<ExecutorFreezeConfig> = {}): ExecutorFreezeConfig {
   return {
-    mode: "entrypoint-closure",
+    mode: "directory-lock",
     exactFiles: ["package.json"],
     prefixes: [".github/", "tools/"],
     allowedBareImports: ["yaml"],

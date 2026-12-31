@@ -16,7 +16,7 @@ const PINNED_DIGEST = `sha256:${"a".repeat(64)}`;
 
 function createConfiguration(overrides: Partial<ExecutorFreezeConfig> = {}): ExecutorFreezeConfig {
   return {
-    mode: "entrypoint-closure",
+    mode: "directory-lock",
     exactFiles: ["package.json"],
     prefixes: [".github/", "tools/"],
     allowedBareImports: ["yaml"],
@@ -471,6 +471,126 @@ describe("validateExecutorFreeze end-to-end", () => {
       );
       expectProblems(validateExecutorFreeze(root, configuration), [
         "without a static GitHub environment",
+      ]);
+    });
+  });
+
+  it("rejects unfrozen, non-canonical, and unseeded run targets in entrypoint-closure mode", () => {
+    withTemporaryRepository((root) => {
+      writeTextFile(root, "src/unfrozen.ts", "export const ok = false;\n");
+      writeTextFile(root, "tools/script.sh", "#!/bin/sh\necho hi\n");
+      writeTextFile(root, "tools/check.ts", "export const ok = true;\n");
+      writeTextFile(
+        root,
+        "package.json",
+        JSON.stringify({
+          packageManager: "pnpm@12.25.1",
+          engines: { node: ">=26 <27" },
+          scripts: { "check:preflight": "node src/unfrozen.ts" },
+        }),
+      );
+      writeTextFile(
+        root,
+        ".github/workflows/ci.yml",
+        `name: CI
+on: pull_request
+jobs:
+  bad-direct:
+    runs-on: ubuntu-latest
+    steps:
+      - run: node src/unfrozen.ts
+      - run: bash tools/script.sh
+      - run: node --require ./src/evil.cjs tools/check.ts
+      - run: |
+          node tools/check.ts
+          echo extra
+      - run: node --run=unfrozen
+      - run: node --run=check:preflight
+  bad-shell:
+    runs-on: windows-latest
+    steps:
+      - run: node tools/check.ts
+`,
+      );
+      expectProblems(
+        validateExecutorFreeze(root, createConfiguration({ mode: "entrypoint-closure" })),
+        [
+          'non-frozen file "src/unfrozen.ts"',
+          'must use canonical "node <frozen-script>" or "node --run=<frozen-package-script>"',
+          'uses unfrozen package.json script "unfrozen"',
+          'must specify an explicit POSIX shell ("bash" or "sh")',
+        ],
+      );
+
+      writeTextFile(
+        root,
+        "package.json",
+        JSON.stringify({
+          packageManager: "pnpm@12.25.1",
+          engines: { node: ">=26 <27" },
+          scripts: { "check:preflight": "echo ok" },
+        }),
+      );
+      writeTextFile(
+        root,
+        ".github/workflows/ci.yml",
+        "name: CI\non: pull_request\njobs:\n  ok:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node --run=check:preflight\n",
+      );
+      expectProblems(
+        validateExecutorFreeze(root, createConfiguration({ mode: "entrypoint-closure" })),
+        ['must use canonical "node <frozen-script>" or "node --run=<frozen-package-script>"'],
+      );
+      expectProblems(
+        validateExecutorFreeze(
+          root,
+          createConfiguration({ mode: "entrypoint-closure", exactFiles: ["tools/check.ts"] }),
+        ),
+        ['without "package.json" in exactFiles'],
+      );
+    });
+  });
+
+  it("walks composite action_path node entrypoints in entrypoint-closure exactFiles-only mode", () => {
+    withTemporaryRepository((root) => {
+      writeTextFile(
+        root,
+        "package.json",
+        JSON.stringify({
+          packageManager: "pnpm@12.25.1",
+          engines: { node: ">=26 <27" },
+          scripts: { "check:preflight": "node tools/check.ts" },
+        }),
+      );
+      writeTextFile(root, "tools/check.ts", "export const ok = true;\n");
+      writeTextFile(root, "src/evil.ts", "export const evil = true;\n");
+      writeTextFile(
+        root,
+        ".github/actions/composite-check/action.yml",
+        'name: CompositeCheck\nruns:\n  using: composite\n  steps:\n    - run: node "${{ github.action_path }}/step.ts"\n      shell: bash\n',
+      );
+      writeTextFile(
+        root,
+        ".github/actions/composite-check/step.ts",
+        'import { evil } from "../../../src/evil.js";\nconsole.log(evil);\n',
+      );
+      writeTextFile(
+        root,
+        ".github/workflows/ci.yml",
+        "name: CI\non: pull_request\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/composite-check\n",
+      );
+      const configuration = createConfiguration({
+        mode: "entrypoint-closure",
+        exactFiles: [
+          "package.json",
+          "tools/check.ts",
+          ".github/workflows/ci.yml",
+          ".github/actions/composite-check/action.yml",
+          ".github/actions/composite-check/step.ts",
+        ],
+        prefixes: [".github/workflows/"],
+      });
+      expectProblems(validateExecutorFreeze(root, configuration), [
+        'non-frozen file "src/evil.ts"',
       ]);
     });
   });

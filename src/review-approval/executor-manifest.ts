@@ -156,6 +156,54 @@ function hasStrictNodeShebang(filePath: string, label: string): boolean {
   }
 }
 
+export function registerFrozenNodeEntrypoint(
+  canonicalRoot: string,
+  baseDirectory: string,
+  rawTarget: string,
+  label: string,
+  config: ExecutorFreezeConfig,
+  explicitEntrypoints: Set<string>,
+  problems: string[],
+): void {
+  const verified = verifyCanonicalFrozenFile(
+    canonicalRoot,
+    baseDirectory,
+    rawTarget,
+    label,
+    config,
+    problems,
+  );
+  if (!verified) return;
+  const relativeTarget = toPosixRelative(canonicalRoot, verified);
+  if (SOURCE_FILE_PATTERN.test(verified)) {
+    explicitEntrypoints.add(relativeTarget);
+    return;
+  }
+  if (verified.toLowerCase().endsWith(".json")) {
+    problems.push(`${label} must not reference a JSON file "${rawTarget}"`);
+    return;
+  }
+  const entrypointPolicy = config.entrypointPolicy;
+  const isExplicitFrozenEntrypoint =
+    (config.entrypointSeeds ?? []).includes(relativeTarget) ||
+    (entrypointPolicy !== undefined &&
+      Object.hasOwn(entrypointPolicy, relativeTarget) &&
+      entrypointPolicy[relativeTarget]?.kind === "frozen-executor");
+  if (!isExplicitFrozenEntrypoint) {
+    problems.push(
+      `${label} must reference a JavaScript/TypeScript entrypoint or a configured frozen-executor entrypoint`,
+    );
+    return;
+  }
+  if (!hasStrictNodeShebang(verified, label)) {
+    problems.push(
+      `${label} must start with a strict argument-free Node shebang for "${rawTarget}"`,
+    );
+    return;
+  }
+  explicitEntrypoints.add(relativeTarget);
+}
+
 function validateBinaryTarget(context: ManifestContext, target: unknown, label: string): void {
   if (typeof target !== "string") return void context.problems.push(`${label} must be a string`);
   const segments = splitSafeRelativeSegments(target, true);
@@ -178,43 +226,15 @@ function validateBinaryTarget(context: ManifestContext, target: unknown, label: 
     if (buildProblem) context.problems.push(`${label} ${buildProblem}`);
     return;
   }
-  const verified = verifyCanonicalFrozenFile(
+  registerFrozenNodeEntrypoint(
     context.canonicalRoot,
     context.manifestDirectory,
     target,
     label,
     context.config,
+    context.explicitEntrypoints,
     context.problems,
   );
-  if (!verified) return;
-  const relativeTarget = toPosixRelative(context.canonicalRoot, verified);
-  if (SOURCE_FILE_PATTERN.test(verified)) {
-    context.explicitEntrypoints.add(relativeTarget);
-    return;
-  }
-  if (verified.toLowerCase().endsWith(".json")) {
-    context.problems.push(`${label} must not reference a JSON file "${target}"`);
-    return;
-  }
-  const entrypointPolicy = context.config.entrypointPolicy;
-  const isExplicitFrozenEntrypoint =
-    (context.config.entrypointSeeds ?? []).includes(relativeTarget) ||
-    (entrypointPolicy !== undefined &&
-      Object.hasOwn(entrypointPolicy, relativeTarget) &&
-      entrypointPolicy[relativeTarget]?.kind === "frozen-executor");
-  if (!isExplicitFrozenEntrypoint) {
-    context.problems.push(
-      `${label} must reference a JavaScript/TypeScript entrypoint or a configured frozen-executor entrypoint`,
-    );
-    return;
-  }
-  if (!hasStrictNodeShebang(verified, label)) {
-    context.problems.push(
-      `${label} must start with a strict argument-free Node shebang for "${target}"`,
-    );
-    return;
-  }
-  context.explicitEntrypoints.add(relativeTarget);
 }
 
 function validateBinaryField(context: ManifestContext, manifest: Record<string, unknown>): void {
