@@ -11,7 +11,6 @@ import {
   verifyCanonicalFrozenFile,
 } from "./executor-validator.ts";
 import {
-  foldGitHubExpressions,
   isLocalWorkflowUsesPath,
   isUnsafeRelativePath,
   resolveWorkingDirectory,
@@ -21,7 +20,6 @@ import {
 } from "./executor-workflow-expressions.ts";
 
 export {
-  foldGitHubExpressions,
   isLocalWorkflowUsesPath,
   resolveWorkingDirectory,
   validateUsesValue,

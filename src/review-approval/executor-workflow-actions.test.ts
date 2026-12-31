@@ -7,13 +7,13 @@ import type { ExecutorFreezeConfig } from "../config.ts";
 import { parseStrictYamlObject } from "./executor-yaml.ts";
 import {
   checkEnvironmentMapping,
-  foldGitHubExpressions,
   inspectLocalAction,
   isLocalWorkflowUsesPath,
   resolveWorkingDirectory,
   validateUsesValue,
   type WorkflowScanState,
 } from "./executor-workflow-actions.ts";
+import { substituteActionPathExpressions } from "./executor-workflow-expressions.ts";
 
 function createConfiguration(overrides: Partial<ExecutorFreezeConfig> = {}): ExecutorFreezeConfig {
   return {
@@ -186,85 +186,61 @@ describe("uses and working-directory validation", () => {
   });
 });
 
-describe("GitHub Actions expression folding", () => {
-  it("substitutes action_path and folds balanced expressions while handling $'...' quotes", () => {
+describe("action path expression substitution", () => {
+  it("substitutes static github.action_path expressions and rejects disallowed, nested, or unclosed ones", () => {
     withTemporaryRepository((root) => {
       const actionDirectory = path.join(root, ".github/actions/verify");
       mkdirSync(actionDirectory, { recursive: true });
-      const options = {
-        canonicalRoot: root,
-        stepDirectory: root,
-        actionContext: { actionRelative: ".github/actions/verify", actionDirectory },
-        prefixDotSlash: true,
-      };
+      const actionContext = { actionRelative: ".github/actions/verify", actionDirectory };
+
       const okProblems: string[] = [];
       assert.equal(
-        foldGitHubExpressions(
-          `echo $'it\\'s' "\${{ github.action_path }}/step.ts" "\${GITHUB_ACTION_PATH}/data" "$GITHUB_ACTION_PATH_EXTRA" "\${{ format('a}}b {0}', inputs.x) }}"`,
+        substituteActionPathExpressions(
+          "${{ github.action_path }}/scripts",
+          actionContext,
           "Step",
           okProblems,
-          options,
         ),
-        `echo $'it\\'s' "./.github/actions/verify/step.ts" "./.github/actions/verify/data" "$GITHUB_ACTION_PATH_EXTRA" "$__GHA_EXPR__"`,
+        ".github/actions/verify/scripts",
+      );
+      assert.equal(
+        substituteActionPathExpressions(
+          "${{ github['action_path'] }}/nested",
+          actionContext,
+          "Step",
+          okProblems,
+        ),
+        ".github/actions/verify/nested",
       );
       assert.deepEqual(okProblems, []);
 
-      const afterQuoteProblems: string[] = [];
-      assert.equal(
-        foldGitHubExpressions(
-          "echo $'it\\'s' '${{ inputs.x }}'",
-          "Step",
-          afterQuoteProblems,
-          options,
-        ),
-        null,
-      );
-      expectProblems(afterQuoteProblems, ["inside single quotes"]);
-
-      const paramProblems: string[] = [];
-      assert.equal(
-        foldGitHubExpressions('echo "${GITHUB_ACTION_PATH:-/tmp}"', "Step", paramProblems, options),
-        null,
-      );
-      expectProblems(paramProblems, ["unsupported parameter expansion on GITHUB_ACTION_PATH"]);
-    });
-  });
-
-  it("rejects cd/pushd before github.action_path and unclosed expressions", () => {
-    withTemporaryRepository((root) => {
-      const actionDirectory = path.join(root, ".github/actions/verify");
-      mkdirSync(actionDirectory, { recursive: true });
-      const options = {
-        canonicalRoot: root,
-        stepDirectory: root,
-        actionContext: { actionRelative: ".github/actions/verify", actionDirectory },
-        prefixDotSlash: true,
-      };
-      for (const command of [
-        'cd tools && node "${{ github.action_path }}/step.ts"',
-        'pushd tools && node "$GITHUB_ACTION_PATH/step.ts"',
-        'builtin cd tools; node "${{ github.action_path }}/step.ts"',
-      ]) {
+      for (const [expression, expectedFragment] of [
+        ["${{ inputs.directory }}", "disallowed GitHub Actions expression"],
+        ["${{ github.action_path }}/${{ inputs.sub }}", "disallowed GitHub Actions expression"],
+        ["${{ ${{ github.action_path }} }}", "nested GitHub Actions expression"],
+        ["${{ format('${{ github.action_path }}') }}", "nested GitHub Actions expression"],
+        ["${{ github.action_path", "unclosed GitHub Actions expression"],
+      ] as const) {
         const problems: string[] = [];
-        assert.equal(foldGitHubExpressions(command, "Step", problems, options), null, command);
-        expectProblems(problems, ["after changing directory"]);
+        assert.equal(
+          substituteActionPathExpressions(expression, actionContext, "Step", problems),
+          null,
+          expression,
+        );
+        expectProblems(problems, [expectedFragment]);
       }
 
-      const trailingCdProblems: string[] = [];
+      const unsafeActionProblems: string[] = [];
       assert.equal(
-        foldGitHubExpressions(
-          'node "${{ github.action_path }}/step.ts" && cd tools',
+        substituteActionPathExpressions(
+          "${{ github.action_path }}",
+          { actionRelative: ".github/actions/bad path", actionDirectory },
           "Step",
-          trailingCdProblems,
-          options,
+          unsafeActionProblems,
         ),
-        'node "./.github/actions/verify/step.ts" && cd tools',
+        null,
       );
-      assert.deepEqual(trailingCdProblems, []);
-
-      const unclosedProblems: string[] = [];
-      assert.equal(foldGitHubExpressions('echo "${{ inputs.x"', "Step", unclosedProblems), null);
-      expectProblems(unclosedProblems, ["unclosed GitHub Actions expression"]);
+      expectProblems(unsafeActionProblems, ["unsupported characters"]);
     });
   });
 });
