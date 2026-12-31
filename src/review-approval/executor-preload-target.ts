@@ -121,13 +121,18 @@ export function validateLoaderOperand(
     }
     return;
   }
-  const isPathLike =
+  const hasExplicitPathPrefix =
     value.startsWith(REPO_ROOT_ACTION_PREFIX) ||
     value.startsWith("./") ||
     value.startsWith("../") ||
     value.startsWith("/") ||
-    value.includes("\\") ||
-    (!value.startsWith("@") && SCRIPT_TOKEN_PATTERN.test(value));
+    value.includes("\\");
+  const packageName = extractBarePackageName(value);
+  if (!hasExplicitPathPrefix && packageName && context.allowedBareImports?.has(packageName)) {
+    return;
+  }
+  const isPathLike =
+    hasExplicitPathPrefix || (!value.startsWith("@") && SCRIPT_TOKEN_PATTERN.test(value));
   if (isPathLike) {
     const resolved = resolveLocalPreloadToken(value, workingDirectory, context.canonicalRoot);
     if (!resolved.ok) {
@@ -140,7 +145,6 @@ export function validateLoaderOperand(
     recordDiscoveredToken(resolved.token, label, baseDir, context, true);
     return;
   }
-  const packageName = extractBarePackageName(value);
   if (!packageName || !context.allowedBareImports?.has(packageName)) {
     context.problems.push(`${label} uses disallowed bare preload module "${value}"`);
   }

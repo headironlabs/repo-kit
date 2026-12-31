@@ -29,7 +29,13 @@ export const SCRIPT_TOKEN_PATTERN =
   /^[A-Za-z0-9_.*@+-]+(?:\/[A-Za-z0-9_.*@+-]+)*\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|sh)$/i;
 export const FALLBACK_URL_SCHEME_PATTERN = /^(?:file|data):/i;
 
-const TEST_OR_SPEC_PATTERN = /\.(?:test|spec)\.[^/]+$/i;
+function hasTestOrSpecMarker(filePath: string): boolean {
+  const lastSlashIndex = filePath.lastIndexOf("/");
+  const baseName = (
+    lastSlashIndex === -1 ? filePath : filePath.slice(lastSlashIndex + 1)
+  ).toLowerCase();
+  return (baseName.includes(".test.") || baseName.includes(".spec.")) && !baseName.endsWith(".");
+}
 export const URL_SCHEME_PATTERN = /^(?:file|data|https?):/i;
 const SYSTEM_BINARY_PATH_PATTERN = /^\/(?:usr\/(?:local\/)?)?bin\/[A-Za-z0-9._+-]+$/;
 
@@ -167,13 +173,12 @@ export function splitCommandSegments(
       continue;
     }
     if (character === "\\") {
-      const next = command[index + 1];
-      if (next === "\n") {
+      if (command[index + 1] === "\n") {
         index += 1;
-        continue;
+      } else {
+        escaped = true;
+        hasWord = true;
       }
-      escaped = true;
-      hasWord = true;
       continue;
     }
     if (character === "'" || character === '"') {
@@ -189,16 +194,15 @@ export function splitCommandSegments(
       flushWord();
       continue;
     }
-    if (character === "\n" || character === ";" || character === ")" || character === "`") {
+    if ("\n;)".includes(character) || character === "`") {
       flushSegment(false);
       continue;
     }
-    if (character === "(") {
-      flushSegment(pipedIn);
-      continue;
-    }
-    if ((character === "{" || character === "}") && words.length === 0 && !hasWord) {
-      flushSegment(character === "{" ? pipedIn : false);
+    if (
+      character === "(" ||
+      ((character === "{" || character === "}") && !words.length && !hasWord)
+    ) {
+      flushSegment(character === "}" ? false : pipedIn);
       continue;
     }
     if (character === "&") {
@@ -240,8 +244,11 @@ export function splitCommandSegments(
     }
     if (character === "<") {
       hasStdinInput = true;
-      if (command[index + 1] === "<") index += 1;
       flushWord();
+      index =
+        command[index + 1] === "<"
+          ? index + 1
+          : skipRedirectionTarget(command, index + 1, label, problems);
       continue;
     }
     current += character;
@@ -412,7 +419,7 @@ export function recordDiscoveredToken(
   const normalizedToken = resolved.normalized;
   if (rawToken.includes("*")) {
     const isSafeTestGlob =
-      TEST_OR_SPEC_PATTERN.test(normalizedToken) &&
+      hasTestOrSpecMarker(normalizedToken) &&
       !path.isAbsolute(normalizedToken) &&
       !normalizedToken.startsWith("../") &&
       !normalizedToken.includes("/../");

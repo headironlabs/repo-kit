@@ -1,0 +1,132 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { validateManifestsAndCollectEntrypoints } from "./executor-entrypoints.ts";
+
+function withTempWorkspace(action: (root: string) => void): void {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "repo-kit-cmd-regressions-")));
+  try {
+    action(root);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+function writeFile(root: string, relativePath: string, content: string): void {
+  const fullPath = path.join(root, relativePath);
+  mkdirSync(path.dirname(fullPath), { recursive: true });
+  writeFileSync(fullPath, content, "utf8");
+}
+
+describe("executor-command-scan regressions", () => {
+  it("allows stdin data, extension-suffixed scripts, shell args, and allowlisted dotted preloads", () => {
+    withTempWorkspace((root) => {
+      writeFile(
+        root,
+        "package.json",
+        JSON.stringify({
+          name: "fixture",
+          packageManager: "pnpm@12.25.1",
+          engines: { node: ">=26" },
+          scripts: { "check.js": "node scripts/check.js" },
+        }),
+      );
+      writeFile(root, "scripts/check.js", "export const ok = true;\n");
+      writeFile(root, "scripts/check.sh", "echo ok\n");
+      const config = {
+        mode: "directory-lock" as const,
+        exactFiles: ["package.json"],
+        prefixes: ["scripts/"],
+        allowedBareImports: ["example.js"],
+        frozenPackageJsonScripts: ["check.js"],
+      };
+      const problems: string[] = [];
+      const result = validateManifestsAndCollectEntrypoints(
+        root,
+        config,
+        [
+          {
+            label: "pipe-node",
+            workingDirectory: root,
+            command: "printf sample | node scripts/check.js",
+          },
+          {
+            label: "redir-node",
+            workingDirectory: root,
+            command: "node scripts/check.js </dev/null",
+          },
+          { label: "npm-ext", workingDirectory: root, command: "npm run check.js" },
+          { label: "pnpm-ext", workingDirectory: root, command: "pnpm check.js" },
+          { label: "bash-arg", workingDirectory: root, command: "bash scripts/check.sh run smoke" },
+          {
+            label: "dotted-bare",
+            workingDirectory: root,
+            command: "node --import example.js scripts/check.js",
+          },
+          {
+            label: "dotted-sub",
+            workingDirectory: root,
+            command: "node --import example.js/register.js scripts/check.js",
+          },
+        ],
+        problems,
+      );
+      assert.deepEqual(problems, []);
+      assert.deepEqual(result.classifiedEntrypoints, ["scripts/check.js", "scripts/check.sh"]);
+
+      const badProblems: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        config,
+        [
+          { label: "stdin-dash", workingDirectory: root, command: "bash -" },
+          { label: "stdin-pipe-node", workingDirectory: root, command: "printf hi | node" },
+          {
+            label: "explicit-local",
+            workingDirectory: root,
+            command: "node --import ./example.js scripts/check.js",
+          },
+          {
+            label: "evil-bare",
+            workingDirectory: root,
+            command: "node --import evil.js scripts/check.js",
+          },
+        ],
+        badProblems,
+      );
+      assert.equal(badProblems.length, 4, badProblems.join("\n"));
+    });
+  });
+
+  it("handles repeated .test./.spec. glob markers linearly", () => {
+    withTempWorkspace((root) => {
+      writeFile(
+        root,
+        "package.json",
+        JSON.stringify({
+          name: "fixture",
+          packageManager: "pnpm@12.25.1",
+          engines: { node: ">=26" },
+          scripts: {},
+        }),
+      );
+      const repeated = `.test.${".spec.".repeat(2000)}*.ts`;
+      const problems: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        {
+          mode: "directory-lock",
+          exactFiles: ["package.json"],
+          prefixes: ["scripts/"],
+          allowedBareImports: [],
+          frozenPackageJsonScripts: [],
+        },
+        [{ label: "glob", workingDirectory: root, command: `node --test "${repeated}"` }],
+        problems,
+      );
+      assert.deepEqual(problems, []);
+    });
+  });
+});

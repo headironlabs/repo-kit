@@ -92,9 +92,6 @@ function inspectNodeInvocation(
   context: CommandEntrypointContext,
   consumedIndices: Set<number>,
 ): void {
-  if (segment.pipedIn || segment.hasStdinInput) {
-    context.problems.push(`${label} uses disallowed stdin script evaluation`);
-  }
   let inTestMode = false;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
@@ -176,7 +173,9 @@ function inspectNodeInvocation(
   context.problems.push(
     inTestMode
       ? `${label} runs Node test without targets in non-frozen directory`
-      : `${label} node invocation requires a script target`,
+      : segment.pipedIn || segment.hasStdinInput
+        ? `${label} uses disallowed stdin script evaluation`
+        : `${label} node invocation requires a script target`,
   );
 }
 
@@ -188,9 +187,6 @@ function inspectShellInvocation(
   context: CommandEntrypointContext,
   consumedIndices: Set<number>,
 ): boolean {
-  if (segment.pipedIn || segment.hasStdinInput) {
-    context.problems.push(`${label} uses disallowed stdin shell evaluation`);
-  }
   let index = 0;
   while (index < args.length) {
     const arg = args[index]!;
@@ -233,8 +229,12 @@ function inspectShellInvocation(
     index += 1;
   }
   const target = args[index];
-  if (!target) {
-    context.problems.push(`${label} shell invocation requires a script target`);
+  if (!target || target === "-") {
+    context.problems.push(
+      target === "-" || segment.pipedIn || segment.hasStdinInput
+        ? `${label} uses disallowed stdin shell evaluation`
+        : `${label} shell invocation requires a script target`,
+    );
     return false;
   }
   consumedIndices.add(index);
@@ -252,10 +252,6 @@ function inspectShellInvocation(
     );
     for (const subIndex of subConsumed) consumedIndices.add(index + 1 + subIndex);
     return delegated;
-  }
-  if (args[index + 1] === "run" || args[index + 1] === "run-script") {
-    const scriptIndex = args[index + 2] === "--if-present" ? index + 3 : index + 2;
-    expandPackageScript(args[scriptIndex] ?? "", label, context);
   }
   return false;
 }
@@ -303,9 +299,16 @@ function inspectPackageManagerInvocation(
     context.problems.push(`${label} package manager invocation requires a subcommand`);
     return false;
   }
-  if (subcommand === "install" || subcommand === "i" || subcommand === "ci") return false;
+  if (subcommand === "install" || subcommand === "i" || subcommand === "ci") {
+    consumedIndices.add(index);
+    return false;
+  }
   if (subcommand === "run" || subcommand === "run-script") {
-    const scriptIndex = args[index + 1] === "--if-present" ? index + 2 : index + 1;
+    consumedIndices.add(index);
+    const hasIfPresent = args[index + 1] === "--if-present";
+    if (hasIfPresent) consumedIndices.add(index + 1);
+    const scriptIndex = hasIfPresent ? index + 2 : index + 1;
+    if (args[scriptIndex] !== undefined) consumedIndices.add(scriptIndex);
     expandPackageScript(args[scriptIndex] ?? "", label, context);
     return false;
   }
@@ -316,6 +319,7 @@ function inspectPackageManagerInvocation(
     subcommand === "stop" ||
     subcommand === "restart"
   ) {
+    consumedIndices.add(index);
     const canonical = subcommand === "t" ? "test" : subcommand;
     if (Object.hasOwn(context.rootScripts, canonical)) {
       expandPackageScript(canonical, label, context);
@@ -323,6 +327,7 @@ function inspectPackageManagerInvocation(
     return false;
   }
   if (subcommand === "exec") {
+    consumedIndices.add(index);
     const rest = args[index + 1] === "--" ? args.slice(index + 2) : args.slice(index + 1);
     const first = rest[0];
     if (!first || first.startsWith("-")) {
@@ -333,6 +338,7 @@ function inspectPackageManagerInvocation(
     return true;
   }
   if (manager === "pnpm" && Object.hasOwn(context.rootScripts, subcommand)) {
+    consumedIndices.add(index);
     expandPackageScript(subcommand, label, context);
     return false;
   }
