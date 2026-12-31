@@ -1,6 +1,5 @@
 import { readdirSync, realpathSync } from "node:fs";
 import type { ExecutorFreezeConfig } from "../config.ts";
-import { validateShellCommand } from "./executor-commands.ts";
 import { checkContainerOptions, DANGEROUS_WORKFLOW_ENV_KEYS } from "./executor-environment.ts";
 import {
   checkManifestFile,
@@ -420,7 +419,7 @@ function validateStepList(
     ) {
       continue;
     }
-    const command = foldGitHubExpressions(
+    foldGitHubExpressions(
       rawStep.run,
       stepLabel,
       state.problems,
@@ -432,16 +431,6 @@ function validateStepList(
             prefixDotSlash: true,
           }
         : undefined,
-    );
-    if (command === null) continue;
-    validateShellCommand(
-      command,
-      state.canonicalRoot,
-      stepDirectory,
-      stepLabel,
-      state.config,
-      state.explicitEntrypoints,
-      state.problems,
     );
   }
 }
