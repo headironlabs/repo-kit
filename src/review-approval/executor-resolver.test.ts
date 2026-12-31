@@ -331,4 +331,81 @@ describe("strict directory package.json resolution", () => {
       assert.ok(problems.some((item) => item.includes('invalid "module" entrypoint')));
     });
   });
+
+  it("reports absent shadow candidates, exactMatch, and absent substitution shadows", () => {
+    withTempRepository((root) => {
+      const entry = writeTextFile(root, "tools/entry.cjs");
+      const declEntry = writeTextFile(root, "tools/types.d.ts");
+      writeTextFile(root, "tools/helper/index.cjs", "module.exports = 1;\n");
+      writeTextFile(root, "tools/exact.ts", "export const exact = 1;\n");
+      writeTextFile(root, "tools/existing.js", "export const existing = 1;\n");
+
+      const problems: string[] = [];
+      const nonExact = resolveAllLocalCandidates(
+        root,
+        entry,
+        "tools/entry.cjs",
+        "./helper",
+        FREEZE_CONFIG,
+        problems,
+      );
+      assert.deepEqual(problems, []);
+      assert.equal(nonExact.exactMatch, false);
+      const absentRel = nonExact.absent.map((item) => toPosixRelative(root, item));
+      assert.ok(absentRel.includes("tools/helper.js"));
+      assert.ok(absentRel.includes("tools/helper.cjs"));
+      assert.ok(absentRel.includes("tools/helper/package.json"));
+
+      const exact = resolveAllLocalCandidates(
+        root,
+        entry,
+        "tools/entry.cjs",
+        "./exact.ts",
+        FREEZE_CONFIG,
+        problems,
+      );
+      assert.equal(exact.exactMatch, true);
+      assert.deepEqual(exact.absentSubstitutionShadows, []);
+
+      const existingJs = resolveAllLocalCandidates(
+        root,
+        entry,
+        "tools/entry.cjs",
+        "./existing.js",
+        FREEZE_CONFIG,
+        problems,
+      );
+      assert.equal(existingJs.exactMatch, true);
+      assert.deepEqual(
+        existingJs.absentSubstitutionShadows.map((item) => toPosixRelative(root, item)).sort(),
+        ["tools/existing.d.ts", "tools/existing.ts", "tools/existing.tsx"],
+      );
+
+      const decl = resolveAllLocalCandidates(
+        root,
+        declEntry,
+        "tools/types.d.ts",
+        "./exact.ts",
+        FREEZE_CONFIG,
+        problems,
+      );
+      assert.equal(decl.exactMatch, true);
+      assert.deepEqual(
+        decl.absentSubstitutionShadows.map((item) => toPosixRelative(root, item)),
+        ["tools/exact.d.ts"],
+      );
+
+      writeTextFile(root, "tools/exact.d.ts", "export const exact: number;\n");
+      const declExact = resolveAllLocalCandidates(
+        root,
+        declEntry,
+        "tools/types.d.ts",
+        "./exact.d.ts",
+        FREEZE_CONFIG,
+        problems,
+      );
+      assert.equal(declExact.exactMatch, true);
+      assert.deepEqual(declExact.absentSubstitutionShadows, []);
+    });
+  });
 });

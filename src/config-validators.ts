@@ -179,6 +179,37 @@ function validateWorkflowFreezePolicies(freeze: ReviewApprovalConfig["executorFr
       );
     }
   }
+  if (freeze.entrypointSeeds !== undefined) {
+    assertOptionalStringArray(freeze.entrypointSeeds, "executorFreeze.entrypointSeeds");
+    const seenSeeds = new Set<string>();
+    for (const seedPath of freeze.entrypointSeeds) {
+      assertNormalizedRelativeFilePath(seedPath, "executorFreeze.entrypointSeeds[]");
+      const folded = seedPath.toLowerCase();
+      assertValid(
+        !seenSeeds.has(folded),
+        `duplicate executorFreeze.entrypointSeeds entry: ${seedPath}`,
+      );
+      seenSeeds.add(folded);
+    }
+  }
+  if (freeze.entrypointPolicy !== undefined) {
+    const reviewedCheckPaths = new Set<string>();
+    for (const [entryPath, rule] of Object.entries(freeze.entrypointPolicy)) {
+      if (rule.kind === "reviewed-check") reviewedCheckPaths.add(entryPath.toLowerCase());
+    }
+    for (const seedPath of freeze.entrypointSeeds ?? []) {
+      assertValid(
+        !reviewedCheckPaths.has(seedPath.toLowerCase()),
+        `executorFreeze.entrypointSeeds entry "${seedPath}" conflicts with reviewed-check entrypointPolicy`,
+      );
+    }
+    for (const exactFile of freeze.exactFiles ?? []) {
+      assertValid(
+        !reviewedCheckPaths.has(exactFile.toLowerCase()),
+        `executorFreeze.exactFiles entry "${exactFile}" conflicts with reviewed-check entrypointPolicy`,
+      );
+    }
+  }
 }
 
 function validateExecutorFreeze(freeze: ReviewApprovalConfig["executorFreeze"]): void {

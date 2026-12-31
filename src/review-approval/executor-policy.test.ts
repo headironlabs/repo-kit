@@ -107,4 +107,47 @@ describe("executor-freeze policy hardening", () => {
     });
     assert.match(truncated[0]!, /truncated/);
   });
+
+  it("freezes tool, linter, and manifest configs in entrypoint-closure mode at root and nested paths", () => {
+    const closureConfig: ExecutorFreezeConfig = {
+      mode: "entrypoint-closure",
+      exactFiles: [],
+      prefixes: ["tools/"],
+      allowedBareImports: [],
+      frozenPackageJsonScripts: ["check:preflight"],
+    };
+    assert.equal(isFrozenExecutorPath("package.json", closureConfig), false);
+    assert.equal(isFrozenExecutorPath("src/app.ts", closureConfig), false);
+    for (const configPath of [
+      "src/package.json",
+      "package.yaml",
+      "pnpm-lock.yaml",
+      "tsconfig.json",
+      "apps/web/tsconfig.build.json",
+      ".prettierrc.json",
+      "apps/web/.prettierrc.mjs",
+      ".markdownlint.jsonc",
+      "docs/.markdownlint-cli2.jsonc",
+      ".eslintrc.cjs",
+      "src/.eslintrc.json",
+      ".npmrc",
+      "apps/web/.npmrc",
+      ".pnpmfile.cjs",
+      "tools/.pnpmfile.mjs",
+      ".gitleaks.toml",
+      ".zizmor.yml",
+      ".lychee.toml",
+      ".shellcheckrc",
+      "prettier.config.mjs",
+      "eslint.config.js",
+      "Cargo.toml",
+      "crates/core/build.rs",
+    ]) {
+      assert.equal(
+        isFrozenExecutorPath(configPath, closureConfig),
+        true,
+        `expected frozen in entrypoint-closure mode: ${configPath}`,
+      );
+    }
+  });
 });
