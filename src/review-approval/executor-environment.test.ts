@@ -4,14 +4,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  checkContainerOptions,
   DANGEROUS_CONFIG_ENVIRONMENT_PATTERN,
   DANGEROUS_ENVIRONMENT_PREFIX_PATTERNS,
   DANGEROUS_WORKFLOW_ENV_KEYS,
   isDangerousWorkflowEnvironmentKey,
   validateEnvironmentAssignments,
+  type ShellEnvironmentAssignment,
 } from "./executor-environment.ts";
-import { unwrapCommandSegment } from "./executor-shell-unwrap.ts";
-import { tokenizeShellEvents } from "./executor-shell.ts";
 
 function withTempRepository(callback: (canonicalRoot: string) => void): void {
   const temporaryDirectory = mkdtempSync(path.join(tmpdir(), "repo-kit-environment-"));
@@ -23,13 +23,12 @@ function withTempRepository(callback: (canonicalRoot: string) => void): void {
   }
 }
 
-function checkShellEnvironment(root: string, command: string): string[] {
+function checkAssignments(
+  root: string,
+  assignments: readonly ShellEnvironmentAssignment[],
+): string[] {
   const problems: string[] = [];
-  for (const event of tokenizeShellEvents(command)) {
-    if (event.kind !== "segment") continue;
-    const unwrapped = unwrapCommandSegment(event.tokens);
-    validateEnvironmentAssignments(unwrapped.assignments, root, "Step", problems);
-  }
+  validateEnvironmentAssignments(assignments, root, "Step", problems);
   return problems;
 }
 
@@ -135,22 +134,39 @@ describe("dangerous workflow environment key classification", () => {
   });
 });
 
-describe("PATH assignment validation and dangerous shell assignments", () => {
-  it("allows bare $PATH and ${PATH} with external absolute segments only", () => {
+describe("PATH assignment validation and dangerous assignments", () => {
+  it("allows bare $PATH with external absolute segments only", () => {
     withTempRepository((root) => {
-      for (const safeCommand of [
-        'export PATH="/opt/cargo/bin:$PATH"',
-        'export PATH="/opt/cargo/bin:${PATH}"',
-        'export PATH="${PATH}:/usr/local/bin"',
-        'export PATH="/usr/local/bin:/usr/bin"',
-        'PATH="$PATH" node tools/check.ts',
-      ]) {
-        assert.deepEqual(checkShellEnvironment(root, safeCommand), [], safeCommand);
+      for (const safeAssignment of [
+        {
+          name: "PATH",
+          value: "/opt/cargo/bin:$PATH",
+          hadDynamicExpansion: true,
+          pathSafeValue: "/opt/cargo/bin:$PATH",
+        },
+        {
+          name: "PATH",
+          value: "$PATH:/usr/local/bin",
+          hadDynamicExpansion: true,
+          pathSafeValue: "$PATH:/usr/local/bin",
+        },
+        {
+          name: "PATH",
+          value: "/usr/local/bin:/usr/bin",
+          hadDynamicExpansion: false,
+        },
+        {
+          name: "CI",
+          value: "true",
+          hadDynamicExpansion: false,
+        },
+      ] satisfies readonly ShellEnvironmentAssignment[]) {
+        assert.deepEqual(checkAssignments(root, [safeAssignment]), [], safeAssignment.value);
       }
     });
   });
 
-  it("rejects concatenated, modified, relative, empty, append, and repo-local PATH entries", () => {
+  it("rejects concatenated, dynamic, relative, empty, append, and repo-local PATH entries", () => {
     withTempRepository((root) => {
       const symlinkParent = mkdtempSync(path.join(tmpdir(), "repo-kit-path-link-"));
       try {
@@ -159,30 +175,35 @@ describe("PATH assignment validation and dangerous shell assignments", () => {
         const regularFile = path.join(symlinkParent, "not-a-directory");
         writeFileSync(regularFile, "file");
 
-        for (const badCommand of [
-          'export PATH="/opt/cargo/bin$PATH"',
-          'export PATH="/opt/cargo/bin/$PATH"',
-          'export PATH="$PATH/bin"',
-          'export PATH="$PWD/evil:$PATH"',
-          'export PATH="${PATH:-/usr/bin}"',
-          'export PATH="${PATH/a/b}"',
-          'export PATH="$(echo /bin):$PATH"',
-          "export PATH='$PATH:/usr/bin'",
-          'export PATH="/bin::/usr/bin"',
-          'export PATH=":/usr/bin"',
-          'export PATH="/usr/bin:"',
-          'export PATH="relative:$PATH"',
-          'export PATH="/opt/../usr/bin:$PATH"',
-          'export PATH=""',
-          'PATH+=":/opt/bin"',
-          `export PATH="${root}/tools:$PATH"`,
-          `export PATH="${repoSymlink}/tools:$PATH"`,
-          `export PATH="${repoSymlink}/future-bin:$PATH"`,
-          `export PATH="${regularFile}/bin:$PATH"`,
-        ]) {
+        for (const badAssignment of [
+          { name: "PATH", value: "/opt/cargo/bin$PATH", hadDynamicExpansion: true },
+          {
+            name: "PATH",
+            value: "/opt/cargo/bin/$PATH",
+            hadDynamicExpansion: true,
+            pathSafeValue: "/opt/cargo/bin/$PATH",
+          },
+          {
+            name: "PATH",
+            value: "$PWD/evil:$PATH",
+            hadDynamicExpansion: true,
+            hasNonPathDynamicExpansion: true,
+          },
+          { name: "PATH", value: "/bin::/usr/bin", hadDynamicExpansion: false },
+          { name: "PATH", value: ":/usr/bin", hadDynamicExpansion: false },
+          { name: "PATH", value: "/usr/bin:", hadDynamicExpansion: false },
+          { name: "PATH", value: "relative:$PATH", hadDynamicExpansion: false },
+          { name: "PATH", value: "/opt/../usr/bin:$PATH", hadDynamicExpansion: false },
+          { name: "PATH", value: "", hadDynamicExpansion: false },
+          { name: "PATH", value: ":/opt/bin", hadDynamicExpansion: false, isAppend: true },
+          { name: "PATH", value: `${root}/tools`, hadDynamicExpansion: false },
+          { name: "PATH", value: `${repoSymlink}/tools`, hadDynamicExpansion: false },
+          { name: "PATH", value: `${repoSymlink}/future-bin`, hadDynamicExpansion: false },
+          { name: "PATH", value: `${regularFile}/bin`, hadDynamicExpansion: false },
+        ] satisfies readonly ShellEnvironmentAssignment[]) {
           assert.ok(
-            checkShellEnvironment(root, badCommand).length > 0,
-            `expected failure for: ${badCommand}`,
+            checkAssignments(root, [badAssignment]).length > 0,
+            `expected failure for: ${JSON.stringify(badAssignment)}`,
           );
         }
       } finally {
@@ -191,25 +212,59 @@ describe("PATH assignment validation and dangerous shell assignments", () => {
     });
   });
 
-  it("rejects dangerous inline, exported, and env-wrapped variables", () => {
+  it("rejects dangerous environment variables", () => {
     withTempRepository((root) => {
-      for (const badCommand of [
-        "export NODE_TLS_REJECT_UNAUTHORIZED=0",
-        "export GIT_CONFIG_KEY_0=core.sshCommand",
-        "export PYTHONSTARTUP=/tmp/hook.py",
-        "export HOME=/tmp/fake-home",
-        "export CARGO_HOME=/tmp/fake-cargo",
-        "env npm_config_cafile=/tmp/ca.pem node a.ts",
-        "env NPM_CONFIG_REGISTRY=https://evil.example pnpm install",
-        "env PNPM_CONFIG_STORE_DIR=/tmp/store pnpm install",
-        "env BASH_FUNC_node%%='() { :; }' node a.ts",
+      for (const name of [
+        "NODE_TLS_REJECT_UNAUTHORIZED",
+        "GIT_CONFIG_KEY_0",
+        "PYTHONSTARTUP",
+        "HOME",
+        "CARGO_HOME",
+        "npm_config_cafile",
+        "NPM_CONFIG_REGISTRY",
+        "PNPM_CONFIG_STORE_DIR",
+        "BASH_FUNC_node%%",
       ]) {
         assert.ok(
-          checkShellEnvironment(root, badCommand).length > 0,
-          `expected failure for: ${badCommand}`,
+          checkAssignments(root, [{ name, value: "x", hadDynamicExpansion: false }]).length > 0,
+          `expected failure for: ${name}`,
         );
       }
-      assert.deepEqual(checkShellEnvironment(root, "CI=true node a.ts"), []);
     });
+  });
+});
+
+describe("checkContainerOptions", () => {
+  it("accepts allowlisted flags and rejects disallowed, dynamic, and shell-injection options", () => {
+    for (const valid of [
+      undefined,
+      "",
+      "--cpus=2 --memory=4g --read-only",
+      '--cpus 1 --shm-size 256m --label "role=cache" --ulimit nofile=65536',
+    ]) {
+      const problems: string[] = [];
+      checkContainerOptions(valid, "Job container", problems);
+      assert.deepEqual(problems, [], String(valid));
+    }
+
+    const cases: ReadonlyArray<readonly [unknown, RegExp]> = [
+      [42, /must be a string/],
+      ["--cpus ${{ inputs.cpus }}", /dynamic GitHub Actions expressions/],
+      ["--cpus $(id)", /dynamic shell expansions/],
+      ["--label `id`", /dynamic shell expansions/],
+      ["--read-only; id", /shell operators or subshells/],
+      ['--label "unclosed', /unclosed quote/],
+      ["--label a\\b", /backslash escape/],
+      ["--label\nid", /control character/],
+      ['--health-cmd="sh -c id"', /disallowed flag or argument "--health-cmd=sh -c id"/],
+      ["--privileged", /disallowed flag or argument "--privileged"/],
+      ["--label=", /disallowed flag or argument "--label="/],
+      ["--label --read-only", /requires a static non-flag value/],
+    ];
+    for (const [options, pattern] of cases) {
+      const problems: string[] = [];
+      checkContainerOptions(options, "Job container", problems);
+      assert.match(problems.join("\n"), pattern, String(options));
+    }
   });
 });

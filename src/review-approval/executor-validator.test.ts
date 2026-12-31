@@ -123,6 +123,29 @@ describe("shebang detection and exactFiles classification", () => {
     });
   });
 
+  it("retains node shebang detection when a later line contains a NUL byte", () => {
+    withTempRepository((root) => {
+      const config = createConfig({
+        exactFiles: ["package.json", "scripts/nul-after-shebang"],
+        prefixes: [],
+      });
+      writeTextFile(root, "package.json", "{}\n");
+      const entry = writeTextFile(
+        root,
+        "scripts/nul-after-shebang",
+        "#!/usr/bin/env node\nconsole.log(1);\0\n",
+      );
+      const problems: string[] = [];
+      const roots = collectFrozenClosureRoots(root, config, problems);
+      assert.deepEqual(problems, []);
+      assert.deepEqual(roots, [entry]);
+
+      const closureProblems: string[] = [];
+      checkTransitiveClosure(root, config, roots, closureProblems);
+      assert.ok(closureProblems.some((item) => item.includes("contains binary NUL byte")));
+    });
+  });
+
   it("accepts known inert exactFiles entries and rejects unclassified extensionless entries", () => {
     withTempRepository((root) => {
       const config = createConfig({
