@@ -241,6 +241,13 @@ describe("same-head Codex code review disposition acceptance", () => {
           headThreads: [
             oldSecurityThread,
             makeThread({}, { body: "Deferred to the follow-up boundary cleanup slice." }),
+            makeThread({
+              id: "PRRT_unbound_disposed",
+              comments: [
+                makeComment({ id: "PRRC_unbound_root", pullRequestReviewId: null }),
+                makeReply({ id: "PRRC_unbound_reply", body: "Declined: documented invariant." }),
+              ],
+            }),
           ],
         },
       },
@@ -374,6 +381,30 @@ describe("same-head Codex code review integrity rejections", () => {
       {
         headReviews: [
           makeHeadReview({ body: makeSuggestionsBody({ commit: HEAD_SHA.slice(0, 6) }) }),
+        ],
+      },
+      {
+        headThreads: [
+          makeThread(),
+          makeThread({
+            id: "PRRT_unbound_fixed",
+            comments: [
+              makeComment({ id: "PRRC_unbound_root", pullRequestReviewId: null }),
+              makeReply({ id: "PRRC_unbound_reply", author: OTHER_ACTOR, body: "Fixed." }),
+            ],
+          }),
+        ],
+      },
+      {
+        headThreads: [
+          makeThread(),
+          makeThread({
+            id: "PRRT_unknown_review",
+            comments: [
+              makeComment({ id: "PRRC_unknown_root", pullRequestReviewId: "PRR_unknown" }),
+              makeReply({ id: "PRRC_unknown_reply", body: "Fixed." }),
+            ],
+          }),
         ],
       },
       { headReviews: [makeHeadReview({ body: makeSuggestionsBody({ extraProse: "Extra" }) })] },

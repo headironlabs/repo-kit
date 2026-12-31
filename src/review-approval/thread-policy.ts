@@ -367,6 +367,24 @@ function matchesUniqueHeadPrefix(
   return true;
 }
 
+function isVerifiedOldCommitCodexThread(
+  thread: CodexHeadThreadEvidence,
+  oldCommitReviewIds: ReadonlySet<string>,
+  headReviewIds: ReadonlySet<string>,
+): boolean {
+  const rootInfo = findRootComment(thread.comments);
+  return (
+    rootInfo !== null &&
+    isVerifiedCodexBotActor(rootInfo.root.author) &&
+    rootInfo.root.pullRequestReviewId !== null &&
+    oldCommitReviewIds.has(rootInfo.root.pullRequestReviewId) &&
+    !thread.comments.some(
+      (comment) =>
+        comment.pullRequestReviewId !== null && headReviewIds.has(comment.pullRequestReviewId),
+    )
+  );
+}
+
 export function hasValidSameHeadCodeDispositions(input: SameHeadCodeDispositionInput): boolean {
   if (!input.operatorActorIds || input.operatorActorIds.length === 0) return false;
   if (!input.headReviews || !input.headThreads) return false;
@@ -400,18 +418,8 @@ export function hasValidSameHeadCodeDispositions(input: SameHeadCodeDispositionI
     if (CODEX_SECURITY_FINDING_MARKER_PATTERN.test(review.body)) return false;
   }
   for (const thread of input.headThreads) {
-    const rootInfo = findRootComment(thread.comments);
-    const isVerifiedOldCommitThread =
-      rootInfo !== null &&
-      isVerifiedCodexBotActor(rootInfo.root.author) &&
-      rootInfo.root.pullRequestReviewId !== null &&
-      oldCommitReviewIds.has(rootInfo.root.pullRequestReviewId) &&
-      !thread.comments.some(
-        (comment) =>
-          comment.pullRequestReviewId !== null && headReviewIds.has(comment.pullRequestReviewId),
-      );
     if (
-      !isVerifiedOldCommitThread &&
+      !isVerifiedOldCommitCodexThread(thread, oldCommitReviewIds, headReviewIds) &&
       thread.comments.some((comment) => CODEX_SECURITY_FINDING_MARKER_PATTERN.test(comment.body))
     ) {
       return false;
@@ -457,6 +465,27 @@ export function hasValidSameHeadCodeDispositions(input: SameHeadCodeDispositionI
       if (!hasValidSameHeadThreadDisposition(thread, trustedIds, input.stripComments)) {
         return false;
       }
+    }
+  }
+  for (const thread of input.headThreads) {
+    if (isVerifiedOldCommitCodexThread(thread, oldCommitReviewIds, headReviewIds)) continue;
+    const hasUnboundOrCurrentCodexComment = thread.comments.some(
+      (comment) =>
+        isVerifiedCodexBotActor(comment.author) &&
+        (comment.pullRequestReviewId === null ||
+          !oldCommitReviewIds.has(comment.pullRequestReviewId)),
+    );
+    if (!hasUnboundOrCurrentCodexComment) continue;
+    const rootInfo = findRootComment(thread.comments);
+    if (
+      rootInfo !== null &&
+      rootInfo.root.pullRequestReviewId !== null &&
+      headReviewIds.has(rootInfo.root.pullRequestReviewId)
+    ) {
+      continue;
+    }
+    if (!hasValidSameHeadThreadDisposition(thread, trustedIds, input.stripComments)) {
+      return false;
     }
   }
   return nonSecurityReviewCount > 0;
