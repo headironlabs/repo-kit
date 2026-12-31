@@ -4,8 +4,8 @@ import { validateShellCommand } from "./executor-commands.ts";
 import { checkContainerOptions, DANGEROUS_WORKFLOW_ENV_KEYS } from "./executor-environment.ts";
 import { checkManifestFile } from "./executor-manifest.ts";
 import {
-  checkTransitiveClosure,
   collectFrozenClosureRoots,
+  inspectTransitiveClosure,
   verifyCanonicalFrozenDirectory,
 } from "./executor-validator.ts";
 import {
@@ -375,8 +375,7 @@ export function checkWorkflowFiles(
 }
 
 export interface ExecutorFreezeInspection {
-  readonly canonicalRoot: string | null;
-  readonly closureRoots: readonly string[];
+  readonly closurePaths: readonly string[];
   readonly problems: string[];
 }
 
@@ -389,8 +388,7 @@ export function inspectExecutorFreeze(
     canonicalRoot = realpathSync(repositoryRoot);
   } catch {
     return {
-      canonicalRoot: null,
-      closureRoots: [],
+      closurePaths: [],
       problems: [`Cannot resolve repository root "${repositoryRoot}"`],
     };
   }
@@ -421,8 +419,8 @@ export function inspectExecutorFreeze(
   const closureRoots = collectFrozenClosureRoots(canonicalRoot, config, problems, [
     ...explicitEntrypoints,
   ]);
-  checkTransitiveClosure(canonicalRoot, config, closureRoots, problems);
-  return { canonicalRoot, closureRoots, problems };
+  const closurePaths = inspectTransitiveClosure(canonicalRoot, config, closureRoots, problems);
+  return { closurePaths, problems };
 }
 
 export function validateExecutorFreeze(

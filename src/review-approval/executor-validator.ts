@@ -150,9 +150,17 @@ export function deriveExecutorFreezePaths(
     discovered.add(check.relativePath);
     rootFiles.push(candidate);
   }
-  walkTransitiveClosure(canonicalRoot, DISCOVERY_FREEZE_CONFIG, rootFiles, problems, discovered);
+  walkTransitiveClosure(canonicalRoot, DISCOVERY_FREEZE_CONFIG, rootFiles, problems, {
+    checkBareImports: false,
+    discoveredPaths: discovered,
+  });
   if (problems.length > 0) throw new Error(problems.join("; "));
   return [...discovered].sort(compareCodePoints);
+}
+
+interface TransitiveClosureOptions {
+  readonly checkBareImports: boolean;
+  readonly discoveredPaths?: Set<string>;
 }
 
 export function checkTransitiveClosure(
@@ -161,7 +169,23 @@ export function checkTransitiveClosure(
   initialRoots: readonly string[],
   problems: string[],
 ): void {
-  walkTransitiveClosure(canonicalRoot, config, initialRoots, problems);
+  walkTransitiveClosure(canonicalRoot, config, initialRoots, problems, {
+    checkBareImports: true,
+  });
+}
+
+export function inspectTransitiveClosure(
+  canonicalRoot: string,
+  config: ExecutorFreezeConfig,
+  initialRoots: readonly string[],
+  problems: string[],
+): string[] {
+  const discoveredPaths = new Set<string>();
+  walkTransitiveClosure(canonicalRoot, config, initialRoots, problems, {
+    checkBareImports: true,
+    discoveredPaths,
+  });
+  return [...discoveredPaths].sort(compareCodePoints);
 }
 
 function walkTransitiveClosure(
@@ -169,10 +193,10 @@ function walkTransitiveClosure(
   config: ExecutorFreezeConfig,
   initialRoots: readonly string[],
   problems: string[],
-  discovered?: Set<string>,
+  options: TransitiveClosureOptions,
 ): void {
   if (!verifyCanonicalRoot(canonicalRoot, problems)) return;
-  const checkBareImports = discovered === undefined;
+  const { checkBareImports, discoveredPaths } = options;
   const allowedBareImports = new Set(config.allowedBareImports);
   const reviewedCheckPaths = collectReviewedCheckPaths(config);
   const allowedDynamicImportFiles = new Set<string>();
@@ -195,12 +219,14 @@ function walkTransitiveClosure(
       config,
       problems,
     );
-    if (!verified || verified.toLowerCase().endsWith(".json")) continue;
+    if (!verified) continue;
+    const relativePath = toPosixRelative(canonicalRoot, verified);
     if (BINARY_EXTENSION_PATTERN.test(verified)) {
-      problems.push(
-        `Frozen closure root is uninspectable binary module "${toPosixRelative(canonicalRoot, verified)}"`,
-      );
-    } else queue.push(verified);
+      problems.push(`Frozen closure root is uninspectable binary module "${relativePath}"`);
+      continue;
+    }
+    discoveredPaths?.add(relativePath);
+    if (!verified.toLowerCase().endsWith(".json")) queue.push(verified);
   }
   const visited = new Set<string>();
   while (queue.length > 0) {
@@ -277,14 +303,15 @@ function walkTransitiveClosure(
           problems,
         );
         if (!verified) continue;
-        discovered?.add(candidateRelative);
-        if (verified.toLowerCase().endsWith(".json")) continue;
+        const verifiedRelative = toPosixRelative(canonicalRoot, verified);
         if (BINARY_EXTENSION_PATTERN.test(verified)) {
           problems.push(
-            `Frozen module "${check.relativePath}" imports uninspectable binary module "${toPosixRelative(canonicalRoot, verified)}"`,
+            `Frozen module "${check.relativePath}" imports uninspectable binary module "${verifiedRelative}"`,
           );
           continue;
         }
+        discoveredPaths?.add(verifiedRelative);
+        if (verified.toLowerCase().endsWith(".json")) continue;
         if (!visited.has(verified)) queue.push(verified);
       }
       if (unresolvedPackageMain) {

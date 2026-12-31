@@ -3,7 +3,6 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadRepoKitConfig } from "../config-loader.ts";
-import { deriveExecutorFreezePaths, toPosixRelative } from "./executor-validator.ts";
 import { inspectExecutorFreeze } from "./executor-workflow.ts";
 
 export interface ExecutorFreezeCliIo {
@@ -102,15 +101,7 @@ export async function runCheckExecutorFreezeCli(
     const { problems } = inspection;
     if (problems.length === 0) {
       if (parsed.printClosure) {
-        if (inspection.canonicalRoot === null) {
-          throw new Error(`Cannot resolve repository root "${parsed.root}"`);
-        }
-        const canonicalRoot = inspection.canonicalRoot;
-        const seedPaths = inspection.closureRoots.map((filePath) =>
-          toPosixRelative(canonicalRoot, filePath),
-        );
-        const closure = deriveExecutorFreezePaths(canonicalRoot, seedPaths);
-        io.writeStdout(`${JSON.stringify(closure, null, 2)}\n`);
+        io.writeStdout(`${JSON.stringify(inspection.closurePaths, null, 2)}\n`);
         return 0;
       }
       io.writeStdout("Executor freeze passed with 0 problems.\n");

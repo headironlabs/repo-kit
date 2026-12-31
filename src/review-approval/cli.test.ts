@@ -237,6 +237,38 @@ describe("runCheckExecutorFreezeCli", () => {
         "tools/runner",
       ]);
       assert.equal(extensionlessClosure.stderr.length, 0);
+
+      writeFileSync(join(root, "tools/meta.json"), '{"ok":true}\n', "utf8");
+      writeFileSync(
+        join(root, "tools/check.ts"),
+        'import { helper } from "./helper.js";\nimport meta from "./meta.json";\nexport const load = (p: string) => import(p);\nexport { helper, meta };\n',
+        "utf8",
+      );
+      writeFileSync(
+        join(root, "repo-kit.config.ts"),
+        configSourceWithFreeze({ allowedDynamicImportFiles: ["tools/check.ts"] }),
+        "utf8",
+      );
+      const dynamicClosure = createMemoryIo();
+      assert.equal(
+        await runCheckExecutorFreezeCli(["--root", root, "--print-closure"], dynamicClosure.io),
+        0,
+      );
+      assert.deepEqual(JSON.parse(dynamicClosure.stdout.join("")), [
+        "tools/check.ts",
+        "tools/helper.ts",
+        "tools/meta.json",
+        "tools/runner",
+      ]);
+      assert.equal(dynamicClosure.stderr.length, 0);
+
+      writeFileSync(join(root, "tools/check.ts"), 'import "unallowlisted-package";\n', "utf8");
+      const bareFailure = createMemoryIo();
+      assert.equal(
+        await runCheckExecutorFreezeCli(["--root", root, "--print-closure"], bareFailure.io),
+        1,
+      );
+      assert.match(bareFailure.stdout.join(""), /unallowlisted package "unallowlisted-package"/);
     }));
 
   it("exits 1 and prints deterministic diagnostics on freeze problems", () =>
