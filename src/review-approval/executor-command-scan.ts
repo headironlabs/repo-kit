@@ -3,20 +3,21 @@ import {
   ENV_ASSIGNMENT_PATTERN,
   EXPORT_DECLARATION_COMMANDS,
   FALLBACK_URL_SCHEME_PATTERN,
-  GLOB_META_PATTERN,
   SCRIPT_TOKEN_PATTERN,
   checkInlineEnvAssignment,
   isCleanSystemBinary,
   isFrozenTestWorkingDirectory,
   recordDiscoveredToken,
+  resolveTokenAgainstRoot,
   splitCommandSegments,
   unwrapCommandWords,
   type CommandEntrypointContext,
   type ParsedCommandSegment,
 } from "./executor-command-words.ts";
+import { scanFrozenShellScript } from "./executor-command-heredoc.ts";
 import { validateBareCommand } from "./executor-bare-commands.ts";
 import { REPO_ROOT_ACTION_PREFIX } from "./executor-workflow-expressions.ts";
-import { resolveLocalPreloadToken, validateLoaderOperand } from "./executor-preload-target.ts";
+import { recordNodeEntrypoint, validateLoaderOperand } from "./executor-preload-target.ts";
 
 export type { CommandEntrypointContext };
 
@@ -43,18 +44,11 @@ const NODE_LOADER_FLAGS = new Set(
 const PM_SAFE_BOOLEAN_FLAGS = new Set(
   "-s,--silent,-q,--quiet,--frozen-lockfile,--ignore-scripts,--ignore-pnpmfile".split(","),
 );
-const PM_SAFE_INSTALL_FLAGS = new Set([
-  "--frozen-lockfile",
-  "--ignore-scripts",
-  "--ignore-pnpmfile",
-  "--offline",
-  "--prefer-offline",
-  "--no-progress",
-  "--silent",
-  "-s",
-  "--quiet",
-  "-q",
-]);
+const PM_SAFE_INSTALL_FLAGS = new Set(
+  "--frozen-lockfile,--ignore-scripts,--ignore-pnpmfile,--offline,--prefer-offline,--no-progress,--silent,-s,--quiet,-q".split(
+    ",",
+  ),
+);
 
 function expandPackageScript(
   scriptName: string,
@@ -97,27 +91,6 @@ function expandPackageScript(
   if (context.visitedScripts.has(visitKey)) return;
   context.visitedScripts.add(visitKey);
   collectCommandEntrypoints(body, `package.json script "${scriptName}"`, scriptDirectory, context);
-}
-
-function recordNodeEntrypoint(
-  target: string,
-  label: string,
-  workingDirectory: string,
-  context: CommandEntrypointContext,
-): void {
-  if (GLOB_META_PATTERN.test(target)) {
-    recordDiscoveredToken(target, label, workingDirectory, context, true);
-    return;
-  }
-  const resolved = resolveLocalPreloadToken(target, workingDirectory, context.canonicalRoot);
-  if (!resolved.ok) {
-    context.problems.push(
-      `${label} uses disallowed node script target "${target}" (${resolved.reason})`,
-    );
-    return;
-  }
-  const baseDirectory = resolved.fromRoot ? context.canonicalRoot : workingDirectory;
-  recordDiscoveredToken(resolved.token, label, baseDirectory, context, true);
 }
 
 function inspectNodeInvocation(
@@ -293,6 +266,14 @@ function inspectShellInvocation(
     for (const subIndex of subConsumed) consumedIndices.add(index + 1 + subIndex);
     return delegated;
   }
+  scanFrozenShellScript(
+    target,
+    label,
+    workingDirectory,
+    context,
+    resolveTokenAgainstRoot,
+    collectCommandEntrypoints,
+  );
   return false;
 }
 
@@ -456,7 +437,7 @@ function inspectCommandWords(
     for (const arg of args) {
       if (ENV_ASSIGNMENT_PATTERN.test(arg)) checkInlineEnvAssignment(arg, label, context.problems);
     }
-  } else {
+  } else if (
     validateBareCommand(
       commandName,
       commandBase,
@@ -465,6 +446,15 @@ function inspectCommandWords(
       label,
       workingDirectory,
       context,
+    )
+  ) {
+    scanFrozenShellScript(
+      commandName,
+      label,
+      workingDirectory,
+      context,
+      resolveTokenAgainstRoot,
+      collectCommandEntrypoints,
     );
   }
   if (skipFallback) return;

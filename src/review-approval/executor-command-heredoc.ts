@@ -1,3 +1,13 @@
+import path from "node:path";
+import { readRegularFileBytesNoFollow } from "../fs-security.ts";
+import {
+  hasCanonicalRegularStat,
+  isInsideCanonicalRoot,
+  toPosixRelative,
+} from "./executor-resolver.ts";
+import { verifyCanonicalFrozenFile } from "./executor-validator.ts";
+import type { CommandEntrypointContext } from "./executor-command-words.ts";
+
 export interface QuotedHeredocDelimiter {
   readonly delimiter: string;
   readonly stripTabs: boolean;
@@ -176,4 +186,77 @@ export function skipRedirectionTarget(
     }
   }
   return cursor - 1;
+}
+
+const MAX_SHELL_SCRIPT_DEPTH = 16;
+const MAX_SHELL_SCRIPT_BYTES = 256 * 1024;
+
+export function scanFrozenShellScript(
+  targetToken: string,
+  label: string,
+  workingDirectory: string,
+  context: CommandEntrypointContext,
+  resolveToken: (
+    rawToken: string,
+    dir: string,
+    root: string,
+  ) => { readonly ok: true; readonly resolvedPath: string } | { readonly ok: false },
+  scanBody: (
+    body: string,
+    bodyLabel: string,
+    bodyWorkingDirectory: string,
+    bodyContext: CommandEntrypointContext,
+  ) => void,
+): void {
+  const resolved = resolveToken(targetToken, workingDirectory, context.canonicalRoot);
+  if (!resolved.ok || !isInsideCanonicalRoot(context.canonicalRoot, resolved.resolvedPath)) return;
+  const relativePath = toPosixRelative(context.canonicalRoot, resolved.resolvedPath);
+  if (!relativePath || relativePath.startsWith("../") || path.isAbsolute(relativePath)) return;
+  let canonicalFilePath: string | null = null;
+  if (context.freezeConfig) {
+    canonicalFilePath = verifyCanonicalFrozenFile(
+      context.canonicalRoot,
+      context.canonicalRoot,
+      relativePath,
+      label,
+      context.freezeConfig,
+      context.problems,
+    );
+  } else {
+    const check = hasCanonicalRegularStat(context.canonicalRoot, resolved.resolvedPath, "file");
+    if (check.ok) canonicalFilePath = resolved.resolvedPath;
+  }
+  if (!canonicalFilePath) return;
+  const visitedShellFiles = context.visitedShellFiles ?? new Set<string>();
+  if (visitedShellFiles.has(relativePath)) return;
+  const depth = context.shellDepth ?? 0;
+  if (depth >= MAX_SHELL_SCRIPT_DEPTH) {
+    context.problems.push(`${label} exceeds maximum shell script recursion depth`);
+    return;
+  }
+  let rawBytes: Buffer;
+  try {
+    rawBytes = readRegularFileBytesNoFollow(canonicalFilePath, {
+      maxBytes: MAX_SHELL_SCRIPT_BYTES,
+      disallowHardLinks: true,
+      label: relativePath,
+    });
+  } catch (error) {
+    context.problems.push(
+      `${label} shell script "${relativePath}" cannot be read: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+    return;
+  }
+  if (rawBytes.includes(0)) {
+    context.problems.push(`${label} shell script "${relativePath}" contains binary NUL byte`);
+    return;
+  }
+  visitedShellFiles.add(relativePath);
+  scanBody(rawBytes.toString("utf8"), `shell script "${relativePath}"`, workingDirectory, {
+    ...context,
+    visitedShellFiles,
+    shellDepth: depth + 1,
+  });
 }

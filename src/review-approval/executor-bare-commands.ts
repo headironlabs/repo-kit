@@ -1,8 +1,11 @@
 import { lstatSync } from "node:fs";
 import path from "node:path";
 import type { ExecutorFreezeConfig } from "../config.ts";
-import type { CommandEntrypointContext } from "./executor-command-words.ts";
-import { findDisallowedStaticLinterConfig } from "./executor-config-plugins.ts";
+import {
+  resolveTokenAgainstRoot,
+  type CommandEntrypointContext,
+} from "./executor-command-words.ts";
+import { findDisallowedLinterConfig } from "./executor-config-plugins.ts";
 import { isInsideCanonicalRoot } from "./executor-resolver.ts";
 import {
   SOURCE_FILE_PATTERN,
@@ -18,21 +21,6 @@ const PURE_INERT_COMMANDS = new Set(
 );
 const SAFE_RM_FLAGS = new Set(["-f", "-r", "-R", "-rf", "-fr", "--force", "--recursive", "--"]);
 const GLOB_META_PATTERN = /[*?[]/;
-const DYNAMIC_PRETTIER_CONFIGS = [
-  ".prettierrc.js",
-  ".prettierrc.cjs",
-  ".prettierrc.mjs",
-  ".prettierrc.ts",
-  ".prettierrc.cts",
-  ".prettierrc.mts",
-  "prettier.config.js",
-  "prettier.config.cjs",
-  "prettier.config.mjs",
-  "prettier.config.ts",
-  "prettier.config.cts",
-  "prettier.config.mts",
-] as const;
-const DYNAMIC_MARKDOWNLINT_CONFIGS = [".markdownlint-cli2.cjs", ".markdownlint-cli2.mjs"] as const;
 const TSC_INFO_FLAGS = new Set(["-v", "--version", "-h", "--help"]);
 const TSC_NO_VALUE_FLAGS = new Set([
   "--noEmit",
@@ -69,17 +57,6 @@ const TSC_NO_VALUE_FLAGS = new Set([
   "--removeComments",
 ]);
 const POSIX_SHELL_SHEBANG_PATTERN = /^#!\s*\/(?:usr\/)?bin\/(?:env\s+)?(?:ba|z|da)?sh(?:\s|$)/;
-
-function hasPathEntry(candidatePath: string, canonicalRoot: string): boolean | "error" {
-  if (!isInsideCanonicalRoot(canonicalRoot, candidatePath)) return "error";
-  try {
-    lstatSync(candidatePath);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-    return "error";
-  }
-}
 
 function hasSymlinkAlongPath(canonicalRoot: string, targetPath: string): boolean | "error" {
   const relative = path.relative(canonicalRoot, targetPath);
@@ -179,26 +156,6 @@ function validateRmCommand(
       return;
     }
   }
-}
-
-function hasDynamicConfigInAncestors(
-  workingDirectory: string,
-  canonicalRoot: string,
-  fileNames: readonly string[],
-): string | null {
-  let cursor = workingDirectory;
-  while (isInsideCanonicalRoot(canonicalRoot, cursor)) {
-    for (const fileName of fileNames) {
-      const check = hasPathEntry(path.join(cursor, fileName), canonicalRoot);
-      if (check === true) return fileName;
-      if (check === "error") return `${fileName} (unreadable)`;
-    }
-    if (cursor === canonicalRoot) break;
-    const parent = path.dirname(cursor);
-    if (parent === cursor) break;
-    cursor = parent;
-  }
-  return null;
 }
 
 function validateTypeScriptCompiler(
@@ -358,22 +315,14 @@ function validateConfigTool(
       return;
     }
     if (!args.includes("--no-config")) {
-      const dynamicConfig = hasDynamicConfigInAncestors(
-        workingDirectory,
-        context.canonicalRoot,
-        DYNAMIC_PRETTIER_CONFIGS,
-      );
-      if (dynamicConfig) {
-        context.problems.push(`${label} found dynamic prettier config "${dynamicConfig}"`);
-        return;
-      }
-      const staticViolation = findDisallowedStaticLinterConfig(
+      const violation = findDisallowedLinterConfig(
         "prettier",
+        args,
         workingDirectory,
         context.canonicalRoot,
       );
-      if (staticViolation) {
-        context.problems.push(`${label} found disallowed prettier config: ${staticViolation}`);
+      if (violation) {
+        context.problems.push(`${label} found disallowed prettier config: ${violation}`);
       }
     }
     return;
@@ -382,36 +331,32 @@ function validateConfigTool(
     context.problems.push(`${label} uses disallowed markdownlint-cli2 config flag`);
     return;
   }
-  const dynamicConfig = hasDynamicConfigInAncestors(
-    workingDirectory,
-    context.canonicalRoot,
-    DYNAMIC_MARKDOWNLINT_CONFIGS,
-  );
-  if (dynamicConfig) {
-    context.problems.push(`${label} found dynamic markdownlint-cli2 config "${dynamicConfig}"`);
-    return;
-  }
-  const staticViolation = findDisallowedStaticLinterConfig(
+  const violation = findDisallowedLinterConfig(
     "markdownlint-cli2",
+    args,
     workingDirectory,
     context.canonicalRoot,
   );
-  if (staticViolation) {
-    context.problems.push(`${label} found disallowed markdownlint-cli2 config: ${staticViolation}`);
+  if (violation) {
+    context.problems.push(`${label} found disallowed markdownlint-cli2 config: ${violation}`);
   }
 }
 
-function hasAllowedExecutableFile(
+function classifyLocalExecutable(
   commandName: string,
   workingDirectory: string,
   canonicalRoot: string,
-): boolean {
-  const resolved = path.resolve(workingDirectory, commandName);
-  if (!isInsideCanonicalRoot(canonicalRoot, resolved)) return false;
-  if (SOURCE_FILE_PATTERN.test(resolved) || /\.sh$/i.test(resolved)) return true;
-  if (hasNodeShebang(resolved)) return true;
-  const firstLine = readFirstHeaderLine(resolved);
-  return firstLine !== "" && POSIX_SHELL_SHEBANG_PATTERN.test(firstLine);
+): "disallowed" | "source" | "shell" {
+  const resolved = resolveTokenAgainstRoot(commandName, workingDirectory, canonicalRoot);
+  if (!resolved.ok || !isInsideCanonicalRoot(canonicalRoot, resolved.resolvedPath)) {
+    return "disallowed";
+  }
+  if (/\.sh$/i.test(resolved.resolvedPath)) return "shell";
+  if (SOURCE_FILE_PATTERN.test(resolved.resolvedPath) || hasNodeShebang(resolved.resolvedPath)) {
+    return "source";
+  }
+  const firstLine = readFirstHeaderLine(resolved.resolvedPath);
+  return firstLine !== "" && POSIX_SHELL_SHEBANG_PATTERN.test(firstLine) ? "shell" : "disallowed";
 }
 
 export function validateBareCommand(
@@ -422,18 +367,19 @@ export function validateBareCommand(
   label: string,
   workingDirectory: string,
   context: CommandEntrypointContext,
-): void {
+): boolean {
   if (isLocalExecutable) {
-    if (!hasAllowedExecutableFile(commandName, workingDirectory, context.canonicalRoot)) {
+    const kind = classifyLocalExecutable(commandName, workingDirectory, context.canonicalRoot);
+    if (kind === "disallowed") {
       context.problems.push(`${label} uses disallowed local executable "${commandName}"`);
     }
-    return;
+    return kind === "shell";
   }
   if (PURE_INERT_COMMANDS.has(commandBase)) {
     if (commandBase === "[" && args.at(-1) !== "]") {
       context.problems.push(`${label} has unclosed "[" test command`);
     }
-    return;
+    return false;
   }
   if (commandBase === "printf") {
     let formatIndex = 0;
@@ -445,7 +391,7 @@ export function validateBareCommand(
       }
       if (/^-[A-Za-z]*v/.test(arg)) {
         context.problems.push(`${label} uses disallowed printf flag "${arg}"`);
-        return;
+        return false;
       }
       if (!arg.startsWith("-")) break;
       formatIndex += 1;
@@ -453,15 +399,16 @@ export function validateBareCommand(
     if (args[formatIndex]?.includes("$")) {
       context.problems.push(`${label} uses dynamic printf format string`);
     }
-    return;
+    return false;
   }
   if (commandBase === "rm") {
     validateRmCommand(args, label, workingDirectory, context);
-    return;
+    return false;
   }
   if (commandBase === "tsc" || commandBase === "prettier" || commandBase === "markdownlint-cli2") {
     validateConfigTool(commandBase, args, label, workingDirectory, context);
-    return;
+    return false;
   }
   context.problems.push(`${label} uses disallowed command "${commandBase}"`);
+  return false;
 }

@@ -248,3 +248,118 @@ describe("bare command edge regressions", () => {
     });
   });
 });
+
+describe("recursive shell and target linter config regressions", () => {
+  it("recursively scans frozen shell scripts, handles cycles, and allows action paths", () => {
+    withTempWorkspace((root) => {
+      makeManifest(root);
+      writeFile(root, "repo-kit.config.ts", "export default {};\n");
+      writeFile(root, "scripts/outer.sh", "node scripts/mutable.js\n");
+      writeFile(root, "scripts/mutable.js", "export const x = 1;\n");
+      writeFile(root, "scripts/cycle-a.sh", "bash scripts/cycle-b.sh\n");
+      writeFile(root, "scripts/cycle-b.sh", "bash scripts/cycle-a.sh\n");
+      writeFile(root, ".github/actions/verify/check.sh", "#!/bin/sh\necho ok\n");
+      const closureConfig: ExecutorFreezeConfig = {
+        mode: "entrypoint-closure",
+        exactFiles: [
+          "package.json",
+          "repo-kit.config.ts",
+          "scripts/outer.sh",
+          "scripts/cycle-a.sh",
+          "scripts/cycle-b.sh",
+          ".github/actions/verify/check.sh",
+        ],
+        prefixes: [],
+        allowedBareImports: [],
+        frozenPackageJsonScripts: [],
+      };
+      const nestedProblems: string[] = [];
+      const nestedResult = validateManifestsAndCollectEntrypoints(
+        root,
+        closureConfig,
+        [{ label: "outer", workingDirectory: root, command: "bash scripts/outer.sh" }],
+        nestedProblems,
+      );
+      assert.match(nestedProblems.join("\n"), /references non-frozen file "scripts\/mutable\.js"/);
+      assert.ok(nestedResult.classifiedEntrypoints.includes("scripts/mutable.js"));
+
+      const cycleAndActionProblems: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        closureConfig,
+        [
+          { label: "cycle", workingDirectory: root, command: "bash scripts/cycle-a.sh" },
+          {
+            label: "direct-action",
+            workingDirectory: root,
+            command: '"//__REPO_KIT_ROOT__/.github/actions/verify/check.sh"',
+          },
+        ],
+        cycleAndActionProblems,
+      );
+      assert.deepEqual(cycleAndActionProblems, []);
+    });
+  });
+
+  it("inspects target subdirectory linter configs and allows BOM/trailing-comma JSONC", () => {
+    withTempWorkspace((root) => {
+      makeManifest(root);
+      writeFile(root, "repo-kit.config.ts", "export default {};\n");
+      writeFile(root, "apps/web/file.ts", "export const ok = 1;\n");
+      writeFile(root, "apps/web/README.md", "# web\n");
+      writeFile(root, "apps/web/.prettierrc.json", JSON.stringify({ plugins: ["./plugin.js"] }));
+      writeFile(
+        root,
+        "apps/web/.markdownlint-cli2.jsonc",
+        '// custom\n{"customRules":["./rule.js"],}\n',
+      );
+      const directoryLockConfig: ExecutorFreezeConfig = {
+        mode: "directory-lock",
+        exactFiles: ["package.json", "repo-kit.config.ts"],
+        prefixes: ["apps/web/"],
+        allowedBareImports: [],
+        frozenPackageJsonScripts: [],
+      };
+      const subdirProblems: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        directoryLockConfig,
+        [
+          {
+            label: "prettier-sub",
+            workingDirectory: root,
+            command: "prettier --check apps/web/file.ts",
+          },
+          {
+            label: "md-sub",
+            workingDirectory: root,
+            command: "markdownlint-cli2 apps/web/README.md",
+          },
+        ],
+        subdirProblems,
+      );
+      assert.match(subdirProblems.join("\n"), /declares prettier plugins/);
+      assert.match(subdirProblems.join("\n"), /disallowed markdownlint key "customRules"/);
+
+      writeFile(
+        root,
+        "apps/web/.markdownlint-cli2.jsonc",
+        '\uFEFF// valid\n{"config":{"MD013":false,},}\n',
+      );
+      const validJsoncProblems: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        directoryLockConfig,
+        [
+          {
+            label: "md-jsonc-ok",
+            workingDirectory: root,
+            command: "markdownlint-cli2 apps/web/README.md",
+          },
+        ],
+        validJsoncProblems,
+      );
+      assert.deepEqual(validJsoncProblems, []);
+    });
+  });
+});

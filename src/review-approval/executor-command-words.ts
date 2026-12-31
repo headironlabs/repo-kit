@@ -25,6 +25,8 @@ export interface CommandEntrypointContext {
   readonly allowedBareImports?: ReadonlySet<string>;
   readonly scriptWorkingDirectory?: string;
   readonly visitedScripts: Set<string>;
+  readonly visitedShellFiles?: Set<string>;
+  readonly shellDepth?: number;
   readonly discovered: Set<string>;
   readonly problems: string[];
   readonly rootContext?: CommandEntrypointContext;

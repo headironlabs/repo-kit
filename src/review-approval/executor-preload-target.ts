@@ -99,6 +99,27 @@ export function resolveLocalPreloadToken(
   return { ok: true, token: rawValue, fromRoot: false };
 }
 
+export function recordNodeEntrypoint(
+  target: string,
+  label: string,
+  workingDirectory: string,
+  context: CommandEntrypointContext,
+): void {
+  if (GLOB_META_PATTERN.test(target)) {
+    recordDiscoveredToken(target, label, workingDirectory, context, true);
+    return;
+  }
+  const resolved = resolveLocalPreloadToken(target, workingDirectory, context.canonicalRoot);
+  if (!resolved.ok) {
+    context.problems.push(
+      `${label} uses disallowed node script target "${target}" (${resolved.reason})`,
+    );
+    return;
+  }
+  const baseDirectory = resolved.fromRoot ? context.canonicalRoot : workingDirectory;
+  recordDiscoveredToken(resolved.token, label, baseDirectory, context, true);
+}
+
 export function validateLoaderOperand(
   flagName: string,
   value: string,
