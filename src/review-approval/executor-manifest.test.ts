@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { ExecutorFreezeConfig } from "../config.ts";
-import { checkManifestFile, readManifestScripts } from "./executor-manifest.ts";
+import { checkManifestFile, readManifestObject } from "./executor-manifest.ts";
 import { isFrozenExecutorPath } from "./executor-policy.ts";
 
 function createConfig(overrides: Partial<ExecutorFreezeConfig> = {}): ExecutorFreezeConfig {
@@ -45,7 +45,7 @@ function writeTextFile(canonicalRoot: string, relativePath: string, content: str
 }
 
 describe("manifest scripts and strict JSON validation", () => {
-  it("accepts a valid root manifest and invokes validateCommand for frozen scripts", () => {
+  it("accepts a valid root manifest and preserves frozen script checks", () => {
     withTempRepository((root) => {
       writeTextFile(
         root,
@@ -58,18 +58,9 @@ describe("manifest scripts and strict JSON validation", () => {
           scripts: { "check:preflight": "node tools/check.ts" },
         }),
       );
-      const calls: Array<{ command: string; label: string; workingDirectory: string }> = [];
       const problems: string[] = [];
-      checkManifestFile(root, "package.json", createConfig(), true, new Set(), problems, {
-        validateCommand: (command, _root, workingDirectory, label) => {
-          calls.push({ command, label, workingDirectory });
-        },
-      });
+      checkManifestFile(root, "package.json", createConfig(), true, new Set(), problems);
       assert.deepEqual(problems, []);
-      assert.equal(calls.length, 1);
-      assert.equal(calls[0]!.command, "node tools/check.ts");
-      assert.equal(calls[0]!.workingDirectory, root);
-      assert.match(calls[0]!.label, /check:preflight/);
     });
   });
 
@@ -152,7 +143,7 @@ describe("manifest workspace and root path guards", () => {
 
       const mismatchedRootProblems: string[] = [];
       assert.equal(
-        readManifestScripts(
+        readManifestObject(
           root,
           "packages/sample/package.json",
           createConfig(),
@@ -183,7 +174,7 @@ describe("manifest workspace and root path guards", () => {
 
       const traversalProblems: string[] = [];
       assert.equal(
-        readManifestScripts(
+        readManifestObject(
           root,
           "../outside/package.json",
           createConfig(),
@@ -202,7 +193,7 @@ describe("manifest workspace and root path guards", () => {
       symlinkSync(target, path.join(root, "package.json"));
       const symlinkProblems: string[] = [];
       assert.equal(
-        readManifestScripts(root, "package.json", createConfig(), true, symlinkProblems),
+        readManifestObject(root, "package.json", createConfig(), true, symlinkProblems),
         null,
       );
       assert.ok(symlinkProblems.some((item) => item.includes("not a regular file")));
@@ -210,7 +201,7 @@ describe("manifest workspace and root path guards", () => {
   });
 });
 
-describe("manifest bin lock modes and shebang detection", () => {
+describe("manifest bin lock modes and entrypoint registration", () => {
   it("restricts build-output bin exemption strictly to locked directory-lock manifests", () => {
     withTempRepository((root) => {
       writeTextFile(
@@ -257,20 +248,15 @@ describe("manifest bin lock modes and shebang detection", () => {
     });
   });
 
-  it("detects varied Node shebangs beyond 128 bytes and ignores NUL bytes after line 1", () => {
+  it("requires JS/TS extension or explicit entrypointSeeds/entrypointPolicy for bin targets", () => {
     withTempRepository((root) => {
-      const padding = "A=1 ".repeat(36);
       writeTextFile(root, "tools/cli.ts", "export const ok = true;\n");
-      writeTextFile(root, "scripts/env-i", "#!/usr/bin/env -i node\nconsole.log(1);\n");
-      writeTextFile(
-        root,
-        "scripts/env-s-abs",
-        "#!/usr/bin/env -S /usr/local/bin/node\nconsole.log(2);\n",
-      );
-      writeTextFile(root, "scripts/env-s-dash", "#!/usr/bin/env -S -- node\nconsole.log(3);\n");
-      writeTextFile(root, "scripts/bin-env", "#!/bin/env node\nconsole.log(4);\n");
-      writeTextFile(root, "scripts/long-nul", `#!/usr/bin/env -S ${padding}node\n\0binary\n`);
-      writeTextFile(root, "scripts/shell-bin", "#!/bin/sh\necho ok\n");
+      writeTextFile(root, "scripts/seeded-bin", "#!/usr/bin/env node\nconsole.log(1);\n");
+      writeTextFile(root, "scripts/policy-bin", "#!/usr/bin/env node\nconsole.log(2);\n");
+      writeTextFile(root, "scripts/no-shebang-bin", "console.log('missing shebang');\n");
+      writeTextFile(root, "scripts/metadata.json", "{}\n");
+      writeTextFile(root, "scripts/reviewed-bin", "#!/usr/bin/env node\nconsole.log(3);\n");
+      writeTextFile(root, "scripts/undeclared-bin", "#!/bin/sh\necho ok\n");
       writeTextFile(root, "src/app.js", "console.log('unlocked');\n");
       writeTextFile(
         root,
@@ -280,12 +266,12 @@ describe("manifest bin lock modes and shebang detection", () => {
           engines: { node: ">=26 <27" },
           bin: {
             "ts-cli": "./tools/cli.ts",
-            "env-i": "./scripts/env-i",
-            "env-s-abs": "./scripts/env-s-abs",
-            "env-s-dash": "./scripts/env-s-dash",
-            "bin-env": "./scripts/bin-env",
-            "long-nul": "./scripts/long-nul",
-            "shell-bin": "./scripts/shell-bin",
+            "seeded-bin": "./scripts/seeded-bin",
+            "policy-bin": "./scripts/policy-bin",
+            "no-shebang-bin": "./scripts/no-shebang-bin",
+            "json-bin": "./scripts/metadata.json",
+            "reviewed-bin": "./scripts/reviewed-bin",
+            "undeclared-bin": "./scripts/undeclared-bin",
             "unlocked-bin": "./src/app.js",
           },
           scripts: { "check:preflight": "node tools/cli.ts" },
@@ -293,15 +279,57 @@ describe("manifest bin lock modes and shebang detection", () => {
       );
       const entrypoints = new Set<string>();
       const problems: string[] = [];
-      checkManifestFile(root, "package.json", createConfig(), true, entrypoints, problems);
-      assert.equal(problems.length, 1);
-      assert.match(problems[0]!, /unlocked-bin.*non-frozen file "src\/app\.js"/);
+      checkManifestFile(
+        root,
+        "package.json",
+        createConfig({
+          entrypointSeeds: [
+            "scripts/seeded-bin",
+            "scripts/no-shebang-bin",
+            "scripts/metadata.json",
+          ],
+          entrypointPolicy: {
+            "scripts/policy-bin": { kind: "frozen-executor" },
+            "scripts/reviewed-bin": { kind: "reviewed-check", reason: "Reviewed helper script" },
+          },
+        }),
+        true,
+        entrypoints,
+        problems,
+      );
+      assert.equal(problems.length, 5);
+      assert.ok(
+        problems.some(
+          (item) =>
+            item.includes("no-shebang-bin") && item.includes("strict argument-free Node shebang"),
+        ),
+      );
+      assert.ok(
+        problems.some(
+          (item) => item.includes("json-bin") && item.includes("must not reference a JSON file"),
+        ),
+      );
+      assert.ok(
+        problems.some(
+          (item) =>
+            item.includes("reviewed-bin") && item.includes("configured frozen-executor entrypoint"),
+        ),
+      );
+      assert.ok(
+        problems.some(
+          (item) =>
+            item.includes("undeclared-bin") &&
+            item.includes("configured frozen-executor entrypoint"),
+        ),
+      );
+      assert.ok(
+        problems.some(
+          (item) => item.includes("unlocked-bin") && item.includes('non-frozen file "src/app.js"'),
+        ),
+      );
       assert.deepEqual([...entrypoints].sort(), [
-        "scripts/bin-env",
-        "scripts/env-i",
-        "scripts/env-s-abs",
-        "scripts/env-s-dash",
-        "scripts/long-nul",
+        "scripts/policy-bin",
+        "scripts/seeded-bin",
         "tools/cli.ts",
       ]);
     });

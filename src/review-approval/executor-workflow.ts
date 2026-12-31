@@ -1,6 +1,5 @@
 import { readdirSync, realpathSync } from "node:fs";
 import type { ExecutorFreezeConfig } from "../config.ts";
-import { validateShellCommand } from "./executor-commands.ts";
 import { checkContainerOptions, DANGEROUS_WORKFLOW_ENV_KEYS } from "./executor-environment.ts";
 import { checkManifestFile } from "./executor-manifest.ts";
 import {
@@ -11,7 +10,6 @@ import {
 import {
   checkEnvironmentMapping,
   compareDeterministicNames,
-  foldGitHubExpressions,
   inspectLocalAction,
   isLocalWorkflowUsesPath,
   readStrictYamlFile,
@@ -163,36 +161,12 @@ function validateStepList(
     ) {
       continue;
     }
-    const stepDirectory = resolveWorkingDirectory(
+    resolveWorkingDirectory(
       rawStep["working-directory"],
       defaultDirectory,
       state.canonicalRoot,
       actionContext,
       stepLabel,
-      state.problems,
-    );
-    if (!stepDirectory) continue;
-    const command = foldGitHubExpressions(
-      rawStep.run,
-      stepLabel,
-      state.problems,
-      actionContext
-        ? {
-            canonicalRoot: state.canonicalRoot,
-            stepDirectory,
-            actionContext,
-            prefixDotSlash: true,
-          }
-        : undefined,
-    );
-    if (command === null) continue;
-    validateShellCommand(
-      command,
-      state.canonicalRoot,
-      stepDirectory,
-      stepLabel,
-      state.config,
-      state.explicitEntrypoints,
       state.problems,
     );
   }
@@ -386,26 +360,9 @@ export function validateExecutorFreeze(
   }
   const problems: string[] = [];
   const explicitEntrypoints = new Set<string>();
-  const manifestOptions = { validateCommand: validateShellCommand };
-  checkManifestFile(
-    canonicalRoot,
-    "package.json",
-    config,
-    true,
-    explicitEntrypoints,
-    problems,
-    manifestOptions,
-  );
+  checkManifestFile(canonicalRoot, "package.json", config, true, explicitEntrypoints, problems);
   for (const manifestPath of config.frozenWorkspaceManifests ?? []) {
-    checkManifestFile(
-      canonicalRoot,
-      manifestPath,
-      config,
-      false,
-      explicitEntrypoints,
-      problems,
-      manifestOptions,
-    );
+    checkManifestFile(canonicalRoot, manifestPath, config, false, explicitEntrypoints, problems);
   }
   checkWorkflowFiles(canonicalRoot, config, explicitEntrypoints, problems);
   const closureRoots = collectFrozenClosureRoots(canonicalRoot, config, problems, [

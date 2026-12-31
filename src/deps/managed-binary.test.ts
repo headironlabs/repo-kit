@@ -153,20 +153,20 @@ test("installFromRawBinary copies, chmods, verifies SHA-256, and rejects tamperi
   const root = mkdtempSync(join(tmpdir(), "repo-kit-deps-raw-"));
   try {
     const spec: ManagedToolSpec = {
-      name: "shfmt",
-      binaryName: "shfmt",
+      name: "gitleaks",
+      binaryName: "gitleaks",
       version: "9.9.9",
       archiveFormat: "raw",
       versionArgs: ["--version"],
       matchVersion: (output, expectedVersion) => output.trim() === `v${expectedVersion}`,
-      releases: MANAGED_TOOLS.shfmt.releases,
+      releases: MANAGED_TOOLS.gitleaks.releases,
     };
-    const sourcePath = join(root, "downloaded-shfmt");
+    const sourcePath = join(root, "downloaded-raw-tool");
     writeFileSync(sourcePath, "#!/bin/sh\necho v9.9.9\n", "utf8");
     chmodSync(sourcePath, 0o600);
     const validDigest = sha256Of(sourcePath);
 
-    const installDir = join(root, ".cache", "shfmt", "9.9.9");
+    const installDir = join(root, ".cache", "gitleaks", "9.9.9");
     const installed = installFromRawBinary(
       spec,
       sourcePath,
@@ -175,9 +175,9 @@ test("installFromRawBinary copies, chmods, verifies SHA-256, and rejects tamperi
       installDir,
       root,
     );
-    assert.equal(installed, join(installDir, "shfmt"));
+    assert.equal(installed, join(installDir, "gitleaks"));
     assert.equal(statSync(installed).mode & 0o777, 0o755);
-    assert.deepEqual(readdirSync(installDir), ["shfmt"]);
+    assert.deepEqual(readdirSync(installDir), ["gitleaks"]);
 
     const badDigestDir = join(root, ".cache", "raw-bad-digest");
     assert.throws(
@@ -200,7 +200,7 @@ test("installFromRawBinary copies, chmods, verifies SHA-256, and rejects tamperi
       /matching archive and binary SHA-256/,
     );
 
-    const symlinkPath = join(root, "shfmt-link");
+    const symlinkPath = join(root, "raw-tool-link");
     symlinkSync(sourcePath, symlinkPath);
     assert.throws(
       () =>

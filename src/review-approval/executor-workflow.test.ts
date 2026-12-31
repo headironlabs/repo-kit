@@ -283,7 +283,7 @@ jobs:
       const problems: string[] = [];
       checkWorkflowFiles(root, createConfiguration(), explicitEntrypoints, problems);
       expectProblems(problems, ["composite run step must specify an explicit shell"]);
-      assert.ok(explicitEntrypoints.has(".github/actions/valid-composite/step.ts"));
+      assert.ok(!explicitEntrypoints.has(".github/actions/valid-composite/step.ts"));
       assert.ok(explicitEntrypoints.has(".github/actions/valid-node/main.js"));
     });
   });
@@ -401,17 +401,24 @@ describe("validateExecutorFreeze end-to-end", () => {
 
   it("rejects mutable imports discovered via transitive closure in both modes", () => {
     for (const scenario of [
-      { mode: "entrypoint-closure" as const, entry: "tools/entry.ts", target: "src/mutable.ts" },
+      {
+        mode: "entrypoint-closure" as const,
+        entry: "tools/entry.ts",
+        target: "src/mutable.ts",
+        entrypointSeeds: undefined,
+      },
       {
         mode: "directory-lock" as const,
         entry: "tools/launcher",
         target: "packages/app/helper.ts",
+        entrypointSeeds: ["tools/launcher"],
       },
     ]) {
       withTemporaryRepository((root) => {
         const configuration = createConfiguration({
           mode: scenario.mode,
           exactFiles: ["package.json", scenario.entry],
+          ...(scenario.entrypointSeeds ? { entrypointSeeds: scenario.entrypointSeeds } : {}),
         });
         writeTextFile(
           root,
