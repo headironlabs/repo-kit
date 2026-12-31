@@ -58,6 +58,7 @@ export default defineRepoKitConfig({
     },
     executorFreeze: {
       mode: "directory-lock",
+      allowedSubdirectoryRoots: [],
       exactFiles: [
         ".markdownlint.jsonc",
         ".prettierignore",

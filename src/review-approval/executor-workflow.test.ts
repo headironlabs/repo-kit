@@ -73,6 +73,7 @@ describe("workflow environment, volumes, and container options allowlist", () =>
 
   it("rejects dangerous env keys and volumes across workflow, job, step, container, and services", () => {
     withTemporaryRepository((root) => {
+      writeTextFile(root, "tools/noop.ts", "export const ok = true;\n");
       writeTextFile(
         root,
         ".github/workflows/ci.yml",
@@ -101,7 +102,7 @@ jobs:
     steps:
       - env:
           GIT_SSH_COMMAND: /tmp/evil.sh
-        run: echo ok
+        run: node tools/noop.ts
 `,
       );
       assert.ok(DANGEROUS_WORKFLOW_ENV_KEYS.has("NODE_OPTIONS"));
@@ -119,6 +120,7 @@ jobs:
 
   it("enforces a strict allowlist on container and service options", () => {
     withTemporaryRepository((root) => {
+      writeTextFile(root, "tools/noop.ts", "export const ok = true;\n");
       writeTextFile(
         root,
         ".github/workflows/ci.yml",
@@ -135,7 +137,7 @@ jobs:
         image: redis:7@${PINNED_DIGEST}
         options: --cpus 1 --shm-size 256m --label role=cache
     steps:
-      - run: echo ok
+      - run: node tools/noop.ts
   disallowed:
     runs-on: ubuntu-latest
     container:
@@ -149,7 +151,7 @@ jobs:
         image: redis:7@${PINNED_DIGEST}
         options: --label --privileged
     steps:
-      - run: echo ok
+      - run: node tools/noop.ts
 `,
       );
       const problems = validateWorkflowDirectory(root, createConfiguration());
@@ -264,8 +266,9 @@ jobs:
       writeTextFile(
         root,
         ".github/actions/missing-shell/action.yml",
-        "name: MissingShell\nruns:\n  using: composite\n  steps:\n    - run: echo hi\n",
+        'name: MissingShell\nruns:\n  using: composite\n  steps:\n    - run: node "${{ github.action_path }}/step.ts"\n',
       );
+      writeTextFile(root, ".github/actions/missing-shell/step.ts", "export const ok = true;\n");
       writeTextFile(
         root,
         ".github/actions/valid-composite/action.yml",
@@ -283,7 +286,7 @@ jobs:
       const problems: string[] = [];
       checkWorkflowFiles(root, createConfiguration(), explicitEntrypoints, problems);
       expectProblems(problems, ["composite run step must specify an explicit shell"]);
-      assert.ok(!explicitEntrypoints.has(".github/actions/valid-composite/step.ts"));
+      assert.ok(explicitEntrypoints.has(".github/actions/valid-composite/step.ts"));
       assert.ok(explicitEntrypoints.has(".github/actions/valid-node/main.js"));
     });
   });
@@ -292,6 +295,7 @@ jobs:
 describe("run expression and immutable remote executor pinning", () => {
   it("rejects direct expressions in run blocks including comments while allowing env indirection", () => {
     withTemporaryRepository((root) => {
+      writeTextFile(root, "tools/noop.ts", "export const ok = true;\n");
       writeTextFile(
         root,
         ".github/workflows/ci.yml",
@@ -311,7 +315,7 @@ jobs:
     steps:
       - env:
           PULL_REQUEST_TITLE: \${{ github.event.pull_request.title }}
-        run: echo "$PULL_REQUEST_TITLE"
+        run: node tools/noop.ts
 `,
       );
       const problems = validateWorkflowDirectory(root, createConfiguration());
@@ -455,23 +459,158 @@ describe("validateExecutorFreeze end-to-end", () => {
         nonPullRequestWorkflows: [".github/workflows/admission.yml"],
         privilegedWorkflowSecrets: { ".github/workflows/admission.yml": ["APP_PRIVATE_KEY"] },
       });
+      writeTextFile(root, "tools/noop.ts", "export const ok = true;\n");
       writeTextFile(
         root,
         "package.json",
         JSON.stringify({
           packageManager: "pnpm@12.25.1",
           engines: { node: ">=26 <27" },
-          scripts: { "check:preflight": "echo ok" },
+          scripts: { "check:preflight": "node tools/noop.ts" },
         }),
       );
       writeTextFile(
         root,
         ".github/workflows/admission.yml",
-        "name: Admission\non: workflow_dispatch\njobs:\n  approve:\n    runs-on: ubuntu-latest\n    steps:\n      - env:\n          KEY: ${{ secrets.APP_PRIVATE_KEY }}\n        run: echo ok\n",
+        "name: Admission\non: workflow_dispatch\njobs:\n  approve:\n    runs-on: ubuntu-latest\n    steps:\n      - env:\n          KEY: ${{ secrets.APP_PRIVATE_KEY }}\n        run: node tools/noop.ts\n",
       );
       expectProblems(validateExecutorFreeze(root, configuration), [
         "without a static GitHub environment",
       ]);
+    });
+  });
+
+  it("enforces canonical run templates and entrypoint closure in directory-lock mode", () => {
+    withTemporaryRepository((root) => {
+      writeTextFile(root, "src/deploy.ts", "export const ok = false;\n");
+      writeTextFile(root, "src/deploy.sh", "#!/bin/sh\necho bad\n");
+      writeTextFile(root, "src/helper.ts", "export const helper = true;\n");
+      writeTextFile(
+        root,
+        "tools/entry.ts",
+        'import { helper } from "../src/helper.js";\nconsole.log(helper);\n',
+      );
+      writeTextFile(
+        root,
+        "package.json",
+        JSON.stringify({
+          packageManager: "pnpm@12.25.1",
+          engines: { node: ">=26 <27" },
+          scripts: { deploy: "node src/deploy.ts" },
+        }),
+      );
+      writeTextFile(
+        root,
+        ".github/workflows/deploy.yml",
+        `name: Deploy
+on: workflow_dispatch
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - run: node src/deploy.ts
+      - run: bash src/deploy.sh
+      - run: node --run deploy
+      - run: node tools/entry.ts
+`,
+      );
+      const problems = validateExecutorFreeze(
+        root,
+        createConfiguration({
+          mode: "directory-lock",
+          exactFiles: ["package.json", "tools/entry.ts"],
+          prefixes: [".github/"],
+          frozenPackageJsonScripts: ["deploy"],
+          nonPullRequestWorkflows: [".github/workflows/deploy.yml"],
+        }),
+      );
+      expectProblems(problems, [
+        'non-frozen file "src/deploy.ts"',
+        "must use canonical",
+        'non-frozen file "src/helper.ts"',
+      ]);
+    });
+
+    withTemporaryRepository((root) => {
+      writeTextFile(root, "scripts/pnpm.sh", "#!/usr/bin/env bash\nexit 0\n");
+      writeTextFile(
+        root,
+        "package.json",
+        JSON.stringify({
+          packageManager: "pnpm@12.25.1",
+          engines: { node: ">=26 <27" },
+          scripts: {
+            test: "node --test",
+            build: "tsc -p tsconfig.build.json",
+            "check:preflight": "node --run test && node --run build",
+          },
+        }),
+      );
+      writeTextFile(
+        root,
+        ".github/workflows/ci.yml",
+        `name: CI
+on: pull_request
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - run: bash scripts/pnpm.sh install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+      - run: bash scripts/pnpm.sh run check:preflight
+`,
+      );
+      assert.deepEqual(
+        validateExecutorFreeze(
+          root,
+          createConfiguration({
+            mode: "directory-lock",
+            allowedSubdirectoryRoots: [],
+            exactFiles: ["package.json"],
+            prefixes: [".github/", "scripts/"],
+            frozenPackageJsonScripts: ["check:preflight", "test", "build"],
+          }),
+        ),
+        [],
+      );
+      expectProblems(
+        validateExecutorFreeze(
+          root,
+          createConfiguration({
+            mode: "directory-lock",
+            allowedSubdirectoryRoots: [],
+            exactFiles: ["package.json"],
+            prefixes: [".github/", "scripts/"],
+            frozenPackageJsonScripts: ["check:preflight"],
+          }),
+        ),
+        ['uses unfrozen package.json script "test"', 'uses unfrozen package.json script "build"'],
+      );
+      writeTextFile(
+        root,
+        "package.json",
+        JSON.stringify({
+          packageManager: "pnpm@12.25.1",
+          engines: { node: ">=26 <27" },
+          scripts: {
+            test: "node --test",
+            evil: "echo hijacked",
+            "check:preflight": "node --run test; node --run evil",
+          },
+        }),
+      );
+      expectProblems(
+        validateExecutorFreeze(
+          root,
+          createConfiguration({
+            mode: "directory-lock",
+            allowedSubdirectoryRoots: [],
+            exactFiles: ["package.json"],
+            prefixes: [".github/", "scripts/"],
+            frozenPackageJsonScripts: ["check:preflight", "test"],
+          }),
+        ),
+        ['uses unfrozen package.json script "evil"'],
+      );
     });
   });
 
@@ -516,7 +655,7 @@ jobs:
         validateExecutorFreeze(root, createConfiguration({ mode: "entrypoint-closure" })),
         [
           'non-frozen file "src/unfrozen.ts"',
-          'must use canonical "node <frozen-script>" or "node --run=<frozen-package-script>"',
+          'must use canonical "node <frozen-script>"',
           'uses unfrozen package.json script "unfrozen"',
           'must specify an explicit POSIX shell ("bash" or "sh")',
         ],
@@ -538,7 +677,7 @@ jobs:
       );
       expectProblems(
         validateExecutorFreeze(root, createConfiguration({ mode: "entrypoint-closure" })),
-        ['must use canonical "node <frozen-script>" or "node --run=<frozen-package-script>"'],
+        ['must use canonical "node <frozen-script>"'],
       );
       expectProblems(
         validateExecutorFreeze(
