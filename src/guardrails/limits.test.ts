@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { checkClippyThreshold, checkFileLineLimits, checkFunctionLineLimits } from "./index.ts";
+import {
+  checkClippyThreshold,
+  checkFileLineLimits,
+  checkFunctionLineLimits,
+  evaluateFileLineLimits,
+  evaluateFunctionLineLimits,
+} from "./index.ts";
 
 test("checkFileLineLimits supports zero-debt and ignores generated files", () => {
   const ok = "export const value = 1;\n".repeat(500);
@@ -164,4 +170,216 @@ test("checkClippyThreshold validates clippy.toml with comments and CRLF only whe
     ]).length,
     1,
   );
+});
+
+test("checkFunctionLineLimits exempts describe/suite container callbacks only in test files", () => {
+  const padding = "  const step = 1;\n".repeat(12);
+  const suiteForms = [
+    'describe("plain", () => {\n',
+    'describe.only("only", function () {\n',
+    'describe.skip("skip", () => {\n',
+    'describe.todo("todo", () => {\n',
+    'describe.concurrent("concurrent", () => {\n',
+    'suite("suite", () => {\n',
+    'suite.only("suiteOnly", () => {\n',
+    'suite.skip("suiteSkip", () => {\n',
+    'suite.todo("suiteTodo", () => {\n',
+    'suite.concurrent("suiteConcurrent", () => {\n',
+    'describe.skip.concurrent("chained", () => {\n',
+  ];
+  const testContent = suiteForms.map((head) => `${head}${padding}});\n`).join("\n");
+  assert.deepEqual(
+    checkFunctionLineLimits([{ path: "src/feature.test.ts", content: testContent }], {
+      mode: "zero-debt",
+      maxFunctionLines: 8,
+      includeTestsInFileSize: true,
+    }),
+    [],
+  );
+
+  // Named helper functions and individual it/test callbacks inside describe stay enforced.
+  const nestedContent = [
+    'describe("outer", () => {',
+    "  function localHelper() {",
+    padding.trimEnd(),
+    "  }",
+    '  it("long case", () => {',
+    padding.trimEnd(),
+    "  });",
+    '  test("short case", () => {',
+    "    const ok = 1;",
+    "    void ok;",
+    "  });",
+    "  void localHelper;",
+    "});",
+    "",
+  ].join("\n");
+  const nestedReport = evaluateFunctionLineLimits(
+    [{ path: "src/feature.test.ts", content: nestedContent }],
+    {
+      mode: "zero-debt",
+      warnFunctionLines: 5,
+      maxFunctionLines: 8,
+      includeTestsInFileSize: true,
+    },
+  );
+  assert.deepEqual(
+    nestedReport.violations.map((entry) => entry.line),
+    [2, 16],
+  );
+  assert.equal(nestedReport.warnings.length, 0);
+
+  // In non-test files, describe callbacks are NOT exempt.
+  assert.equal(
+    checkFunctionLineLimits(
+      [{ path: "src/helper.ts", content: `describe("not a test", () => {\n${padding}});\n` }],
+      { mode: "zero-debt", maxFunctionLines: 8, includeTestsInFileSize: true },
+    ).length,
+    1,
+  );
+});
+
+test("evaluateFileLineLimits and evaluateFunctionLineLimits emit two-tier soft warnings", () => {
+  const limits = {
+    mode: "zero-debt" as const,
+    warnFileLines: 5,
+    maxFileLines: 8,
+    warnFunctionLines: 5,
+    maxFunctionLines: 8,
+  };
+  const fileReport = evaluateFileLineLimits(
+    [
+      { path: "src/silent.ts", content: "export const a = 1;\n".repeat(5) },
+      { path: "src/warn.ts", content: "export const a = 1;\n".repeat(6) },
+      { path: "src/exact-max.ts", content: "export const a = 1;\n".repeat(8) },
+      { path: "src/fail.ts", content: "export const a = 1;\n".repeat(9) },
+    ],
+    limits,
+  );
+  assert.deepEqual(
+    fileReport.violations.map((entry) => [entry.file, entry.rule]),
+    [["src/fail.ts", "file-size-limit"]],
+  );
+  assert.deepEqual(
+    fileReport.warnings.map((entry) => [entry.file, entry.rule]),
+    [
+      ["src/exact-max.ts", "file-size-warning"],
+      ["src/warn.ts", "file-size-warning"],
+    ],
+  );
+
+  const fnReport = evaluateFunctionLineLimits(
+    [
+      {
+        path: "src/fn.ts",
+        content: [
+          "export function ok() {\n  const x = 1;\n  const y = 2;\n  return x + y;\n}",
+          "export function advisory() {\n  const a = 1;\n  const b = 2;\n  const c = 3;\n  const d = 4;\n  return a + b + c + d;\n}",
+          "export function blocked() {\n  const a = 1;\n  const b = 2;\n  const c = 3;\n  const d = 4;\n  const e = 5;\n  const f = 6;\n  return a + b + c + d + e + f;\n}",
+        ].join("\n"),
+      },
+      {
+        path: "src/lib.rs",
+        content: [
+          "pub fn advisory_rust() -> u32 {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    a + b + c + d\n}",
+        ].join("\n"),
+      },
+    ],
+    limits,
+  );
+  assert.deepEqual(
+    fnReport.violations.map((entry) => [entry.file, entry.rule]),
+    [["src/fn.ts", "function-length-limit"]],
+  );
+  assert.deepEqual(
+    fnReport.warnings.map((entry) => [entry.file, entry.rule]),
+    [
+      ["src/fn.ts", "function-length-warning"],
+      ["src/lib.rs", "function-length-warning"],
+    ],
+  );
+});
+
+test("ratchet mode skips soft warnings on exempt and baselined entries and preserves anonymous depth", () => {
+  const root = mkdtempSync(join(tmpdir(), "repo-kit-soft-ratchet-"));
+  try {
+    const fileBaseline = "tools/file-baseline.json";
+    const fnBaseline = "tools/fn-baseline.json";
+    const seed = [
+      { path: "src/warned.ts", content: "export const a = 1;\n".repeat(7) },
+      { path: "src/exempt.ts", content: "export const a = 1;\n".repeat(7) },
+      { path: "src/base.ts", content: "export const a = 1;\n".repeat(7) },
+    ];
+    evaluateFileLineLimits(
+      seed,
+      { mode: "ratchet", maxFileLines: 8, fileSizeBaselinePath: fileBaseline },
+      { repoRoot: root, initBaseline: true },
+    );
+    writeFileSync(
+      join(root, fileBaseline),
+      JSON.stringify({
+        baseline: { "src/base.ts": 10 },
+        exempt: { "src/exempt.ts": { lines: 12, reason: "data-table" } },
+      }),
+    );
+    const fileReport = evaluateFileLineLimits(
+      seed,
+      {
+        mode: "ratchet",
+        warnFileLines: 5,
+        maxFileLines: 8,
+        fileSizeBaselinePath: fileBaseline,
+      },
+      { repoRoot: root },
+    );
+    assert.deepEqual(
+      fileReport.warnings.map((entry) => entry.file),
+      ["src/warned.ts"],
+    );
+    assert.ok(fileReport.violations.some((entry) => entry.rule === "stale-baseline"));
+
+    const fnBody = "  const x = 1;\n".repeat(5);
+    const longBody = "  const x = 1;\n".repeat(9);
+    const fnFiles = [
+      {
+        path: "src/suite.test.ts",
+        content: [
+          'describe("outer", () => {',
+          `  it("warned", () => {\n${fnBody}  });`,
+          `  it("blocked", () => {\n${longBody}  });`,
+          "});",
+        ].join("\n"),
+      },
+    ];
+    evaluateFunctionLineLimits(
+      [],
+      {
+        mode: "ratchet",
+        maxFunctionLines: 8,
+        functionLengthBaselinePath: fnBaseline,
+      },
+      { repoRoot: root, initBaseline: true },
+    );
+    const fnReport = evaluateFunctionLineLimits(
+      fnFiles,
+      {
+        mode: "ratchet",
+        warnFunctionLines: 5,
+        maxFunctionLines: 8,
+        functionLengthBaselinePath: fnBaseline,
+        includeTestsInFileSize: true,
+      },
+      { repoRoot: root },
+    );
+    assert.deepEqual(
+      fnReport.warnings.map((entry) => [entry.file, entry.rule]),
+      [["src/suite.test.ts", "function-length-warning"]],
+    );
+    assert.deepEqual(
+      fnReport.violations.map((entry) => [entry.file, entry.rule]),
+      [["src/suite.test.ts", "anonymous-function-length"]],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

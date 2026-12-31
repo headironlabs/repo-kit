@@ -4,9 +4,12 @@ export {
   checkClippyThreshold,
   checkFileLineLimits,
   checkFunctionLineLimits,
+  evaluateFileLineLimits,
+  evaluateFunctionLineLimits,
   isGeneratedFilePath,
   isTestFilePath,
   type LimitCheckOptions,
+  type LimitCheckResult,
 } from "./limits.ts";
 export {
   DEFAULT_BANNED_IDENTIFIER_TOKENS,
@@ -36,9 +39,12 @@ export {
 export {
   collectTrackedRepositoryFiles,
   evaluateCoreGuardrails,
+  evaluateCoreGuardrailsReport,
   runCoreGuardrails,
+  runCoreGuardrailsReport,
   type CoreGuardrailOptions,
   type CoreGuardrailRunOptions,
+  type GuardrailsRunResult,
   type TrackedRepositoryFiles,
 } from "./runner.ts";
 export {
