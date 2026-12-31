@@ -66,7 +66,14 @@ const CODEX_CLEAN_SECURITY_REVIEW_BODY_PATTERN =
 
 function isAllowedCodexDetailsContent(detailsBody: string | undefined): boolean {
   if (detailsBody === undefined) return true;
-  if (/<\/?details\b|<!--|-->/i.test(detailsBody)) return false;
+  if (
+    detailsBody.includes("<!--") ||
+    detailsBody.includes("-->") ||
+    detailsBody.includes("--!>") ||
+    /<\/?details\b/i.test(detailsBody)
+  ) {
+    return false;
+  }
   const normalized = detailsBody
     .replace(/<br\s*\/?>/gi, " ")
     .replace(/\s+/g, " ")

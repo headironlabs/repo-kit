@@ -380,21 +380,39 @@ export function hasValidSameHeadCodeDispositions(input: SameHeadCodeDispositionI
   if (baseChangeMs !== null && !Number.isFinite(baseChangeMs)) return false;
 
   const knownCommitOids = new Set<string>();
+  const oldCommitReviewIds = new Set<string>();
   const codexHeadReviews: CodexHeadReviewEvidence[] = [];
   for (const review of input.headReviews) {
     if (!isVerifiedCodexBotActor(review.author)) continue;
     if (typeof review.commitOid === "string" && review.commitOid.length > 0) {
       knownCommitOids.add(review.commitOid);
+      if (/^[a-f0-9]{40}$/.test(review.commitOid) && review.commitOid !== input.headSha) {
+        oldCommitReviewIds.add(review.id);
+        continue;
+      }
     }
     if (review.commitOid !== input.headSha) continue;
     codexHeadReviews.push(review);
   }
 
+  const headReviewIds = new Set(codexHeadReviews.map((review) => review.id));
   for (const review of codexHeadReviews) {
     if (CODEX_SECURITY_FINDING_MARKER_PATTERN.test(review.body)) return false;
   }
   for (const thread of input.headThreads) {
-    if (thread.comments.some((c) => CODEX_SECURITY_FINDING_MARKER_PATTERN.test(c.body))) {
+    const rootInfo = findRootComment(thread.comments);
+    const isVerifiedOldCommitThread =
+      rootInfo !== null &&
+      isVerifiedCodexBotActor(rootInfo.root.author) &&
+      rootInfo.root.pullRequestReviewId !== null &&
+      oldCommitReviewIds.has(rootInfo.root.pullRequestReviewId) &&
+      !thread.comments.some(
+        (c) => c.pullRequestReviewId !== null && headReviewIds.has(c.pullRequestReviewId),
+      );
+    if (
+      !isVerifiedOldCommitThread &&
+      thread.comments.some((c) => CODEX_SECURITY_FINDING_MARKER_PATTERN.test(c.body))
+    ) {
       return false;
     }
   }

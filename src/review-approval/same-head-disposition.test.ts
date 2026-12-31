@@ -211,6 +211,19 @@ describe("same-head Codex code review disposition acceptance", () => {
       "Codex Security Review: No security issues were found in this pull request.",
       `**Reviewed commit:** \`${SHORT_HEAD}\``,
     ].join("\n");
+    const oldSha = "b".repeat(40);
+    const oldSecReview = makeHeadReview({ id: "PRR_old_sec", commitOid: oldSha });
+    const oldSecThread = makeThread({
+      id: "PRRT_old_sec",
+      comments: [
+        makeComment({
+          id: "PRRC_old_sec",
+          pullRequestReviewId: "PRR_old_sec",
+          body: "<!-- codex-security-review-finding:v1 -->\nHistorical finding",
+        }),
+        makeReply({ id: "PRRC_old_reply" }),
+      ],
+    });
     const deferred = evaluateAcceptedProviders(
       { accepted: ["codex"], enforceSecurityReviewWhenPresent: true },
       {
@@ -221,10 +234,12 @@ describe("same-head Codex code review disposition acceptance", () => {
           commentBody: makeSummaryBody(),
           operatorActorIds: [OPERATOR_ID],
           headReviews: [
+            oldSecReview,
             makeHeadReview(),
             makeHeadReview({ id: "PRR_sec", body: cleanSecurityBody, commentsTotalCount: 0 }),
           ],
           headThreads: [
+            oldSecThread,
             makeThread({}, { body: "Deferred to the follow-up boundary cleanup slice." }),
           ],
         },
@@ -349,6 +364,13 @@ describe("same-head Codex code review integrity rejections", () => {
         headThreads: [makeThread({ comments: [makeComment({ isMinimized: true }), makeReply()] })],
       },
       { headReviews: [makeHeadReview({ body: smuggledDetails })] },
+      {
+        headReviews: [
+          makeHeadReview({
+            body: `${makeSuggestionsBody({ withDetails: false })}\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<!-- hidden --!>\n</details>`,
+          }),
+        ],
+      },
       {
         headReviews: [
           makeHeadReview({ body: makeSuggestionsBody({ commit: HEAD_SHA.slice(0, 6) }) }),
