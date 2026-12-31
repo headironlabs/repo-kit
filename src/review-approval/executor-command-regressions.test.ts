@@ -57,6 +57,16 @@ describe("executor-command-scan regressions", () => {
             workingDirectory: root,
             command: "node scripts/check.js </dev/null",
           },
+          {
+            label: "fd-redir-bash",
+            workingDirectory: root,
+            command: "bash 0</dev/null scripts/check.sh",
+          },
+          {
+            label: "fd-redir-node",
+            workingDirectory: root,
+            command: "node 0</dev/null scripts/check.js",
+          },
           { label: "npm-ext", workingDirectory: root, command: "npm run check.js" },
           { label: "pnpm-ext", workingDirectory: root, command: "pnpm check.js" },
           { label: "bash-arg", workingDirectory: root, command: "bash scripts/check.sh run smoke" },
@@ -82,6 +92,7 @@ describe("executor-command-scan regressions", () => {
         config,
         [
           { label: "stdin-dash", workingDirectory: root, command: "bash -" },
+          { label: "stdin-fd-bash", workingDirectory: root, command: "bash 0</dev/null" },
           { label: "stdin-pipe-node", workingDirectory: root, command: "printf hi | node" },
           {
             label: "explicit-local",
@@ -96,7 +107,7 @@ describe("executor-command-scan regressions", () => {
         ],
         badProblems,
       );
-      assert.equal(badProblems.length, 4, badProblems.join("\n"));
+      assert.equal(badProblems.length, 5, badProblems.join("\n"));
     });
   });
 

@@ -126,17 +126,18 @@ export function splitCommandSegments(
   let hasStdinInput = false;
 
   const flushWord = (): void => {
-    if (hasWord) {
-      words.push(current);
-      current = "";
-      hasWord = false;
-    }
+    if (!hasWord) return;
+    words.push(current);
+    current = "";
+    hasWord = false;
+  };
+  const dropDescriptorOrFlushWord = (): void => {
+    if (hasWord && /^[0-9]+$/.test(current)) [current, hasWord] = ["", false];
+    else flushWord();
   };
   const flushSegment = (nextPipedIn: boolean): void => {
     flushWord();
-    if (words.length > 0 || hasStdinInput) {
-      segments.push({ words, pipedIn, hasStdinInput });
-    }
+    if (words.length > 0 || hasStdinInput) segments.push({ words, pipedIn, hasStdinInput });
     words = [];
     pipedIn = nextPipedIn;
     hasStdinInput = false;
@@ -218,12 +219,7 @@ export function splitCommandSegments(
       continue;
     }
     if (character === ">") {
-      if (hasWord && /^[0-9]$/.test(current)) {
-        current = "";
-        hasWord = false;
-      } else {
-        flushWord();
-      }
+      dropDescriptorOrFlushWord();
       if (command[index + 1] === ">" || command[index + 1] === "&") index += 1;
       index = skipRedirectionTarget(command, index + 1, label, problems);
       continue;
@@ -244,7 +240,7 @@ export function splitCommandSegments(
     }
     if (character === "<") {
       hasStdinInput = true;
-      flushWord();
+      dropDescriptorOrFlushWord();
       index =
         command[index + 1] === "<"
           ? index + 1
