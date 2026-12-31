@@ -175,18 +175,20 @@ describe("executor-workflow-secrets sort-order independence", () => {
     const root = realpathSync(mkdtempSync(path.join(tmpdir(), "repo-kit-wf-order-")));
     try {
       mkdirSync(path.join(root, ".github/workflows"), { recursive: true });
+      mkdirSync(path.join(root, "tools"), { recursive: true });
+      writeFileSync(path.join(root, "tools/noop.ts"), "export const ok = true;\n", "utf8");
       writeFileSync(
         path.join(root, "package.json"),
         JSON.stringify({
           packageManager: "pnpm@12.25.1",
           engines: { node: ">=26 <27" },
-          scripts: { "check:preflight": "echo ok" },
+          scripts: { "check:preflight": "node tools/noop.ts" },
         }),
         "utf8",
       );
       writeFileSync(
         path.join(root, ".github/workflows/a-reusable.yml"),
-        "name: Reusable\non: workflow_call\njobs:\n  run:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+        "name: Reusable\non: workflow_call\njobs:\n  run:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node tools/noop.ts\n",
         "utf8",
       );
       writeFileSync(
@@ -197,7 +199,7 @@ describe("executor-workflow-secrets sort-order independence", () => {
       const okConfig: ExecutorFreezeConfig = {
         mode: "directory-lock",
         exactFiles: ["package.json"],
-        prefixes: [".github/"],
+        prefixes: [".github/", "tools/"],
         allowedBareImports: [],
         frozenPackageJsonScripts: ["check:preflight"],
       };
@@ -205,7 +207,7 @@ describe("executor-workflow-secrets sort-order independence", () => {
 
       writeFileSync(
         path.join(root, ".github/workflows/a-release.yml"),
-        "name: Release\non: workflow_dispatch\njobs:\n  pub:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+        "name: Release\non: workflow_dispatch\njobs:\n  pub:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node tools/noop.ts\n",
         "utf8",
       );
       writeFileSync(

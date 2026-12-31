@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import type { ExecutorFreezeConfig } from "../config.ts";
+import { readRegularFileBytesNoFollow } from "../fs-security.ts";
 import {
   getEffectiveForbiddenLifecycleScripts,
   getEffectiveFrozenPackageJsonFields,
@@ -19,6 +20,7 @@ import {
 } from "./executor-policy.ts";
 import {
   SOURCE_FILE_PATTERN,
+  STRICT_NODE_SHEBANG_PATTERN,
   isInsideCanonicalRoot,
   toPosixRelative,
   verifyCanonicalFrozenFile,
@@ -64,6 +66,7 @@ const BUILD_OUTPUT_DIRECTORIES = new Set(["dist", "build"]);
 const UNSAFE_TARGET_PATTERN = /[\x00-\x1f\x7f\\?#%]/;
 const UNSAFE_BINARY_NAME_PATTERN = /[\x00-\x1f\x7f\\/]/;
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
+const MAX_BINARY_SOURCE_BYTES = 2 * 1024 * 1024;
 const ENV_VALUE_OPTIONS = new Set(["-u", "--unset", "-C", "--chdir"]);
 const ASSIGNMENT_PREFIX_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const OPEN_NO_FOLLOW_FLAGS =
@@ -186,6 +189,72 @@ function inspectBuildOutputPath(
     }
   }
   return null;
+}
+
+function hasStrictNodeShebang(filePath: string, label: string): boolean {
+  try {
+    const rawBuffer = readRegularFileBytesNoFollow(filePath, {
+      maxBytes: MAX_BINARY_SOURCE_BYTES,
+      disallowHardLinks: true,
+      label,
+    });
+    if (rawBuffer.includes(0)) return false;
+    const content = rawBuffer.toString("utf8");
+    const newlineIndex = content.search(/[\r\n]/);
+    const firstLine = newlineIndex === -1 ? content : content.slice(0, newlineIndex);
+    return STRICT_NODE_SHEBANG_PATTERN.test(firstLine);
+  } catch {
+    return false;
+  }
+}
+
+export function registerFrozenNodeEntrypoint(
+  canonicalRoot: string,
+  baseDirectory: string,
+  rawTarget: string,
+  label: string,
+  config: ExecutorFreezeConfig,
+  explicitEntrypoints: Set<string>,
+  problems: string[],
+): boolean {
+  const verified = verifyCanonicalFrozenFile(
+    canonicalRoot,
+    baseDirectory,
+    rawTarget,
+    label,
+    config,
+    problems,
+  );
+  if (!verified) return false;
+  const relativeTarget = toPosixRelative(canonicalRoot, verified);
+  if (SOURCE_FILE_PATTERN.test(verified)) {
+    explicitEntrypoints.add(relativeTarget);
+    return true;
+  }
+  if (verified.toLowerCase().endsWith(".json")) {
+    problems.push(`${label} must not reference a JSON file "${rawTarget}"`);
+    return false;
+  }
+  const entrypointPolicy = config.entrypointPolicy;
+  const isExplicitFrozenEntrypoint =
+    (config.entrypointSeeds ?? []).includes(relativeTarget) ||
+    (entrypointPolicy !== undefined &&
+      Object.hasOwn(entrypointPolicy, relativeTarget) &&
+      entrypointPolicy[relativeTarget]?.kind === "frozen-executor");
+  if (!isExplicitFrozenEntrypoint) {
+    problems.push(
+      `${label} must reference a JavaScript/TypeScript entrypoint or a configured frozen-executor entrypoint`,
+    );
+    return false;
+  }
+  if (!hasStrictNodeShebang(verified, label)) {
+    problems.push(
+      `${label} must start with a strict argument-free Node shebang for "${rawTarget}"`,
+    );
+    return false;
+  }
+  explicitEntrypoints.add(relativeTarget);
+  return true;
 }
 
 function validateBinaryTarget(context: ManifestContext, target: unknown, label: string): void {

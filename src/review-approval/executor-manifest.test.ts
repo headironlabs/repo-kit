@@ -12,7 +12,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { ExecutorFreezeConfig } from "../config.ts";
-import { checkManifestFile, readManifestScripts } from "./executor-manifest.ts";
+import {
+  checkManifestFile,
+  readManifestScripts,
+  registerFrozenNodeEntrypoint,
+} from "./executor-manifest.ts";
 import { isFrozenExecutorPath } from "./executor-policy.ts";
 
 function createConfig(overrides: Partial<ExecutorFreezeConfig> = {}): ExecutorFreezeConfig {
@@ -450,6 +454,88 @@ describe("manifest bin safety, casing, whitespace, and hardlink guards", () => {
       assert.ok(
         shapeProblems.some((item) => item.includes("bin field must be a string or object")),
       );
+    });
+  });
+
+  it("enforces strict shebang and frozen-executor rules in registerFrozenNodeEntrypoint", () => {
+    withTempRepository((root) => {
+      writeTextFile(root, "tools/entry.ts", "export const ok = true;\n");
+      writeTextFile(root, "tools/data.json", '{"ok":true}\n');
+      writeTextFile(root, "tools/unlisted", "#!/usr/bin/env node\nconsole.log(1);\n");
+      writeTextFile(root, "tools/param-shebang", "#!/usr/bin/env -S node\nconsole.log(2);\n");
+      writeTextFile(root, "tools/strict-bin", "#!/usr/bin/env node\nconsole.log(3);\n");
+      const config = createConfig({
+        entrypointPolicy: {
+          "tools/param-shebang": { kind: "frozen-executor" },
+          "tools/strict-bin": { kind: "frozen-executor" },
+        },
+      });
+      const entrypoints = new Set<string>();
+      const problems: string[] = [];
+      assert.equal(
+        registerFrozenNodeEntrypoint(
+          root,
+          root,
+          "tools/entry.ts",
+          "source",
+          config,
+          entrypoints,
+          problems,
+        ),
+        true,
+      );
+      assert.equal(
+        registerFrozenNodeEntrypoint(
+          root,
+          root,
+          "tools/data.json",
+          "json",
+          config,
+          entrypoints,
+          problems,
+        ),
+        false,
+      );
+      assert.equal(
+        registerFrozenNodeEntrypoint(
+          root,
+          root,
+          "tools/unlisted",
+          "unlisted",
+          config,
+          entrypoints,
+          problems,
+        ),
+        false,
+      );
+      assert.equal(
+        registerFrozenNodeEntrypoint(
+          root,
+          root,
+          "tools/param-shebang",
+          "param",
+          config,
+          entrypoints,
+          problems,
+        ),
+        false,
+      );
+      assert.equal(
+        registerFrozenNodeEntrypoint(
+          root,
+          root,
+          "tools/strict-bin",
+          "strict",
+          config,
+          entrypoints,
+          problems,
+        ),
+        true,
+      );
+      assert.deepEqual([...entrypoints].sort(), ["tools/entry.ts", "tools/strict-bin"]);
+      assert.ok(problems.some((item) => item.includes("must not reference a JSON file")));
+      assert.ok(problems.some((item) => item.includes("configured frozen-executor entrypoint")));
+      assert.ok(problems.some((item) => item.includes("strict argument-free Node shebang")));
     });
   });
 });
