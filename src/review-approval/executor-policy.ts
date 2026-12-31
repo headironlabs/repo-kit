@@ -66,6 +66,8 @@ const FORBIDDEN_SUBDIR_BASENAMES = new Set([
   "clippy.toml",
   "rustfmt.toml",
   "shellcheckrc",
+  ".npmrc",
+  ".shellcheckrc",
 ]);
 const FORBIDDEN_SUBDIR_PREFIXES = [
   "tsconfig.",
@@ -75,6 +77,13 @@ const FORBIDDEN_SUBDIR_PREFIXES = [
   "zizmor.",
   "lychee.",
   "pnpmfile.",
+  ".prettierrc",
+  ".markdownlint",
+  ".eslintrc",
+  ".pnpmfile",
+  ".gitleaks",
+  ".zizmor",
+  ".lychee",
 ] as const;
 const MAX_JSON_AST_DEPTH = 128;
 
@@ -99,6 +108,15 @@ export function isFrozenExecutorPath(filePath: string, config: ExecutorFreezeCon
     }
   }
   const segments = filePath.split("/");
+  const loweredBasename = segments[segments.length - 1]!.toLowerCase();
+  const isRootPackageJson = segments.length === 1 && loweredBasename === "package.json";
+  if (
+    !isRootPackageJson &&
+    (FORBIDDEN_SUBDIR_BASENAMES.has(loweredBasename) ||
+      FORBIDDEN_SUBDIR_PREFIXES.some((prefix) => loweredBasename.startsWith(prefix)))
+  ) {
+    return true;
+  }
   if (segments.length === 1) {
     if (config.protectedRootExact?.includes(filePath)) return true;
     if (config.protectedRootPrefixes?.some((prefix) => filePath.startsWith(prefix))) return true;
@@ -117,13 +135,6 @@ export function isFrozenExecutorPath(filePath: string, config: ExecutorFreezeCon
     segments.some(
       (segment) => segment.startsWith(".") || FORBIDDEN_SEGMENTS.has(segment.toLowerCase()),
     )
-  ) {
-    return true;
-  }
-  const loweredBasename = segments[segments.length - 1]!.toLowerCase();
-  if (
-    FORBIDDEN_SUBDIR_BASENAMES.has(loweredBasename) ||
-    FORBIDDEN_SUBDIR_PREFIXES.some((prefix) => loweredBasename.startsWith(prefix))
   ) {
     return true;
   }

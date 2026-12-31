@@ -13,6 +13,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import type { ExecutorFreezeConfig } from "../config.ts";
 import { checkManifestFile, readManifestScripts } from "./executor-manifest.ts";
+import { isFrozenExecutorPath } from "./executor-policy.ts";
 
 function createConfig(overrides: Partial<ExecutorFreezeConfig> = {}): ExecutorFreezeConfig {
   return {
@@ -164,19 +165,21 @@ describe("manifest workspace and root path guards", () => {
     });
   });
 
-  it("rejects non-frozen workspace manifests, unsafe paths, and symlinked manifests", () => {
+  it("treats nested workspace manifests as frozen in entrypoint-closure mode and rejects unsafe paths and symlinks", () => {
     withTempRepository((root) => {
       writeTextFile(root, "packages/unlocked/package.json", '{"scripts":{}}');
+      const closureConfig = createConfig({ mode: "entrypoint-closure" });
+      assert.equal(isFrozenExecutorPath("packages/unlocked/package.json", closureConfig), true);
       const unlockedProblems: string[] = [];
       checkManifestFile(
         root,
         "packages/unlocked/package.json",
-        createConfig({ mode: "entrypoint-closure" }),
+        closureConfig,
         false,
         new Set(),
         unlockedProblems,
       );
-      assert.ok(unlockedProblems.some((item) => item.includes("non-frozen file")));
+      assert.deepEqual(unlockedProblems, []);
 
       const traversalProblems: string[] = [];
       assert.equal(
