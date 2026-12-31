@@ -1,10 +1,10 @@
 import { lstatSync, readSync } from "node:fs";
 import path from "node:path";
+import type { ExecutorFreezeConfig } from "../config.ts";
 import { readRegularNoFollow } from "./executor-manifest.ts";
-import type { CommandValidationState } from "./executor-node-commands.ts";
 import { hasZeroMutableCodeDirectories } from "./executor-policy.ts";
 import { validateRedirection, validateRmCommand } from "./executor-shell-guards.ts";
-import { baseNameOf, splitFlag } from "./executor-shell-unwrap.ts";
+import { splitFlag } from "./executor-shell-unwrap.ts";
 import type { ShellOperator, ShellToken } from "./executor-shell.ts";
 import {
   isInsideCanonicalRoot,
@@ -13,7 +13,17 @@ import {
 } from "./executor-validator.ts";
 
 export { validateRedirection };
-export type { CommandValidationState };
+
+export interface CommandValidationState {
+  readonly canonicalRoot: string;
+  readonly config: ExecutorFreezeConfig;
+  readonly explicitEntrypoints: Set<string>;
+  readonly problems: string[];
+  readonly verifiedByKey: Map<string, string | null>;
+  readonly activeScripts: Set<string>;
+  readonly validatedScripts: Set<string>;
+  readonly visitedFiles: Set<string>;
+}
 
 export interface DirectoryScope {
   currentDirectory: string;
@@ -23,11 +33,6 @@ export interface DirectoryScope {
 }
 
 const CD_FLAG_PATTERN = /^-[LP]+$/;
-const SAFE_TRAILING_NPM_FLAGS = new Set(
-  "--silent,-s,--quiet,-q,--if-present,--color,--no-color".split(","),
-);
-const DIRECTORY_SELECTOR_FLAGS = new Set(["--dir", "-C", "--prefix"]);
-const RUN_SUBCOMMANDS = new Set(["run", "run-script", "rum", "urn"]);
 
 export const ALLOWED_EXTERNAL_SYSTEM_PATHS = new Set(
   "/usr/bin/env,/bin/env,/bin/sh,/usr/bin/sh,/bin/bash,/usr/bin/bash,/bin/dash,/usr/bin/dash,/bin/zsh,/usr/bin/zsh,/bin/ash,/bin/ksh,/usr/bin/time".split(
@@ -67,38 +72,6 @@ const SAFE_SET_NAMED_OPTION_FLAG_PATTERN = /^[-+][efuoxvCBHPT]*o$/;
 const LOWERCASE_OPTION_NAME_PATTERN = /^[a-z]+$/;
 
 export type LocalExecutableKind = "node" | "shell" | "unsupported-shebang" | "unsupported-file";
-
-export function hasForwardedArguments(tokens: readonly ShellToken[], isNode: boolean): boolean {
-  if (isNode) {
-    for (let index = 1; index < tokens.length; index += 1) {
-      const value = tokens[index]!.value;
-      if (value === "--") return true;
-      if (value === "--run") return index + 2 < tokens.length;
-      if (value.startsWith("--run=")) return index + 1 < tokens.length;
-    }
-    return false;
-  }
-  const isNpm = baseNameOf(tokens[0]!.value) === "npm";
-  let cursor = 1;
-  const skipFlags = (): void => {
-    while (cursor < tokens.length && tokens[cursor]!.value.startsWith("-")) {
-      const { name, inlineValue } = splitFlag(tokens[cursor]!.value);
-      const takesNext =
-        inlineValue === null &&
-        (DIRECTORY_SELECTOR_FLAGS.has(name) ||
-          (isNpm && (name === "--workspace" || name === "-w")));
-      cursor += takesNext ? 2 : 1;
-    }
-  };
-  skipFlags();
-  if (cursor < tokens.length && RUN_SUBCOMMANDS.has(tokens[cursor]!.value)) {
-    cursor += 1;
-    skipFlags();
-  }
-  if (cursor + 1 >= tokens.length) return false;
-  if (!isNpm) return true;
-  return tokens.slice(cursor + 1).some((token) => !SAFE_TRAILING_NPM_FLAGS.has(token.value));
-}
 
 export function classifyLocalExecutableLine(
   firstLine: string,

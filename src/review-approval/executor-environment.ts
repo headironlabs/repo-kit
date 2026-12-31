@@ -1,16 +1,3 @@
-import { realpathSync } from "node:fs";
-import path from "node:path";
-import { isInsideCanonicalRoot } from "./executor-resolver.ts";
-
-export interface ShellEnvironmentAssignment {
-  readonly name: string;
-  readonly value: string;
-  readonly hadDynamicExpansion: boolean;
-  readonly hasNonPathDynamicExpansion?: boolean;
-  readonly pathSafeValue?: string;
-  readonly isAppend?: boolean;
-}
-
 export const DANGEROUS_WORKFLOW_ENV_KEYS: ReadonlySet<string> = new Set([
   // Node / TLS
   "NODE_OPTIONS",
@@ -86,12 +73,6 @@ export const DANGEROUS_ENVIRONMENT_PREFIX_PATTERNS: readonly RegExp[] = [
   /^BASH_FUNC_/,
 ];
 
-const hasErrorCode = (error: unknown, code: string): boolean =>
-  error instanceof Error && "code" in error && error.code === code;
-const addProblem = (problems: string[], label: string, detail: string): void => {
-  problems.push(`${label} ${detail}`);
-};
-
 export function normalizeEnvironmentKey(key: string): string {
   return key.trim().toUpperCase().replaceAll("-", "_");
 }
@@ -103,94 +84,6 @@ export function isDangerousWorkflowEnvironmentKey(key: string): boolean {
     DANGEROUS_CONFIG_ENVIRONMENT_PATTERN.test(normalized) ||
     DANGEROUS_ENVIRONMENT_PREFIX_PATTERNS.some((pattern) => pattern.test(normalized))
   );
-}
-
-function checkResolvedPathSegment(
-  canonicalRoot: string,
-  segment: string,
-  label: string,
-  problems: string[],
-): boolean {
-  const resolvedSegment = path.resolve(segment);
-  if (isInsideCanonicalRoot(canonicalRoot, resolvedSegment)) {
-    addProblem(problems, label, `sets PATH inside repository root "${segment}"`);
-    return false;
-  }
-  let probe = resolvedSegment;
-  while (true) {
-    try {
-      const realProbe = realpathSync.native(probe);
-      const suffix = path.relative(probe, resolvedSegment);
-      const realCandidate = suffix ? path.resolve(realProbe, suffix) : realProbe;
-      if (isInsideCanonicalRoot(canonicalRoot, realCandidate)) {
-        addProblem(problems, label, `sets PATH resolving inside repository root "${segment}"`);
-        return false;
-      }
-      return true;
-    } catch (error: unknown) {
-      if (hasErrorCode(error, "ENOTDIR") || hasErrorCode(error, "ELOOP")) {
-        addProblem(problems, label, `sets PATH with invalid directory "${segment}"`);
-        return false;
-      }
-      if (!hasErrorCode(error, "ENOENT")) {
-        addProblem(problems, label, `sets PATH with unreadable directory "${segment}"`);
-        return false;
-      }
-      const parent = path.dirname(probe);
-      if (parent === probe) return true;
-      probe = parent;
-    }
-  }
-}
-
-export function validatePathAssignment(
-  assignment: ShellEnvironmentAssignment,
-  canonicalRoot: string,
-  label: string,
-  problems: string[],
-): void {
-  if (assignment.isAppend === true) {
-    return addProblem(problems, label, 'appends to PATH via "+="');
-  }
-  if (
-    assignment.hasNonPathDynamicExpansion === true ||
-    (assignment.hadDynamicExpansion && assignment.pathSafeValue === undefined)
-  ) {
-    return addProblem(problems, label, "sets PATH with unverified dynamic expansion");
-  }
-  const pathValue = assignment.pathSafeValue ?? assignment.value;
-  if (!pathValue) return addProblem(problems, label, "sets empty PATH");
-  for (const segment of pathValue.split(":")) {
-    if (segment === "$PATH") continue;
-    if (!segment) return addProblem(problems, label, "sets PATH with empty segment");
-    if (segment.includes("$")) {
-      return addProblem(problems, label, `sets PATH with concatenated expansion "${segment}"`);
-    }
-    if (segment.includes("\0")) return addProblem(problems, label, "sets PATH with NUL byte");
-    if (!segment.startsWith("/")) {
-      return addProblem(problems, label, `sets PATH with relative segment "${segment}"`);
-    }
-    const parts = segment.split("/");
-    if (parts.includes(".") || parts.includes("..")) {
-      return addProblem(problems, label, `sets PATH with non-canonical segment "${segment}"`);
-    }
-    if (!checkResolvedPathSegment(canonicalRoot, segment, label, problems)) return;
-  }
-}
-
-export function validateEnvironmentAssignments(
-  assignments: readonly ShellEnvironmentAssignment[],
-  canonicalRoot: string,
-  label: string,
-  problems: string[],
-): void {
-  for (const assignment of assignments) {
-    if (normalizeEnvironmentKey(assignment.name) === "PATH") {
-      validatePathAssignment(assignment, canonicalRoot, label, problems);
-    } else if (isDangerousWorkflowEnvironmentKey(assignment.name)) {
-      addProblem(problems, label, `sets dangerous environment variable "${assignment.name}"`);
-    }
-  }
 }
 
 const ALLOWED_CONTAINER_VALUE_FLAGS = new Set([

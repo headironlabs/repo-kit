@@ -61,12 +61,11 @@ function runCommand(
 }
 
 describe("environment delegation and dynamic command guards", () => {
-  it("re-exports canonical environment checks and allows bare $PATH", () => {
+  it("re-exports canonical environment checks and rejects dangerous shell assignments", () => {
     withTempRepository((root) => {
       assert.equal(DANGEROUS_WORKFLOW_ENV_KEYS.has("NODE_TLS_REJECT_UNAUTHORIZED"), true);
       assert.equal(isDangerousWorkflowEnvironmentKey("GIT_CONFIG_KEY_0"), true);
-      assert.deepEqual(runCommand(root, 'export PATH="/opt/cargo/bin:$PATH"').problems, []);
-      assert.deepEqual(runCommand(root, 'export PATH="/opt/cargo/bin:${PATH}"').problems, []);
+      assert.ok(runCommand(root, 'export PATH="/opt/cargo/bin:$PATH"').problems.length > 0);
       assert.ok(runCommand(root, 'export PATH="$PWD/evil:$PATH"').problems.length > 0);
       assert.ok(
         runCommand(root, 'export NODE_OPTIONS="--import=./tools/run.ts"').problems.length > 0,
@@ -293,8 +292,8 @@ describe("source, bash script recursion, hardlinks, and local executables", () =
   });
 });
 
-describe("package-manager interception and trusted pnpm wrapper guards", () => {
-  it("validates pnpm.sh, pnpm exec, dynamic directory overrides, hooks, and cycles", () => {
+describe("canonical Node script delegation and trusted pnpm wrapper guards", () => {
+  it("validates node --run hooks, cycles, forwarded arguments, and rejects package managers", () => {
     withTempRepository((root) => {
       writeTextFile(root, "tools/pnpm.sh", "#!/bin/sh\necho ok\n");
       writeTextFile(root, "tools/check.ts", "export const ok = true;\n");
@@ -306,69 +305,69 @@ describe("package-manager interception and trusted pnpm wrapper guards", () => {
           engines: { node: ">=26 <27" },
           scripts: {
             "check:tools": "node tools/check.ts",
-            "check:all": "node --run check:tools && pnpm run check:tools",
-            "check:loop": "pnpm run check:chain",
+            "check:all": "node --run check:tools && node --run=check:tools",
+            "check:loop": "node --run check:chain",
             "check:chain": "node --run check:loop",
             "check:hooked": "echo ok",
             "precheck:hooked": "echo bad",
           },
         }),
       );
-      writeTextFile(
-        root,
-        "packages/sample/package.json",
-        JSON.stringify({
-          scripts: { "check:tools": "node ../../tools/check.ts" },
-        }),
-      );
 
+      const frozenManifestConfig = createConfig({
+        exactFiles: ["package.json", "pnpm-lock.yaml"],
+      });
       assert.deepEqual(
         runCommand(
           root,
           "bash tools/pnpm.sh install --frozen-lockfile --ignore-scripts --ignore-pnpmfile",
+          frozenManifestConfig,
         ).problems,
         [],
       );
-      assert.deepEqual(runCommand(root, "pnpm exec node tools/check.ts").problems, []);
-      assert.deepEqual(runCommand(root, "pnpm run check:all").problems, []);
-      assert.deepEqual(runCommand(root, "pnpm --dir packages/sample run check:tools").problems, []);
+      assert.deepEqual(runCommand(root, "node --run check:all", frozenManifestConfig).problems, []);
 
       assert.ok(
-        runCommand(root, 'pnpm --dir "packages/sample$X" run check:tools').problems.some((item) =>
-          item.includes("dynamic package-manager directory override"),
+        runCommand(root, "node --run check:all").problems.some((item) =>
+          item.includes('without "package.json" in exactFiles'),
         ),
       );
       assert.ok(
-        runCommand(root, "pnpm run check:loop").problems.some((item) =>
+        runCommand(root, "node --run check:loop", frozenManifestConfig).problems.some((item) =>
           item.includes("cyclic script delegation"),
         ),
       );
       assert.ok(
-        runCommand(root, "pnpm run check:hooked").problems.some((item) =>
+        runCommand(root, "node --run check:hooked", frozenManifestConfig).problems.some((item) =>
           item.includes("precheck:hooked"),
         ),
       );
-      assert.ok(runCommand(root, "npx some-tool").problems.length > 0);
-      assert.ok(runCommand(root, "pnpm --filter sample run check:tools").problems.length > 0);
-      assert.ok(runCommand(root, "npm -w sample run check:tools").problems.length > 0);
-      for (const forwarded of [
-        "pnpm run check:tools -- src/evil.test.ts",
-        "pnpm check:tools src/evil.test.ts",
-        "npm run check:tools -- src/evil.test.ts",
-        "npm run check:tools src/evil.test.ts",
+      for (const blocked of [
+        "npx some-tool",
+        "pnpm exec node tools/check.ts",
+        "pnpm --filter sample run check:tools",
+        "npm -w sample run check:tools",
+      ]) {
+        assert.ok(
+          runCommand(root, blocked, frozenManifestConfig).problems.some((item) =>
+            item.includes("non-allowlisted command"),
+          ),
+          `expected non-allowlisted failure for: ${blocked}`,
+        );
+      }
+      for (const unsupportedNode of [
         "node --run check:tools -- src/evil.test.ts",
         "node --run check:tools src/evil.test.ts",
         "node --run=check:tools extra",
+        "node --run=check:tools --extra",
       ]) {
         assert.ok(
-          runCommand(root, forwarded).problems.some((item) =>
-            item.includes("forwards extra arguments"),
+          runCommand(root, unsupportedNode, frozenManifestConfig).problems.some((item) =>
+            item.includes("unsupported Node invocation"),
           ),
-          `expected forwarded-args failure for: ${forwarded}`,
+          `expected unsupported Node failure for: ${unsupportedNode}`,
         );
       }
-      assert.ok(runCommand(root, "node --run=check:tools --extra").problems.length > 0);
-      assert.deepEqual(runCommand(root, "npm run check:tools --silent").problems, []);
     });
   });
 
