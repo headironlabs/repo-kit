@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -114,6 +114,56 @@ describe("entrypoint-closure security hardening", () => {
       );
       assert.match(closureProblems.join("\n"), /outside frozen directory/);
       assert.match(closureProblems.join("\n"), /outside full directory-lock/);
+    });
+  });
+});
+
+describe("bare command edge regressions", () => {
+  it("resolves directory tsc projects, allows config-free tsc, and reads bounded headers", () => {
+    withTempWorkspace((root) => {
+      makeManifest(root);
+      writeFile(root, "repo-kit.config.ts", "export default {};\n");
+      writeFile(root, "scripts/tsconfig.json", "{}\n");
+      writeFile(root, "scripts/check.ts", "export const ok = true;\n");
+      writeFile(root, "scripts/long-shell", `#!/bin/sh\n# ${"x".repeat(600)}\necho ok\n`);
+      symlinkSync(path.join(root, "scripts"), path.join(root, "scripts-link"));
+      const directoryLockConfig: ExecutorFreezeConfig = {
+        mode: "directory-lock",
+        exactFiles: ["package.json", "repo-kit.config.ts"],
+        prefixes: ["scripts/"],
+        allowedBareImports: [],
+        frozenPackageJsonScripts: [],
+      };
+      const allowedProblems: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        directoryLockConfig,
+        [
+          { label: "tsc-project-dir", workingDirectory: root, command: "tsc -p scripts" },
+          { label: "tsc-version", workingDirectory: root, command: "tsc --version" },
+          {
+            label: "tsc-explicit-file",
+            workingDirectory: root,
+            command: "tsc --noEmit scripts/check.ts",
+          },
+          { label: "long-shell", workingDirectory: root, command: "./scripts/long-shell" },
+        ],
+        allowedProblems,
+      );
+      assert.deepEqual(allowedProblems, []);
+
+      const rejectedProblems: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        directoryLockConfig,
+        [
+          { label: "tsc-symlink-dir", workingDirectory: root, command: "tsc -p scripts-link" },
+          { label: "tsc-no-config", workingDirectory: root, command: "tsc --noEmit" },
+        ],
+        rejectedProblems,
+      );
+      assert.match(rejectedProblems.join("\n"), /symlink or unreadable path/);
+      assert.match(rejectedProblems.join("\n"), /tsconfig\.json/);
     });
   });
 });

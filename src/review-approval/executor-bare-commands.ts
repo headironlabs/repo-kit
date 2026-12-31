@@ -1,12 +1,12 @@
 import { lstatSync } from "node:fs";
 import path from "node:path";
 import type { ExecutorFreezeConfig } from "../config.ts";
-import { readRegularFileBytesNoFollow } from "../fs-security.ts";
 import type { CommandEntrypointContext } from "./executor-command-words.ts";
 import { isInsideCanonicalRoot } from "./executor-resolver.ts";
 import {
   SOURCE_FILE_PATTERN,
   hasNodeShebang,
+  readFirstHeaderLine,
   verifyCanonicalFrozenFile,
 } from "./executor-validator.ts";
 
@@ -32,6 +32,41 @@ const DYNAMIC_PRETTIER_CONFIGS = [
   "prettier.config.mts",
 ] as const;
 const DYNAMIC_MARKDOWNLINT_CONFIGS = [".markdownlint-cli2.cjs", ".markdownlint-cli2.mjs"] as const;
+const TSC_INFO_FLAGS = new Set(["-v", "--version", "-h", "--help"]);
+const TSC_NO_VALUE_FLAGS = new Set([
+  "--noEmit",
+  "--strict",
+  "--skipLibCheck",
+  "--isolatedModules",
+  "--verbatimModuleSyntax",
+  "--allowImportingTsExtensions",
+  "--rewriteRelativeImportExtensions",
+  "--erasableSyntaxOnly",
+  "--noUncheckedIndexedAccess",
+  "--exactOptionalPropertyTypes",
+  "--noImplicitOverride",
+  "--noUnusedLocals",
+  "--noUnusedParameters",
+  "--noFallthroughCasesInSwitch",
+  "--declaration",
+  "-d",
+  "--emitDeclarationOnly",
+  "--sourceMap",
+  "--inlineSourceMap",
+  "--esModuleInterop",
+  "--allowSyntheticDefaultImports",
+  "--forceConsistentCasingInFileNames",
+  "--resolveJsonModule",
+  "--checkJs",
+  "--allowJs",
+  "--noEmitOnError",
+  "--listFiles",
+  "--listEmittedFiles",
+  "--composite",
+  "--incremental",
+  "--stripInternal",
+  "--removeComments",
+]);
 const POSIX_SHELL_SHEBANG_PATTERN = /^#!\s*\/(?:usr\/)?bin\/(?:env\s+)?(?:ba|z|da)?sh(?:\s|$)/;
 
 function hasPathEntry(candidatePath: string, canonicalRoot: string): boolean | "error" {
@@ -171,50 +206,107 @@ function validateTypeScriptCompiler(
   workingDirectory: string,
   context: CommandEntrypointContext,
 ): void {
+  if (args.length === 1 && TSC_INFO_FLAGS.has(args[0]!)) return;
   let projectPath: string | null = null;
+  let hasExplicitSourceFile = false;
+  let parsingFlags = true;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
     if (arg.includes("$") || arg.startsWith("@")) {
       context.problems.push(`${label} uses disallowed tsc argument "${arg}"`);
       return;
     }
-    if (
-      arg === "-b" ||
-      arg === "--build" ||
-      arg.startsWith("--build=") ||
-      arg === "--init" ||
-      arg.startsWith("--init=")
-    ) {
-      context.problems.push(`${label} uses disallowed tsc flag "${arg}"`);
-      return;
+    if (parsingFlags && arg === "--") {
+      parsingFlags = false;
+      continue;
     }
-    if (arg === "-p" || arg === "--project") {
-      const operand = args[index + 1];
-      if (!operand || projectPath !== null) {
-        context.problems.push(`${label} uses invalid tsc project flag "${arg}"`);
+    if (parsingFlags) {
+      if (
+        arg === "-b" ||
+        arg === "--build" ||
+        arg.startsWith("--build=") ||
+        arg === "--init" ||
+        arg.startsWith("--init=")
+      ) {
+        context.problems.push(`${label} uses disallowed tsc flag "${arg}"`);
         return;
       }
-      projectPath = operand;
-      index += 1;
-    } else if (arg.startsWith("--project=")) {
-      const operand = arg.slice("--project=".length);
-      if (!operand || projectPath !== null) {
-        context.problems.push(`${label} uses invalid tsc project flag "${arg}"`);
-        return;
+      if (arg === "-p" || arg === "--project") {
+        const operand = args[index + 1];
+        if (!operand || projectPath !== null) {
+          context.problems.push(`${label} uses invalid tsc project flag "${arg}"`);
+          return;
+        }
+        projectPath = operand;
+        index += 1;
+        continue;
       }
-      projectPath = operand;
-    } else if (arg.startsWith("-p") && arg.length > 2) {
-      if (projectPath !== null) {
-        context.problems.push(`${label} uses duplicate tsc project flag "${arg}"`);
-        return;
+      if (arg.startsWith("--project=")) {
+        const operand = arg.slice("--project=".length);
+        if (!operand || projectPath !== null) {
+          context.problems.push(`${label} uses invalid tsc project flag "${arg}"`);
+          return;
+        }
+        projectPath = operand;
+        continue;
       }
-      projectPath = arg.slice(2);
+      if (arg.startsWith("-p") && arg.length > 2) {
+        if (projectPath !== null) {
+          context.problems.push(`${label} uses duplicate tsc project flag "${arg}"`);
+          return;
+        }
+        projectPath = arg.slice(2);
+        continue;
+      }
+    }
+    if (!parsingFlags || !arg.startsWith("-")) {
+      const previousArg = index > 0 ? args[index - 1] : undefined;
+      if (
+        SOURCE_FILE_PATTERN.test(arg) &&
+        (!parsingFlags ||
+          previousArg === undefined ||
+          !previousArg.startsWith("-") ||
+          TSC_NO_VALUE_FLAGS.has(previousArg))
+      ) {
+        hasExplicitSourceFile = true;
+      }
     }
   }
-  const resolvedConfig = path.resolve(workingDirectory, projectPath ?? "tsconfig.json");
+  if (projectPath === null && hasExplicitSourceFile) return;
+  let resolvedConfig = path.resolve(workingDirectory, projectPath ?? "tsconfig.json");
   if (!isInsideCanonicalRoot(context.canonicalRoot, resolvedConfig)) {
     context.problems.push(`${label} tsc project escapes repository root`);
     return;
+  }
+  if (projectPath !== null) {
+    if (
+      resolvedConfig !== context.canonicalRoot &&
+      hasSymlinkAlongPath(context.canonicalRoot, resolvedConfig) !== false
+    ) {
+      context.problems.push(
+        `${label} tsc project traverses symlink or unreadable path: "${projectPath}"`,
+      );
+      return;
+    }
+    try {
+      const projectMetadata = lstatSync(resolvedConfig);
+      if (projectMetadata.isDirectory()) {
+        resolvedConfig = path.join(resolvedConfig, "tsconfig.json");
+        if (!isInsideCanonicalRoot(context.canonicalRoot, resolvedConfig)) {
+          context.problems.push(`${label} tsc project escapes repository root`);
+          return;
+        }
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        context.problems.push(
+          `${label} tsc project "${projectPath}" cannot be inspected: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+        return;
+      }
+    }
   }
   const relativeConfig = path
     .relative(context.canonicalRoot, resolvedConfig)
@@ -299,13 +391,8 @@ function hasAllowedExecutableFile(
   if (!isInsideCanonicalRoot(canonicalRoot, resolved)) return false;
   if (SOURCE_FILE_PATTERN.test(resolved) || /\.sh$/i.test(resolved)) return true;
   if (hasNodeShebang(resolved)) return true;
-  try {
-    const bytes = readRegularFileBytesNoFollow(resolved, { maxBytes: 256 });
-    const firstLine = bytes.toString("utf8").split(/[\r\n]/, 1)[0] ?? "";
-    return !firstLine.includes("\0") && POSIX_SHELL_SHEBANG_PATTERN.test(firstLine);
-  } catch {
-    return false;
-  }
+  const firstLine = readFirstHeaderLine(resolved);
+  return firstLine !== "" && POSIX_SHELL_SHEBANG_PATTERN.test(firstLine);
 }
 
 export function validateBareCommand(

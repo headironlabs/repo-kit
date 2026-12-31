@@ -78,7 +78,7 @@ function readFileHeader(filePath: string): string {
   }
 }
 
-function readFirstHeaderLine(filePath: string): string {
+export function readFirstHeaderLine(filePath: string): string {
   const header = readFileHeader(filePath);
   if (!header) return "";
   const newlineIndex = header.search(/[\r\n]/);
