@@ -296,6 +296,8 @@ describe("deriveExecutorFreezePaths", () => {
       writeTextFile(root, "tools/helper/index.cjs", "module.exports = 1;\n");
       writeTextFile(root, "tools/esm-entry.ts", 'import "./foo.js";\n');
       writeTextFile(root, "tools/foo.ts", "export const foo = 1;\n");
+      writeTextFile(root, "tools/existing-js-entry.ts", 'import "./existing.js";\n');
+      writeTextFile(root, "tools/existing.js", "export const existing = 1;\n");
       writeTextFile(root, "tools/exact-entry.ts", 'import "./foo.ts";\nimport "./meta.json";\n');
       writeTextFile(root, "tools/meta.json", "{}\n");
 
@@ -307,6 +309,8 @@ describe("deriveExecutorFreezePaths", () => {
           "tools/helper/index.cjs",
           "tools/esm-entry.ts",
           "tools/foo.ts",
+          "tools/existing-js-entry.ts",
+          "tools/existing.js",
           "tools/exact-entry.ts",
           "tools/meta.json",
         ],
@@ -344,6 +348,23 @@ describe("deriveExecutorFreezePaths", () => {
         ),
       );
 
+      const exactExistingJsProblems: string[] = [];
+      checkTransitiveClosure(
+        root,
+        exactOnlyConfig,
+        [path.join(root, "tools/existing-js-entry.ts")],
+        exactExistingJsProblems,
+      );
+      assert.ok(
+        exactExistingJsProblems.some((item) =>
+          item.includes('unfrozen local resolution candidate "tools/existing.ts"'),
+        ),
+      );
+      assert.throws(
+        () => deriveExecutorFreezePaths(root, ["tools/existing-js-entry.ts"]),
+        /non-exact/,
+      );
+
       const exactExplicitProblems: string[] = [];
       checkTransitiveClosure(
         root,
@@ -357,7 +378,11 @@ describe("deriveExecutorFreezePaths", () => {
       checkTransitiveClosure(
         root,
         prefixConfig,
-        [path.join(root, "tools/entry.cjs"), path.join(root, "tools/esm-entry.ts")],
+        [
+          path.join(root, "tools/entry.cjs"),
+          path.join(root, "tools/esm-entry.ts"),
+          path.join(root, "tools/existing-js-entry.ts"),
+        ],
         prefixProblems,
       );
       assert.deepEqual(prefixProblems, []);

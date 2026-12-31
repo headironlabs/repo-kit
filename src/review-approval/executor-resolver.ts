@@ -232,13 +232,16 @@ function addFileVariants(
   candidates: Set<string>,
   basePath: string,
   fromDeclarationFile = false,
-  declarationShadowCandidates?: Set<string>,
+  substitutionShadowCandidates?: Set<string>,
 ): void {
   const match = /\.(?:js|jsx|mjs|cjs)$/i.exec(basePath);
   if (match) {
     const stem = basePath.slice(0, -match[0].length);
-    for (const replacement of JS_TO_TS_MAP[match[0].toLowerCase()] ?? [])
-      candidates.add(`${stem}${replacement}`);
+    for (const replacement of JS_TO_TS_MAP[match[0].toLowerCase()] ?? []) {
+      const shadowPath = `${stem}${replacement}`;
+      candidates.add(shadowPath);
+      substitutionShadowCandidates?.add(shadowPath);
+    }
   }
   if (fromDeclarationFile && !DECLARATION_FILE_PATTERN.test(basePath)) {
     const declarationMatch = /\.(?:ts|tsx|mts|cts)$/i.exec(basePath);
@@ -247,7 +250,7 @@ function addFileVariants(
       for (const replacement of TS_TO_DECLARATION_MAP[declarationMatch[0].toLowerCase()] ?? []) {
         const shadowPath = `${stem}${replacement}`;
         candidates.add(shadowPath);
-        declarationShadowCandidates?.add(shadowPath);
+        substitutionShadowCandidates?.add(shadowPath);
       }
     }
   }
@@ -346,12 +349,12 @@ export function resolveAllLocalCandidates(
   readonly existing: string[];
   readonly absent: string[];
   readonly exactMatch: boolean;
-  readonly absentDeclarationShadows: string[];
+  readonly absentSubstitutionShadows: string[];
   readonly unresolvedPackageMain: boolean;
 } {
   const basePath = path.resolve(path.dirname(fromFile), specifier);
   const candidates = new Set<string>();
-  const declarationShadowCandidates = new Set<string>();
+  const substitutionShadowCandidates = new Set<string>();
   if (isDirectoryOnlySpecifier(specifier)) {
     try {
       if (lstatSync(basePath).isSymbolicLink()) candidates.add(basePath);
@@ -363,7 +366,7 @@ export function resolveAllLocalCandidates(
       candidates,
       basePath,
       DECLARATION_FILE_PATTERN.test(fromFile),
-      declarationShadowCandidates,
+      substitutionShadowCandidates,
     );
   }
   addDirectoryVariants(candidates, basePath);
@@ -399,7 +402,7 @@ export function resolveAllLocalCandidates(
     }
   }
   const exactMatch = !isDirectoryOnlySpecifier(specifier) && existingSet.has(basePath);
-  const absentDeclarationShadows = [...declarationShadowCandidates].filter(
+  const absentSubstitutionShadows = [...substitutionShadowCandidates].filter(
     (candidate) => !existingSet.has(candidate),
   );
   const unresolvedPackageMain =
@@ -407,5 +410,5 @@ export function resolveAllLocalCandidates(
     entry.validFrozen &&
     !entry.hadProblem &&
     existing.every((item) => item === entry.path);
-  return { existing, absent, exactMatch, absentDeclarationShadows, unresolvedPackageMain };
+  return { existing, absent, exactMatch, absentSubstitutionShadows, unresolvedPackageMain };
 }

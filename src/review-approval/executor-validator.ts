@@ -269,7 +269,7 @@ function walkTransitiveClosure(
       }
     }
     for (const specifier of extracted.localSpecifiers) {
-      const { existing, absent, exactMatch, absentDeclarationShadows, unresolvedPackageMain } =
+      const { existing, absent, exactMatch, absentSubstitutionShadows, unresolvedPackageMain } =
         resolveAllLocalCandidates(
           canonicalRoot,
           currentFile,
@@ -284,7 +284,7 @@ function walkTransitiveClosure(
         );
         continue;
       }
-      const shadowCandidates = exactMatch ? absentDeclarationShadows : absent;
+      const shadowCandidates = exactMatch ? absentSubstitutionShadows : absent;
       if (!exactMatch || shadowCandidates.length > 0) {
         if (requireExactLocalSpecifiers) {
           problems.push(

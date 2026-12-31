@@ -332,12 +332,13 @@ describe("strict directory package.json resolution", () => {
     });
   });
 
-  it("reports absent shadow candidates, exactMatch, and absent declaration siblings", () => {
+  it("reports absent shadow candidates, exactMatch, and absent substitution shadows", () => {
     withTempRepository((root) => {
       const entry = writeTextFile(root, "tools/entry.cjs");
       const declEntry = writeTextFile(root, "tools/types.d.ts");
       writeTextFile(root, "tools/helper/index.cjs", "module.exports = 1;\n");
       writeTextFile(root, "tools/exact.ts", "export const exact = 1;\n");
+      writeTextFile(root, "tools/existing.js", "export const existing = 1;\n");
 
       const problems: string[] = [];
       const nonExact = resolveAllLocalCandidates(
@@ -364,7 +365,21 @@ describe("strict directory package.json resolution", () => {
         problems,
       );
       assert.equal(exact.exactMatch, true);
-      assert.deepEqual(exact.absentDeclarationShadows, []);
+      assert.deepEqual(exact.absentSubstitutionShadows, []);
+
+      const existingJs = resolveAllLocalCandidates(
+        root,
+        entry,
+        "tools/entry.cjs",
+        "./existing.js",
+        FREEZE_CONFIG,
+        problems,
+      );
+      assert.equal(existingJs.exactMatch, true);
+      assert.deepEqual(
+        existingJs.absentSubstitutionShadows.map((item) => toPosixRelative(root, item)).sort(),
+        ["tools/existing.d.ts", "tools/existing.ts", "tools/existing.tsx"],
+      );
 
       const decl = resolveAllLocalCandidates(
         root,
@@ -376,7 +391,7 @@ describe("strict directory package.json resolution", () => {
       );
       assert.equal(decl.exactMatch, true);
       assert.deepEqual(
-        decl.absentDeclarationShadows.map((item) => toPosixRelative(root, item)),
+        decl.absentSubstitutionShadows.map((item) => toPosixRelative(root, item)),
         ["tools/exact.d.ts"],
       );
 
@@ -390,7 +405,7 @@ describe("strict directory package.json resolution", () => {
         problems,
       );
       assert.equal(declExact.exactMatch, true);
-      assert.deepEqual(declExact.absentDeclarationShadows, []);
+      assert.deepEqual(declExact.absentSubstitutionShadows, []);
     });
   });
 });
