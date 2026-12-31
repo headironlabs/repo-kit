@@ -82,6 +82,12 @@ export {
 } from "./github-snapshot.ts";
 export * from "./provider-evidence.ts";
 export {
+  evaluateLivePromotionProvenance,
+  isValidPromotionBranchName,
+  type PromotionBranchRule,
+  type PromotionProvenanceStatus,
+} from "./promotion-provenance.ts";
+export {
   deriveAppDisplayName,
   evaluateLivePullRequest,
   fetchPullRequestReviews,

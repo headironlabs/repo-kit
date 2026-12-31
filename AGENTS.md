@@ -18,4 +18,4 @@ Delta-only repository contract for **@headironlabs/repo-kit** (`headironlabs/rep
 ## 3. Verification & Delivery
 
 - **Local gate (Node 26)**: Run `bash scripts/pnpm.sh run check:preflight` before pushing or opening a pull request. It executes `check:node`, `check:typecheck`, `check:build`, `test`, `check:format`, `check:docs`, `check:security`, `check:guardrails`, and `check:executor-freeze`.
-- **Branch rules**: `dev` uses Draft-first review convergence, `Foundation & Docs` CI (`strict: false`), and squash-only merges. `main` promotions originate from `dev` and use merge-only (`strict: true`).
+- **Branch rules**: `dev` uses Draft-first review convergence, `Foundation & Docs` CI (`strict: false`), and squash-only merges. `main` uses merge-only (`strict: true`) from signed two-parent tree-identical `release/promote-<version>` branches created on top of `main` from `dev`.

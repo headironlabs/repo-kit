@@ -31,6 +31,7 @@ import {
   fetchReviewThreads,
 } from "./github-snapshot.ts";
 import { HEX_COMMIT_SHA_PATTERN } from "./provider-cubic.ts";
+import { evaluateLivePromotionProvenance } from "./promotion-provenance.ts";
 
 export { findFreshBotApproval, type LiveBotApproval };
 
@@ -426,21 +427,29 @@ export async function evaluateLivePullRequest(
       });
     }
   }
-  const [branchPolicy, threads, latestBaseChangeAt, checkRuns, workflowRuns, files] =
-    await Promise.all([
-      fetchBranchPolicy(repository, pullRequest.baseRef, requestOptions),
-      fetchReviewThreads(repository, pullRequestNumber, requestOptions),
-      fetchLatestBaseChangeAt(repository, pullRequestNumber, requestOptions),
-      fetchAllCheckRuns(repository, pullRequest.headSha, requestOptions),
-      fetchAllWorkflowRuns(repository, pullRequest.headSha, requestOptions),
-      fetchChangedFilesAndPackageJsonDiff(
-        repository,
-        pullRequestNumber,
-        pullRequest.baseRef,
-        pullRequest.headSha,
-        requestOptions,
-      ),
-    ]);
+  const [
+    branchPolicy,
+    threads,
+    latestBaseChangeAt,
+    checkRuns,
+    workflowRuns,
+    files,
+    promotionProvenance,
+  ] = await Promise.all([
+    fetchBranchPolicy(repository, pullRequest.baseRef, requestOptions),
+    fetchReviewThreads(repository, pullRequestNumber, requestOptions),
+    fetchLatestBaseChangeAt(repository, pullRequestNumber, requestOptions),
+    fetchAllCheckRuns(repository, pullRequest.headSha, requestOptions),
+    fetchAllWorkflowRuns(repository, pullRequest.headSha, requestOptions),
+    fetchChangedFilesAndPackageJsonDiff(
+      repository,
+      pullRequestNumber,
+      pullRequest.baseRef,
+      pullRequest.headSha,
+      requestOptions,
+    ),
+    evaluateLivePromotionProvenance(config, pullRequest, requestOptions),
+  ]);
   const fetchedProviderEvidence = await fetchProviderEvidence(
     repository,
     pullRequestNumber,
@@ -474,6 +483,7 @@ export async function evaluateLivePullRequest(
     latestBaseChangeAt,
     unresolvedThreads: threads.unresolvedCount,
     reviewThreads: threads.threads,
+    promotionProvenance,
   });
   if (!hooks?.customCiVerifier) return { outcome, latestBaseChangeAt };
   const extraReasons = await hooks.customCiVerifier({

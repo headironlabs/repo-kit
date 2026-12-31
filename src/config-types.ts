@@ -89,7 +89,12 @@ export interface BranchAdmissionRule {
         readonly kind: "non-protected";
         readonly forbiddenPrefixes?: readonly string[];
       }
-    | { readonly kind: "exact"; readonly branch: string };
+    | { readonly kind: "exact"; readonly branch: string }
+    | {
+        readonly kind: "promotion";
+        readonly prefix: string;
+        readonly sourceBranch: string;
+      };
   readonly requireProviderReview?: boolean;
 }
 

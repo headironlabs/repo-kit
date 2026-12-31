@@ -84,6 +84,7 @@ Cache resolution uses `REPO_KIT_WORKSPACE_ROOT` (defaulting to `process.cwd()`) 
 - **Evaluation hooks**: `EvaluationHooks` supports `customExecutorVerifier`, `replaceBuiltInExecutorFreeze`, and `customCiVerifier` extensions.
 - **Four-mode approval flow**: `ApprovalMode` supports `"verify"`, `"intent"`, `"approve"`, and `"invalidate"`. Signed-off intent receipts are serialized and verified via `approval-intent` helpers; invalidation mode supports `withdrawBotApprovals` (default enabled) to dismiss stale bot approvals.
 - **Provider verification**: Includes `verifyCubicReviewPublication` for Cubic publication checks and `sameHeadCodeDisposed` acceptance for Codex code reviews whose findings on the current head are disposed with zero unresolved threads and no security-review findings on that head.
+- **Promotion provenance**: `targetBranches[].allowedHeads` supports `{ kind: "promotion", prefix, sourceBranch }` for signed two-parent merge commits whose parents match the live target and source branch tips and whose Git tree matches the source branch tip exactly, keeping `strict: true` merge-only target branches compatible with `squash`-only source branches. Configured promotion prefixes are automatically reserved against `non-protected` rules.
 
 ## PostgreSQL Fixture Prerequisites
 
