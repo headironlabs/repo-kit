@@ -407,11 +407,12 @@ export function hasValidSameHeadCodeDispositions(input: SameHeadCodeDispositionI
       rootInfo.root.pullRequestReviewId !== null &&
       oldCommitReviewIds.has(rootInfo.root.pullRequestReviewId) &&
       !thread.comments.some(
-        (c) => c.pullRequestReviewId !== null && headReviewIds.has(c.pullRequestReviewId),
+        (comment) =>
+          comment.pullRequestReviewId !== null && headReviewIds.has(comment.pullRequestReviewId),
       );
     if (
       !isVerifiedOldCommitThread &&
-      thread.comments.some((c) => CODEX_SECURITY_FINDING_MARKER_PATTERN.test(c.body))
+      thread.comments.some((comment) => CODEX_SECURITY_FINDING_MARKER_PATTERN.test(comment.body))
     ) {
       return false;
     }

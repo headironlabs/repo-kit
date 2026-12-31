@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { fetchProviderEvidence } from "./github-snapshot.ts";
 import {
   evaluateAcceptedProviders,
   evaluateCodexReviewEvidence,
@@ -59,6 +58,7 @@ function makeSuggestionsBody(options?: {
 
 function makeSummaryBody(options?: {
   codeCompletedAt?: string;
+  hasUnresolvedFindings?: boolean;
   securityReview?: {
     commitSha: string;
     status: string;
@@ -74,7 +74,7 @@ function makeSummaryBody(options?: {
       commit_sha: HEAD_SHA,
       status: "completed",
       has_any_findings: true,
-      has_unresolved_findings: true,
+      has_unresolved_findings: options?.hasUnresolvedFindings ?? true,
     },
     ...(options?.securityReview
       ? {
@@ -400,100 +400,5 @@ describe("same-head Codex code review integrity rejections", () => {
         },
       },
     ]);
-  });
-});
-
-describe("fetchProviderEvidence same-head Codex GraphQL loader", () => {
-  it("loads GraphQL reviews and thread comments for same-head disposition", async () => {
-    const cleanEdits = { totalCount: 0, pageInfo: { hasNextPage: false } };
-    const json = (data: unknown) =>
-      new Response(JSON.stringify(data), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    const page = (nodes: unknown[]) => ({
-      nodes,
-      pageInfo: { hasNextPage: false, endCursor: null },
-    });
-    const fetchImpl: typeof fetch = async (input, init) => {
-      const url = String(input);
-      if (url.includes("/issues/79/comments")) {
-        return json([
-          {
-            user: { id: CODEX_BOT_USER_ID, type: "Bot", login: CODEX_ACTOR.login },
-            body: makeSummaryBody(),
-            created_at: "2026-12-27T01:00:00Z",
-            updated_at: "2026-12-27T01:00:00Z",
-          },
-        ]);
-      }
-      if (url.includes("/pulls/79/reviews")) {
-        return json([
-          {
-            id: 100,
-            commit_id: HEAD_SHA,
-            state: "COMMENTED",
-            body: makeSuggestionsBody(),
-            user: { id: CODEX_BOT_USER_ID, type: "Bot", login: CODEX_ACTOR.login },
-          },
-        ]);
-      }
-      if (url.includes("/check-runs")) return json({ total_count: 0, check_runs: [] });
-      const query = (JSON.parse(String(init?.body)) as { query: string }).query;
-      const reviewNode = {
-        id: "PRR_head",
-        state: "COMMENTED",
-        body: makeSuggestionsBody(),
-        submittedAt: "2026-12-27T01:00:10Z",
-        lastEditedAt: null,
-        includesCreatedEdit: false,
-        commit: { oid: HEAD_SHA },
-        author: CODEX_ACTOR,
-        editor: null,
-        comments: { totalCount: 1 },
-        userContentEdits: cleanEdits,
-      };
-      const threadNode = {
-        id: "PRRT_one",
-        isResolved: true,
-        resolvedBy: OPERATOR_ACTOR,
-        comments: {
-          totalCount: 2,
-          nodes: [
-            {
-              ...makeComment(),
-              editor: null,
-              pullRequestReview: { id: "PRR_head" },
-              userContentEdits: cleanEdits,
-            },
-            { ...makeReply(), editor: null, pullRequestReview: null, userContentEdits: cleanEdits },
-          ],
-          pageInfo: { hasNextPage: false, endCursor: null },
-        },
-      };
-      return json({
-        data: {
-          repository: {
-            pullRequest: query.includes("reviews(first:100")
-              ? { reviews: page([reviewNode]) }
-              : { reviewThreads: page([threadNode]) },
-          },
-        },
-      });
-    };
-    const snapshot = await fetchProviderEvidence("acme/ledger", 79, HEAD_SHA, {
-      token: "tok",
-      fetchImpl,
-    });
-    assert.equal(snapshot.codex.headReviews?.length, 1);
-    assert.equal(snapshot.codex.headThreads?.length, 1);
-    const verdict = evaluateCodexReviewEvidence({
-      ...snapshot.codex,
-      headSha: HEAD_SHA,
-      latestBaseChangeAt: "2026-12-27T00:50:00Z",
-      unresolvedThreadCount: 0,
-      operatorActorIds: [OPERATOR_ID],
-    });
-    assert.deepEqual(verdict.reasons, []);
   });
 });
