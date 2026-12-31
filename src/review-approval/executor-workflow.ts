@@ -7,11 +7,7 @@ import {
   readManifestObject,
   registerFrozenNodeEntrypoint,
 } from "./executor-manifest.ts";
-import {
-  DEFAULT_ALLOWED_ROOT_FILES,
-  DEFAULT_ALLOWED_SUBDIRECTORY_ROOTS,
-  isFrozenExecutorPath,
-} from "./executor-policy.ts";
+import { hasZeroMutableCodeDirectories, isFrozenExecutorPath } from "./executor-policy.ts";
 import {
   checkTransitiveClosure,
   collectFrozenClosureRoots,
@@ -69,30 +65,6 @@ function isFileUnderPrefixes(relativePath: string, prefixes: readonly string[]):
   return prefixes.some((prefix) =>
     relativePath.startsWith(prefix.endsWith("/") ? prefix : `${prefix}/`),
   );
-}
-
-function hasZeroMutableCodeDirectories(config: ExecutorFreezeConfig): boolean {
-  if (config.mode !== "directory-lock") return false;
-  const subdirectoryRoots = config.allowedSubdirectoryRoots ?? DEFAULT_ALLOWED_SUBDIRECTORY_ROOTS;
-  const covered = subdirectoryRoots.every((entry) => {
-    const normalizedEntry = entry.endsWith("/") ? entry : `${entry}/`;
-    return config.prefixes.some((prefix) => {
-      const normalizedPrefix = prefix.endsWith("/") ? prefix : `${prefix}/`;
-      return normalizedEntry === normalizedPrefix || normalizedEntry.startsWith(normalizedPrefix);
-    });
-  });
-  if (!covered) return false;
-  const rootFiles = config.allowedRootFiles ?? DEFAULT_ALLOWED_ROOT_FILES;
-  return rootFiles.every((fileName) => {
-    const lower = fileName.toLowerCase();
-    return (
-      fileName === "LICENSE" ||
-      fileName === "NOTICE" ||
-      lower.endsWith(".md") ||
-      lower.endsWith(".txt") ||
-      isFrozenExecutorPath(fileName, config)
-    );
-  });
 }
 
 function verifyFrozenWrapperScript(
@@ -679,26 +651,9 @@ export function validateExecutorFreeze(
   }
   const problems: string[] = [];
   const explicitEntrypoints = new Set<string>();
-  const manifestOptions = { validateCommand: validateShellCommand };
-  checkManifestFile(
-    canonicalRoot,
-    "package.json",
-    config,
-    true,
-    explicitEntrypoints,
-    problems,
-    manifestOptions,
-  );
+  checkManifestFile(canonicalRoot, "package.json", config, true, explicitEntrypoints, problems);
   for (const manifestPath of config.frozenWorkspaceManifests ?? []) {
-    checkManifestFile(
-      canonicalRoot,
-      manifestPath,
-      config,
-      false,
-      explicitEntrypoints,
-      problems,
-      manifestOptions,
-    );
+    checkManifestFile(canonicalRoot, manifestPath, config, false, explicitEntrypoints, problems);
   }
   checkWorkflowFiles(canonicalRoot, config, explicitEntrypoints, problems);
   const closureRoots = collectFrozenClosureRoots(canonicalRoot, config, problems, [

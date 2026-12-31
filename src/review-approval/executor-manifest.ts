@@ -5,7 +5,6 @@ import {
   lstatSync,
   openSync,
   readFileSync,
-  readSync,
   realpathSync,
   type Stats,
 } from "node:fs";
@@ -27,29 +26,13 @@ import {
   verifyCanonicalRegularFile,
 } from "./executor-validator.ts";
 
-export type ShellCommandValidator = (
-  command: string,
-  canonicalRoot: string,
-  workingDirectory: string,
-  label: string,
-  config: ExecutorFreezeConfig,
-  explicitEntrypoints: Set<string>,
-  problems: string[],
-) => void;
-
 export interface CheckManifestOptions {
-  readonly validateCommand?: ShellCommandValidator;
   readonly nonScriptKeysLocked?: boolean;
 }
 
 export interface LoadedManifest {
   readonly fullPath: string;
   readonly manifest: Record<string, unknown>;
-}
-
-export interface LoadedManifestScripts {
-  readonly fullPath: string;
-  readonly scripts: Readonly<Record<string, unknown>>;
 }
 
 interface ManifestContext {
@@ -67,8 +50,6 @@ const UNSAFE_TARGET_PATTERN = /[\x00-\x1f\x7f\\?#%]/;
 const UNSAFE_BINARY_NAME_PATTERN = /[\x00-\x1f\x7f\\/]/;
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
 const MAX_BINARY_SOURCE_BYTES = 2 * 1024 * 1024;
-const ENV_VALUE_OPTIONS = new Set(["-u", "--unset", "-C", "--chdir"]);
-const ASSIGNMENT_PREFIX_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const OPEN_NO_FOLLOW_FLAGS =
   constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
@@ -107,39 +88,6 @@ export function readRegularNoFollow<Result>(
   } finally {
     if (descriptor !== null) closeSync(descriptor);
   }
-}
-
-export function isNodeShebangLine(firstLine: string): boolean {
-  if (!firstLine.startsWith("#!") || firstLine.includes("\0")) return false;
-  const tokens = firstLine.slice(2).trim().split(/\s+/).filter(Boolean);
-  const executable = tokens[0];
-  if (!executable?.startsWith("/")) return false;
-  const executableName = path.posix.basename(executable);
-  if (executableName === "node") return true;
-  if (executableName !== "env") return false;
-  let afterSeparator = false;
-  for (let index = 1; index < tokens.length; index += 1) {
-    const token = tokens[index]!;
-    if (!afterSeparator && token === "--") afterSeparator = true;
-    else if (!afterSeparator && ENV_VALUE_OPTIONS.has(token)) index += 1;
-    else if (!afterSeparator && (token.startsWith("-") || ASSIGNMENT_PREFIX_PATTERN.test(token))) {
-      continue;
-    } else return path.posix.basename(token) === "node";
-  }
-  return false;
-}
-
-export function hasNodeShebang(filePath: string): boolean {
-  return (
-    readRegularNoFollow(filePath, (descriptor) => {
-      const buffer = Buffer.alloc(512);
-      const header = buffer
-        .subarray(0, readSync(descriptor, buffer, 0, buffer.length, 0))
-        .toString("utf8");
-      const newlineIndex = header.search(/[\r\n]/);
-      return isNodeShebangLine(newlineIndex === -1 ? header : header.slice(0, newlineIndex));
-    }) ?? false
-  );
 }
 
 function splitSafeRelativeSegments(target: string, allowLeadingDotSlash: boolean): string[] | null {
@@ -191,7 +139,7 @@ function inspectBuildOutputPath(
   return null;
 }
 
-function hasStrictNodeShebang(filePath: string, label: string): boolean {
+export function hasStrictNodeShebang(filePath: string, label: string): boolean {
   try {
     const rawBuffer = readRegularFileBytesNoFollow(filePath, {
       maxBytes: MAX_BINARY_SOURCE_BYTES,
@@ -287,9 +235,18 @@ function validateBinaryTarget(context: ManifestContext, target: unknown, label: 
     context.config,
     context.problems,
   );
-  if (verified && (SOURCE_FILE_PATTERN.test(verified) || hasNodeShebang(verified))) {
+  if (!verified) return;
+  if (SOURCE_FILE_PATTERN.test(verified)) {
     context.explicitEntrypoints.add(toPosixRelative(context.canonicalRoot, verified));
+    return;
   }
+  if (!hasStrictNodeShebang(verified, label)) {
+    context.problems.push(
+      `${label} must start with a strict argument-free Node shebang for "${target}"`,
+    );
+    return;
+  }
+  context.explicitEntrypoints.add(toPosixRelative(context.canonicalRoot, verified));
 }
 
 function validateBinaryField(context: ManifestContext, manifest: Record<string, unknown>): void {
@@ -372,19 +329,6 @@ export function readManifestObject(
   return typeof parsed === "string" ? failNull(problems, parsed) : { fullPath, manifest: parsed };
 }
 
-export function readManifestScripts(
-  canonicalRoot: string,
-  relativePath: string,
-  config: ExecutorFreezeConfig,
-  isRootManifest: boolean,
-  problems: string[],
-): LoadedManifestScripts | null {
-  const loaded = readManifestObject(canonicalRoot, relativePath, config, isRootManifest, problems);
-  if (!loaded) return null;
-  const scripts = readScriptsRecord(loaded.manifest, relativePath, problems);
-  return scripts ? { fullPath: loaded.fullPath, scripts } : null;
-}
-
 export function checkManifestFile(
   canonicalRoot: string,
   relativePath: string,
@@ -439,16 +383,6 @@ export function checkManifestFile(
     const scriptValue = scripts[scriptName];
     if (typeof scriptValue !== "string") {
       problems.push(`${relativePath} frozen script "${scriptName}" must be a string`);
-      continue;
     }
-    options?.validateCommand?.(
-      scriptValue,
-      canonicalRoot,
-      context.manifestDirectory,
-      `Frozen script "${scriptName}" in "${relativePath}"`,
-      config,
-      explicitEntrypoints,
-      problems,
-    );
   }
 }

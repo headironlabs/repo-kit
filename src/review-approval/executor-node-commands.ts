@@ -4,7 +4,7 @@ import path from "node:path";
 import ts from "typescript";
 import type { ExecutorFreezeConfig } from "../config.ts";
 import type { ParsedNodeInvocation } from "./executor-cli-parser.ts";
-import { hasNodeShebang, readRegularNoFollow } from "./executor-manifest.ts";
+import { hasStrictNodeShebang, readRegularNoFollow } from "./executor-manifest.ts";
 import { isFrozenExecutorPath } from "./executor-policy.ts";
 import { UNSAFE_SPECIFIER_PATTERN } from "./executor-specifiers.ts";
 import {
@@ -17,8 +17,6 @@ import {
   toPosixRelative,
   verifyCanonicalFrozenFile,
 } from "./executor-validator.ts";
-
-export { hasNodeShebang };
 
 export type EntrypointRegistrationMode = "none" | "source-or-shebang" | "node-file";
 export type DelegatedScriptValidator = (
@@ -104,7 +102,7 @@ export function verifyFrozenReference(
   if (
     registrationMode === "node-file" ||
     SOURCE_FILE_PATTERN.test(verified) ||
-    hasNodeShebang(verified)
+    hasStrictNodeShebang(verified, label)
   ) {
     state.explicitEntrypoints.add(toPosixRelative(state.canonicalRoot, verified));
   }
