@@ -3,6 +3,11 @@ import {
   hasReportedFindings,
   stripHtmlComments,
 } from "./provider-cubic.ts";
+import {
+  hasValidSameHeadCodeDispositions,
+  type CodexHeadReviewEvidence,
+  type CodexHeadThreadEvidence,
+} from "./thread-policy.ts";
 
 export interface CodexReviewEntry {
   readonly commitSha: string | null;
@@ -31,6 +36,9 @@ export interface CodexEvidenceInput {
   readonly latestBaseChangeAt: string | null;
   readonly unresolvedThreadCount: number;
   readonly enforceSecurityReviewWhenPresent?: boolean;
+  readonly operatorActorIds?: readonly number[];
+  readonly headReviews?: readonly CodexHeadReviewEvidence[];
+  readonly headThreads?: readonly CodexHeadThreadEvidence[];
 }
 
 type ReceiptClassification =
@@ -49,6 +57,24 @@ const CODEX_STATE_MARKER_PREFIX = "codex-review-state:v1";
 const WHITESPACE_CHAR_PATTERN = /\s/;
 const CODEX_RECEIPT_COMMIT_PATTERN = /\*\*Reviewed commit:\*\* `([a-f0-9]{10,40})`/g;
 const RECEIPT_PREFIX_PATTERN = /^[a-f0-9]{10,40}$/;
+const CODEX_SUGGESTIONS_REVIEW_BODY_PATTERN =
+  /^<!--\s*codex-review-receipt:v1\s*-->\s+### 💡 Codex Review\s+Here are some automated review suggestions for this pull request\.\s+\*\*Reviewed commit:\*\*\s*`([a-f0-9]{7,40})`(?:\s+<details>\s*<summary>ℹ️ About Codex in GitHub<\/summary>[\s\S]*?<\/details>)?(?:\s*<!--\s*codex-review-turn:[a-f0-9]+:[a-z_-]+\s*-->)?$/;
+
+export function matchCodexSuggestionsReviewBody(body: string): string | null {
+  if (typeof body !== "string" || hasReportedFindings(body)) return null;
+  const match = CODEX_SUGGESTIONS_REVIEW_BODY_PATTERN.exec(body.trim());
+  return match?.[1] ?? null;
+}
+
+function isCleanCodexSecurityReviewBody(body: string): boolean {
+  if (typeof body !== "string" || hasReportedFindings(body)) return false;
+  const prose = stripHtmlComments(body);
+  return (
+    prose.includes("Codex Security Review") &&
+    prose.includes("No security issues were found in this pull request.") &&
+    !prose.includes("Here are some automated review suggestions")
+  );
+}
 
 export function isUneditedComment(comment: {
   readonly createdAt: string;
@@ -409,7 +435,30 @@ export function evaluateCodexReviewEvidence(input: CodexEvidenceInput): {
       codexState.hasUnresolvedFindings === false &&
       input.unresolvedThreadCount === 0 &&
       codeReceiptClass.status === "bound-current-head";
-    if (!cleanSingleRound && !convergedMultiRound) {
+    const securityHasFindingsOnHead =
+      codexState.securityReview !== null &&
+      codexState.securityReview.commitSha === input.headSha &&
+      (codexState.securityReview.hasAnyFindings === true ||
+        codexState.securityReview.hasUnresolvedFindings === true);
+    const sameHeadCodeDisposed =
+      !securityHasFindingsOnHead &&
+      codexState.commitSha === input.headSha &&
+      codexState.status === "completed" &&
+      codexState.hasAnyFindings === true &&
+      input.unresolvedThreadCount === 0 &&
+      codeReceiptClass.status !== "malformed" &&
+      codeReceiptClass.status !== "invalid-current-head" &&
+      hasValidSameHeadCodeDispositions({
+        headSha: input.headSha,
+        latestBaseChangeAt: input.latestBaseChangeAt,
+        operatorActorIds: input.operatorActorIds,
+        headReviews: input.headReviews,
+        headThreads: input.headThreads,
+        matchSuggestionsBody: matchCodexSuggestionsReviewBody,
+        isCleanSecurityBody: isCleanCodexSecurityReviewBody,
+        stripComments: stripHtmlComments,
+      });
+    if (!cleanSingleRound && !convergedMultiRound && !sameHeadCodeDisposed) {
       reasons.push(
         "Codex code review reported findings without an unedited current-head clean receipt and resolved threads",
       );

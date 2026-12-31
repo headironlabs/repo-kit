@@ -6,7 +6,15 @@ import {
   type CodexReceiptEvidence,
 } from "./provider-codex.ts";
 import type { CubicCheckRunEvidence, CubicReviewReportEvidence } from "./provider-cubic.ts";
-import { CODEX_BOT_USER_ID, CUBIC_APP_ID, CUBIC_BOT_USER_ID } from "./thread-policy.ts";
+import {
+  CODEX_BOT_USER_ID,
+  CUBIC_APP_ID,
+  CUBIC_BOT_USER_ID,
+  type CodexHeadReviewEvidence,
+  type CodexHeadThreadCommentEvidence,
+  type CodexHeadThreadEvidence,
+  type ReviewCommentAuthor,
+} from "./thread-policy.ts";
 
 type JsonObject = Record<string, unknown>;
 type Options = gh.GitHubRequestOptions;
@@ -16,6 +24,8 @@ export interface ProviderEvidenceSnapshot {
     readonly commentBody: string | null;
     readonly codeReceipt: CodexReceiptEvidence | null;
     readonly securityReceipt: CodexReceiptEvidence | null;
+    readonly headReviews?: readonly CodexHeadReviewEvidence[];
+    readonly headThreads?: readonly CodexHeadThreadEvidence[];
   };
   readonly cubic: {
     readonly checkRun: CubicCheckRunEvidence | null;
@@ -26,6 +36,11 @@ export interface ProviderEvidenceSnapshot {
 const CODEX_LOGINS = new Set(["chatgpt-codex-connector", "chatgpt-codex-connector[bot]"]);
 const CUBIC_LOGINS = new Set(["cubic-dev-ai", "cubic-dev-ai[bot]"]);
 const REVIEW_PROVENANCE_QUERY = `query($id:ID!){node(id:$id){__typename ... on PullRequestReview{id fullDatabaseId state body submittedAt createdAt publishedAt updatedAt lastEditedAt includesCreatedEdit commit{oid} author{__typename login ... on Bot{databaseId} ... on User{databaseId}} editor{__typename login ... on Bot{databaseId} ... on User{databaseId}} userContentEdits(first:100){totalCount pageInfo{hasNextPage} nodes{editedAt editor{__typename login ... on Bot{databaseId} ... on User{databaseId}}}}}}}`;
+const ACTOR_FIELDS = `__typename login ... on Bot{databaseId} ... on User{databaseId}`;
+const COMMENT_FIELDS = `id createdAt lastEditedAt includesCreatedEdit isMinimized body pullRequestReview{id} author{${ACTOR_FIELDS}} editor{${ACTOR_FIELDS}} userContentEdits(first:1){totalCount pageInfo{hasNextPage}}`;
+const CODEX_REVIEWS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviews(first:100,after:$after){nodes{id state body submittedAt lastEditedAt includesCreatedEdit commit{oid} author{${ACTOR_FIELDS}} editor{${ACTOR_FIELDS}} comments(first:1){totalCount} userContentEdits(first:1){totalCount pageInfo{hasNextPage}}} pageInfo{hasNextPage endCursor}}}}}`;
+const CODEX_THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){nodes{id isResolved resolvedBy{${ACTOR_FIELDS}} comments(first:100){totalCount nodes{${COMMENT_FIELDS}} pageInfo{hasNextPage endCursor}}} pageInfo{hasNextPage endCursor}}}}}`;
+const CODEX_THREAD_COMMENTS_QUERY = `query($threadId:ID!,$after:String){node(id:$threadId){... on PullRequestReviewThread{comments(first:100,after:$after){totalCount nodes{${COMMENT_FIELDS}} pageInfo{hasNextPage endCursor}}}}}`;
 
 const str = (value: unknown): string | null => (typeof value === "string" ? value : null);
 
@@ -119,15 +134,14 @@ function verifyEditHistory(
   return { valid: true, latestEditIso };
 }
 
+const matchesHeadPrefix = (prefix: string, headSha: string): boolean =>
+  prefix.length === 40 ? prefix === headSha : headSha.startsWith(prefix);
+
 function selectReceipt(
   list: readonly CodexReceiptEvidence[],
   headSha: string,
 ): CodexReceiptEvidence | null {
-  const matches = list.filter((receipt) =>
-    receipt.commitPrefix.length === 40
-      ? receipt.commitPrefix === headSha
-      : headSha.startsWith(receipt.commitPrefix),
-  );
+  const matches = list.filter((receipt) => matchesHeadPrefix(receipt.commitPrefix, headSha));
   return matches.length > 0
     ? (matches.find((receipt) => receipt.edited === true) ?? matches[matches.length - 1]!)
     : (list[list.length - 1] ?? null);
@@ -260,6 +274,145 @@ export async function verifyCubicReviewPublication(
   };
 }
 
+function mapActor(raw: unknown): ReviewCommentAuthor | null {
+  if (raw === null || raw === undefined) return null;
+  const entry = gh.asObject(raw);
+  if (!entry || typeof entry.__typename !== "string" || typeof entry.login !== "string")
+    throw new Error("Malformed GraphQL actor");
+  const base = { __typename: entry.__typename, login: entry.login };
+  return typeof entry.databaseId === "number" ? { ...base, databaseId: entry.databaseId } : base;
+}
+
+const isNonNegativeInt = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+function readEditMetadata(node: JsonObject) {
+  const edits = gh.asObject(node.userContentEdits);
+  return {
+    includesCreatedEdit: node.includesCreatedEdit !== false,
+    lastEditedAt: str(node.lastEditedAt),
+    editorPresent: node.editor !== null && node.editor !== undefined,
+    editCount: isNonNegativeInt(edits?.totalCount) ? edits.totalCount : null,
+    editsHasNextPage: gh.asObject(edits?.pageInfo)?.hasNextPage !== false,
+  };
+}
+
+function mapThreadComment(raw: JsonObject, threadId: string): CodexHeadThreadCommentEvidence {
+  if (
+    typeof raw.id !== "string" ||
+    typeof raw.createdAt !== "string" ||
+    typeof raw.body !== "string" ||
+    typeof raw.isMinimized !== "boolean"
+  ) {
+    throw new Error(`Malformed GraphQL review thread comment in ${threadId}`);
+  }
+  return {
+    id: raw.id,
+    createdAt: raw.createdAt,
+    body: raw.body,
+    isMinimized: raw.isMinimized,
+    pullRequestReviewId: str(gh.asObject(raw.pullRequestReview)?.id),
+    author: mapActor(raw.author),
+    ...readEditMetadata(raw),
+  };
+}
+
+function mapHeadReview(row: JsonObject): CodexHeadReviewEvidence {
+  const totalCount = gh.asObject(row.comments)?.totalCount;
+  if (
+    typeof row.id !== "string" ||
+    typeof row.state !== "string" ||
+    typeof row.body !== "string" ||
+    !isNonNegativeInt(totalCount)
+  ) {
+    throw new Error("Malformed GraphQL pull request review");
+  }
+  return {
+    id: row.id,
+    state: row.state,
+    body: row.body,
+    commitOid: str(gh.asObject(row.commit)?.oid),
+    submittedAt: str(row.submittedAt),
+    author: mapActor(row.author),
+    commentsTotalCount: totalCount,
+    ...readEditMetadata(row),
+  };
+}
+
+async function fetchCodexSameHeadEvidence(repository: string, pr: number, options: Options) {
+  const [owner, name] = repository.split("/");
+  if (!owner || !name || repository.split("/").length !== 2)
+    throw new Error(`Invalid repository: "${repository}"`);
+  const fetchPr = (query: string, field: "reviews" | "reviewThreads") =>
+    gh.paginatePullRequestConnection<JsonObject>(async (cursor) => {
+      const data = await gh.githubGraphql<{
+        repository?: { pullRequest?: Record<string, gh.GraphqlConnection<JsonObject>> };
+      }>(query, { owner, name, number: pr, after: cursor }, options);
+      const connection = data.repository?.pullRequest?.[field];
+      if (!connection) throw new Error(`Missing ${field} connection`);
+      return connection;
+    });
+  const [rawReviews, rawThreads] = await Promise.all([
+    fetchPr(CODEX_REVIEWS_QUERY, "reviews"),
+    fetchPr(CODEX_THREADS_QUERY, "reviewThreads"),
+  ]);
+  const headThreads: CodexHeadThreadEvidence[] = [];
+  for (const row of rawThreads) {
+    const c = row.comments as
+      (gh.GraphqlConnection<JsonObject> & { readonly totalCount?: unknown }) | undefined;
+    if (
+      typeof row.id !== "string" ||
+      typeof row.isResolved !== "boolean" ||
+      !Array.isArray(c?.nodes) ||
+      !c.pageInfo ||
+      !isNonNegativeInt(c.totalCount)
+    )
+      throw new Error("Malformed GraphQL review thread");
+    const nodes = [...c.nodes];
+    if (c.pageInfo.hasNextPage) {
+      if (!c.pageInfo.endCursor) throw new Error(`Missing endCursor for ${row.id} comments`);
+      const rest = await gh.paginatePullRequestConnection<JsonObject>(
+        async (cursor) => {
+          const d = await gh.githubGraphql<{
+            node?: { comments?: gh.GraphqlConnection<JsonObject> };
+          }>(CODEX_THREAD_COMMENTS_QUERY, { threadId: row.id, after: cursor }, options);
+          if (!d.node?.comments) throw new Error(`Missing comments page for ${row.id}`);
+          return d.node.comments;
+        },
+        { initialCursor: c.pageInfo.endCursor },
+      );
+      nodes.push(...rest);
+    }
+    headThreads.push({
+      id: row.id,
+      isResolved: row.isResolved,
+      resolvedBy: mapActor(row.resolvedBy),
+      commentsTotalCount: c.totalCount,
+      comments: nodes.map((item) => mapThreadComment(item, String(row.id))),
+    });
+  }
+  return { headReviews: rawReviews.map(mapHeadReview), headThreads };
+}
+
+function shouldFetchSameHeadEvidence(
+  body: string | null,
+  receipt: CodexReceiptEvidence | null,
+  reviews: readonly JsonObject[],
+  headSha: string,
+): boolean {
+  const s = parseCodexReviewState(body);
+  const sec = s?.securityReview;
+  return (
+    !!s?.hasCodeReview &&
+    s.commitSha === headSha &&
+    s.status === "completed" &&
+    s.hasAnyFindings === true &&
+    !(sec?.commitSha === headSha && (sec.hasAnyFindings || sec.hasUnresolvedFindings)) &&
+    !(receipt && matchesHeadPrefix(receipt.commitPrefix, headSha)) &&
+    reviews.some((r) => isBot(r.user, CODEX_BOT_USER_ID, CODEX_LOGINS) && r.commit_id === headSha)
+  );
+}
+
 export async function fetchProviderEvidence(
   repository: string,
   pullRequestNumber: number,
@@ -305,6 +458,16 @@ export async function fetchProviderEvidence(
       edited,
     });
   }
+  const selectedCodeReceipt = selectReceipt(codeReceipts, headSha);
+  const fetchSameHead = shouldFetchSameHeadEvidence(
+    commentBody,
+    selectedCodeReceipt,
+    reviews.items,
+    headSha,
+  );
+  const sameHead = fetchSameHead
+    ? await fetchCodexSameHeadEvidence(repository, pullRequestNumber, options)
+    : null;
   const cubicRuns = checkRuns.filter(
     (run) =>
       run.appId === CUBIC_APP_ID &&
@@ -312,10 +475,10 @@ export async function fetchProviderEvidence(
       run.headSha === headSha,
   );
   const cubicReviews = reviews.items.filter(
-    (review) =>
-      isBot(review.user, CUBIC_BOT_USER_ID, CUBIC_LOGINS) &&
-      review.commit_id === headSha &&
-      typeof review.body === "string",
+    (r) =>
+      isBot(r.user, CUBIC_BOT_USER_ID, CUBIC_LOGINS) &&
+      r.commit_id === headSha &&
+      typeof r.body === "string",
   );
   const latestCubic = cubicReviews[cubicReviews.length - 1];
   const reviewReport = latestCubic
@@ -324,12 +487,10 @@ export async function fetchProviderEvidence(
   return {
     codex: {
       commentBody,
-      codeReceipt: selectReceipt(codeReceipts, headSha),
+      codeReceipt: selectedCodeReceipt,
       securityReceipt: selectReceipt(securityReceipts, headSha),
+      ...(sameHead ?? {}),
     },
-    cubic: {
-      checkRun: cubicRuns[cubicRuns.length - 1] ?? null,
-      reviewReport,
-    },
+    cubic: { checkRun: cubicRuns[cubicRuns.length - 1] ?? null, reviewReport },
   };
 }

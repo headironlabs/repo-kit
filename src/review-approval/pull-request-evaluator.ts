@@ -441,13 +441,20 @@ export async function evaluateLivePullRequest(
         requestOptions,
       ),
     ]);
-  const providerEvidence = await fetchProviderEvidence(
+  const fetchedProviderEvidence = await fetchProviderEvidence(
     repository,
     pullRequestNumber,
     pullRequest.headSha,
     requestOptions,
     checkRuns,
   );
+  const providerEvidence = {
+    ...fetchedProviderEvidence,
+    codex: {
+      ...fetchedProviderEvidence.codex,
+      operatorActorIds: config.identity.operatorActorIds,
+    },
+  };
   const outcome = evaluateEligibility(config, {
     mode,
     confirmedHead,

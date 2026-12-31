@@ -3,6 +3,7 @@ export type ReviewProviderName = "codex" | "cubic";
 export interface ReviewCommentAuthor {
   readonly __typename: string;
   readonly login: string;
+  readonly databaseId?: number | null;
 }
 
 export interface ReviewThreadComment {
@@ -18,14 +19,64 @@ export interface ReviewThreadSummary {
   readonly comments: readonly ReviewThreadComment[];
 }
 
+export interface CodexEditableState {
+  readonly includesCreatedEdit: boolean;
+  readonly lastEditedAt?: string | null;
+  readonly editorPresent?: boolean;
+  readonly editCount?: number | null;
+  readonly editsHasNextPage?: boolean;
+}
+
+export interface CodexHeadReviewEvidence extends CodexEditableState {
+  readonly id: string;
+  readonly state: string;
+  readonly body: string;
+  readonly commitOid: string | null;
+  readonly submittedAt: string | null;
+  readonly author: ReviewCommentAuthor | null;
+  readonly commentsTotalCount: number;
+}
+
+export interface CodexHeadThreadCommentEvidence extends CodexEditableState {
+  readonly id: string;
+  readonly createdAt: string;
+  readonly body: string;
+  readonly isMinimized: boolean;
+  readonly pullRequestReviewId: string | null;
+  readonly author: ReviewCommentAuthor | null;
+}
+
+export interface CodexHeadThreadEvidence {
+  readonly id: string;
+  readonly isResolved: boolean;
+  readonly resolvedBy: ReviewCommentAuthor | null;
+  readonly commentsTotalCount: number;
+  readonly comments: readonly CodexHeadThreadCommentEvidence[];
+}
+
+export interface SameHeadCodeDispositionInput {
+  readonly headSha: string;
+  readonly latestBaseChangeAt: string | null;
+  readonly operatorActorIds: readonly number[] | undefined;
+  readonly headReviews: readonly CodexHeadReviewEvidence[] | undefined;
+  readonly headThreads: readonly CodexHeadThreadEvidence[] | undefined;
+  readonly matchSuggestionsBody: (body: string) => string | null;
+  readonly isCleanSecurityBody: (body: string) => boolean;
+  readonly stripComments: (body: string) => string;
+}
+
 export const CODEX_APP_ID = 1144995;
 export const CODEX_BOT_USER_ID = 199175422;
 export const CUBIC_APP_ID = 1082092;
 export const CUBIC_BOT_USER_ID = 191113872;
 
+export const CODEX_SECURITY_FINDING_MARKER_PATTERN =
+  /<!--\s*codex-security-review-finding:v1\s*-->/i;
+
 const CODEX_LOGINS = new Set(["chatgpt-codex-connector", "chatgpt-codex-connector[bot]"]);
 const CUBIC_LOGINS = new Set(["cubic-dev-ai", "cubic-dev-ai[bot]"]);
 const CUBIC_ADDRESSED_PATTERN = /✅\s*Addressed in\s+\[`[a-f0-9]{7,40}`\]/;
+const DISPOSITION_KEYWORD_PATTERN = /\b(?:deferred|declined)\b/i;
 
 function isValidAuthorField(author: unknown): author is ReviewCommentAuthor | null {
   if (author === null) return true;
@@ -197,4 +248,182 @@ export function evaluateReviewThreadDispositions(
     reasons.push(...evaluateThreadForProviders(thread, checkCodex, checkCubic));
   }
   return reasons;
+}
+
+function isSafePositiveId(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function isVerifiedCodexBotActor(actor: ReviewCommentAuthor | null | undefined): boolean {
+  return (
+    actor !== null &&
+    actor !== undefined &&
+    actor.__typename === "Bot" &&
+    actor.databaseId === CODEX_BOT_USER_ID
+  );
+}
+
+function isTrustedOperatorActor(
+  actor: ReviewCommentAuthor | null | undefined,
+  trustedIds: ReadonlySet<number>,
+): boolean {
+  if (!actor || actor.__typename !== "User" || typeof actor.login !== "string") return false;
+  const login = normalizedLogin(actor);
+  if (!login || login.endsWith("[bot]")) return false;
+  return isSafePositiveId(actor.databaseId) && trustedIds.has(actor.databaseId);
+}
+
+function isStrictlyUnedited(item: CodexEditableState): boolean {
+  if (item.includesCreatedEdit !== false) return false;
+  if (item.lastEditedAt !== undefined && item.lastEditedAt !== null) return false;
+  if (item.editorPresent === true) return false;
+  if (item.editCount !== undefined && item.editCount !== 0) return false;
+  if (item.editsHasNextPage === true) return false;
+  return true;
+}
+
+function parseTimestamp(value: string | null | undefined): number {
+  if (typeof value !== "string" || value.length === 0) return Number.NaN;
+  return Date.parse(value);
+}
+
+function findRootComment(
+  comments: readonly CodexHeadThreadCommentEvidence[],
+): { readonly root: CodexHeadThreadCommentEvidence; readonly rootMs: number } | null {
+  if (comments.length === 0) return null;
+  let root = comments[0]!;
+  let rootMs = parseTimestamp(root.createdAt);
+  if (!Number.isFinite(rootMs)) return null;
+  for (let index = 1; index < comments.length; index += 1) {
+    const candidate = comments[index]!;
+    const candidateMs = parseTimestamp(candidate.createdAt);
+    if (!Number.isFinite(candidateMs)) return null;
+    if (candidateMs < rootMs) {
+      root = candidate;
+      rootMs = candidateMs;
+    }
+  }
+  return { root, rootMs };
+}
+
+function hasValidSameHeadThreadDisposition(
+  thread: CodexHeadThreadEvidence,
+  trustedIds: ReadonlySet<number>,
+  stripComments: (body: string) => string,
+): boolean {
+  if (thread.isResolved !== true) return false;
+  if (!isTrustedOperatorActor(thread.resolvedBy, trustedIds)) return false;
+  if (
+    typeof thread.commentsTotalCount !== "number" ||
+    !Number.isSafeInteger(thread.commentsTotalCount) ||
+    thread.commentsTotalCount < 0 ||
+    thread.comments.length < thread.commentsTotalCount
+  ) {
+    return false;
+  }
+  for (const comment of thread.comments) {
+    if (CODEX_SECURITY_FINDING_MARKER_PATTERN.test(comment.body)) return false;
+  }
+  const rootInfo = findRootComment(thread.comments);
+  if (!rootInfo) return false;
+  const { root, rootMs } = rootInfo;
+  if (
+    root.isMinimized !== false ||
+    !isStrictlyUnedited(root) ||
+    !isVerifiedCodexBotActor(root.author)
+  ) {
+    return false;
+  }
+  return thread.comments.some((comment) => {
+    if (comment.id === root.id) return false;
+    const replyMs = parseTimestamp(comment.createdAt);
+    if (!Number.isFinite(replyMs) || replyMs <= rootMs) return false;
+    if (comment.isMinimized !== false || !isStrictlyUnedited(comment)) return false;
+    if (!isTrustedOperatorActor(comment.author, trustedIds)) return false;
+    return DISPOSITION_KEYWORD_PATTERN.test(stripComments(comment.body));
+  });
+}
+
+export function hasValidSameHeadCodeDispositions(input: SameHeadCodeDispositionInput): boolean {
+  if (!input.operatorActorIds || input.operatorActorIds.length === 0) return false;
+  if (!input.headReviews || !input.headThreads) return false;
+  const trustedIds = new Set<number>();
+  for (const actorId of input.operatorActorIds) {
+    if (!isSafePositiveId(actorId)) return false;
+    trustedIds.add(actorId);
+  }
+  const baseChangeMs =
+    input.latestBaseChangeAt === null ? null : parseTimestamp(input.latestBaseChangeAt);
+  if (baseChangeMs !== null && !Number.isFinite(baseChangeMs)) return false;
+
+  const knownCommitOids = new Set<string>();
+  const codexHeadReviews: CodexHeadReviewEvidence[] = [];
+  for (const review of input.headReviews) {
+    if (!isVerifiedCodexBotActor(review.author)) continue;
+    if (typeof review.commitOid === "string" && review.commitOid.length > 0) {
+      knownCommitOids.add(review.commitOid);
+    }
+    if (review.commitOid !== input.headSha) continue;
+    codexHeadReviews.push(review);
+  }
+
+  const headReviewIds = new Set(codexHeadReviews.map((review) => review.id));
+  for (const review of codexHeadReviews) {
+    if (CODEX_SECURITY_FINDING_MARKER_PATTERN.test(review.body)) return false;
+  }
+  for (const thread of input.headThreads) {
+    const linksToHeadCodexReview = thread.comments.some(
+      (comment) =>
+        comment.pullRequestReviewId !== null && headReviewIds.has(comment.pullRequestReviewId),
+    );
+    if (
+      linksToHeadCodexReview &&
+      thread.comments.some((comment) => CODEX_SECURITY_FINDING_MARKER_PATTERN.test(comment.body))
+    ) {
+      return false;
+    }
+  }
+
+  const nonSecurityReviews = codexHeadReviews.filter(
+    (review) => !input.isCleanSecurityBody(review.body),
+  );
+  if (nonSecurityReviews.length === 0) return false;
+
+  for (const review of nonSecurityReviews) {
+    const normalizedState = review.state.toUpperCase();
+    if (normalizedState !== "COMMENTED" && normalizedState !== "APPROVED") return false;
+    if (!isStrictlyUnedited(review)) return false;
+    if (baseChangeMs !== null) {
+      const submittedMs = parseTimestamp(review.submittedAt);
+      if (!Number.isFinite(submittedMs) || submittedMs <= baseChangeMs) return false;
+    }
+    const prefix = input.matchSuggestionsBody(review.body);
+    if (prefix === null) return false;
+    const prefixMatchesHead =
+      prefix.length === 40 ? prefix === input.headSha : input.headSha.startsWith(prefix);
+    if (!prefixMatchesHead) return false;
+    for (const oid of knownCommitOids) {
+      if (oid !== input.headSha && oid.startsWith(prefix)) return false;
+    }
+    if (
+      typeof review.commentsTotalCount !== "number" ||
+      !Number.isSafeInteger(review.commentsTotalCount) ||
+      review.commentsTotalCount < 0
+    ) {
+      return false;
+    }
+    const linkedThreads = input.headThreads.filter((thread) => {
+      const rootInfo = findRootComment(thread.comments);
+      return rootInfo !== null && rootInfo.root.pullRequestReviewId === review.id;
+    });
+    if (linkedThreads.length < 1 || linkedThreads.length < review.commentsTotalCount) {
+      return false;
+    }
+    for (const thread of linkedThreads) {
+      if (!hasValidSameHeadThreadDisposition(thread, trustedIds, input.stripComments)) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
