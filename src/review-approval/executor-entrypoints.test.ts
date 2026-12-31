@@ -169,9 +169,10 @@ describe("executor-entrypoints two-tier classification and policy matching", () 
 describe("executor-entrypoints command discovery and bypass resistance", () => {
   it("expands --run=<script>, quoted/dotted names, run-script, test, and pnpm shorthand", () => {
     withTempWorkspace((root) => {
-      for (const name of ["a.ts", "b.jsx", "c.TS", "d@v+1", "e.test.ts"]) {
+      for (const name of ["a.ts", "b.jsx", "c.TS", "e.test.ts"]) {
         writeFile(root, `scripts/${name}`, "export const ok = 1;\n");
       }
+      writeFile(root, "scripts/d@v+1", "echo ok\n");
       writeRootManifest(root, {
         "check:alpha": "node --no-warnings scripts/a.ts",
         "check.beta": "node -- scripts/b.jsx",

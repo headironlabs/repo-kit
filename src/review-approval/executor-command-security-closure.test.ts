@@ -363,3 +363,60 @@ describe("recursive shell and target linter config regressions", () => {
     });
   });
 });
+
+describe("declaration semantics and TOML/JSON5 Prettier configs", () => {
+  it("rejects unsafe shell declarations and TOML/JSON5 Prettier configs", () => {
+    withTempWorkspace((root) => {
+      makeManifest(root);
+      writeFile(root, "repo-kit.config.ts", "export default {};\n");
+      writeFile(root, "scripts/check.ts", "export const ok = 1;\n");
+      const directoryLockConfig: ExecutorFreezeConfig = {
+        mode: "directory-lock",
+        exactFiles: ["package.json", "repo-kit.config.ts"],
+        prefixes: ["scripts/"],
+        allowedBareImports: [],
+        frozenPackageJsonScripts: [],
+      };
+      const okProblems: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        directoryLockConfig,
+        [{ label: "export-ok", workingDirectory: root, command: "export FOO=bar" }],
+        okProblems,
+      );
+      assert.deepEqual(okProblems, []);
+
+      for (const [label, command, pattern] of [
+        ["export-append", "export BASH_ENV+=./hook.sh", /append environment assignment/],
+        ["declare-nameref", "declare -n target=BASH_ENV", /disallowed declare flag/],
+        [
+          "inline-append",
+          "BASH_ENV+=./hook.sh node scripts/check.ts",
+          /append environment assignment/,
+        ],
+      ] as const) {
+        const badProblems: string[] = [];
+        validateManifestsAndCollectEntrypoints(
+          root,
+          directoryLockConfig,
+          [{ label, workingDirectory: root, command }],
+          badProblems,
+        );
+        assert.match(badProblems.join("\n"), pattern, `${label}: ${badProblems.join("\n")}`);
+      }
+
+      for (const fileName of [".prettierrc.toml", ".prettierrc.json5"] as const) {
+        writeFile(root, fileName, 'plugins = ["./plugin.js"]\n');
+        const configProblems: string[] = [];
+        validateManifestsAndCollectEntrypoints(
+          root,
+          directoryLockConfig,
+          [{ label: fileName, workingDirectory: root, command: "prettier --check ." }],
+          configProblems,
+        );
+        assert.match(configProblems.join("\n"), new RegExp(fileName.replaceAll(".", "\\.")));
+        rmSync(path.join(root, fileName));
+      }
+    });
+  });
+});

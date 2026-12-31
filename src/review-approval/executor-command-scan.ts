@@ -1,16 +1,15 @@
 import { posix } from "node:path";
 import {
-  ENV_ASSIGNMENT_PATTERN,
   EXPORT_DECLARATION_COMMANDS,
   FALLBACK_URL_SCHEME_PATTERN,
   SCRIPT_TOKEN_PATTERN,
-  checkInlineEnvAssignment,
   isCleanSystemBinary,
   isFrozenTestWorkingDirectory,
   recordDiscoveredToken,
   resolveTokenAgainstRoot,
   splitCommandSegments,
   unwrapCommandWords,
+  validateDeclarationCommand,
   type CommandEntrypointContext,
   type ParsedCommandSegment,
 } from "./executor-command-words.ts";
@@ -434,9 +433,7 @@ function inspectCommandWords(
       consumedIndices,
     );
   } else if (EXPORT_DECLARATION_COMMANDS.has(commandBase)) {
-    for (const arg of args) {
-      if (ENV_ASSIGNMENT_PATTERN.test(arg)) checkInlineEnvAssignment(arg, label, context.problems);
-    }
+    validateDeclarationCommand(commandBase, args, label, context.problems);
   } else if (
     validateBareCommand(
       commandName,

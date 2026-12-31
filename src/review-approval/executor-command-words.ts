@@ -32,7 +32,8 @@ export interface CommandEntrypointContext {
   readonly rootContext?: CommandEntrypointContext;
 }
 
-export const ENV_ASSIGNMENT_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
+export const ENV_ASSIGNMENT_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
+const BARE_ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const EXPORT_DECLARATION_COMMANDS = new Set(["export", "declare", "typeset", "readonly"]);
 export const SCRIPT_TOKEN_PATTERN =
   /^[A-Za-z0-9_.*@+-]+(?:\/[A-Za-z0-9_.*@+-]+)*\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|sh)$/i;
@@ -233,10 +234,48 @@ export function splitCommandSegments(
 }
 
 export function checkInlineEnvAssignment(word: string, label: string, problems: string[]): boolean {
-  const key = word.slice(0, word.indexOf("="));
+  const equalIndex = word.indexOf("=");
+  if (equalIndex > 0 && word[equalIndex - 1] === "+") {
+    problems.push(
+      `${label} uses disallowed append environment assignment "${word.slice(0, equalIndex + 1)}"`,
+    );
+    return false;
+  }
+  const key = word.slice(0, equalIndex);
   if (!isDangerousWorkflowEnvironmentKey(key)) return true;
   problems.push(`${label} sets dangerous environment variable "${key}"`);
   return false;
+}
+
+export function validateDeclarationCommand(
+  commandBase: string,
+  args: readonly string[],
+  label: string,
+  problems: string[],
+): void {
+  let parsingFlags = true;
+  for (const arg of args) {
+    if (parsingFlags && arg === "--") {
+      parsingFlags = false;
+      continue;
+    }
+    if (parsingFlags && (arg.startsWith("-") || arg.startsWith("+"))) {
+      problems.push(`${label} uses disallowed ${commandBase} flag "${arg}"`);
+      return;
+    }
+    if (ENV_ASSIGNMENT_PATTERN.test(arg)) {
+      if (!checkInlineEnvAssignment(arg, label, problems)) return;
+      continue;
+    }
+    if (!BARE_ENV_NAME_PATTERN.test(arg)) {
+      problems.push(`${label} uses disallowed ${commandBase} operand "${arg}"`);
+      return;
+    }
+    if (isDangerousWorkflowEnvironmentKey(arg)) {
+      problems.push(`${label} sets dangerous environment variable "${arg}"`);
+      return;
+    }
+  }
 }
 
 export function unwrapCommandWords(

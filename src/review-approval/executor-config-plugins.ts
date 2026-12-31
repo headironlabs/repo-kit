@@ -12,6 +12,8 @@ const DYNAMIC_PRETTIER_CONFIGS = [
   ".prettierrc.ts",
   ".prettierrc.cts",
   ".prettierrc.mts",
+  ".prettierrc.toml",
+  ".prettierrc.json5",
   "prettier.config.js",
   "prettier.config.cjs",
   "prettier.config.mjs",
