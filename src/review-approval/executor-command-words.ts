@@ -2,6 +2,11 @@ import path from "node:path";
 import { posix } from "node:path";
 import type { ExecutorFreezeConfig } from "../config.ts";
 import { isDangerousWorkflowEnvironmentKey } from "./executor-environment.ts";
+import {
+  consumeHeredocOperator,
+  createHeredocLineState,
+  finishHeredocLine,
+} from "./executor-command-heredoc.ts";
 import { hasCanonicalRegularStat } from "./executor-resolver.ts";
 import { REPO_ROOT_ACTION_PREFIX } from "./executor-workflow-expressions.ts";
 
@@ -21,6 +26,7 @@ export interface CommandEntrypointContext {
   readonly visitedScripts: Set<string>;
   readonly discovered: Set<string>;
   readonly problems: string[];
+  readonly rootContext?: CommandEntrypointContext;
 }
 
 export const ENV_ASSIGNMENT_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
@@ -124,6 +130,7 @@ export function splitCommandSegments(
   let inComment = false;
   let pipedIn = false;
   let hasStdinInput = false;
+  const heredocState = createHeredocLineState();
 
   const flushWord = (): void => {
     if (!hasWord) return;
@@ -149,6 +156,7 @@ export function splitCommandSegments(
       if (character === "\n") {
         inComment = false;
         flushSegment(false);
+        index = finishHeredocLine(command, index, heredocState, label, problems);
       }
       continue;
     }
@@ -174,12 +182,8 @@ export function splitCommandSegments(
       continue;
     }
     if (character === "\\") {
-      if (command[index + 1] === "\n") {
-        index += 1;
-      } else {
-        escaped = true;
-        hasWord = true;
-      }
+      if (command[index + 1] === "\n") index += 1;
+      else [escaped, hasWord] = [true, true];
       continue;
     }
     if (character === "'" || character === '"') {
@@ -197,6 +201,9 @@ export function splitCommandSegments(
     }
     if ("\n;)".includes(character) || character === "`") {
       flushSegment(false);
+      if (character === "\n") {
+        index = finishHeredocLine(command, index, heredocState, label, problems);
+      }
       continue;
     }
     if (
@@ -242,8 +249,8 @@ export function splitCommandSegments(
       hasStdinInput = true;
       dropDescriptorOrFlushWord();
       index =
-        command[index + 1] === "<"
-          ? index + 1
+        command[index + 1] === "<" && command[index + 2] !== "<"
+          ? consumeHeredocOperator(command, index, heredocState)
           : skipRedirectionTarget(command, index + 1, label, problems);
       continue;
     }

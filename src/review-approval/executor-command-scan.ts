@@ -14,7 +14,7 @@ import {
   type ParsedCommandSegment,
 } from "./executor-command-words.ts";
 import { REPO_ROOT_ACTION_PREFIX } from "./executor-workflow-expressions.ts";
-import { validateLoaderOperand } from "./executor-preload-target.ts";
+import { resolveLocalPreloadToken, validateLoaderOperand } from "./executor-preload-target.ts";
 
 export type { CommandEntrypointContext };
 
@@ -85,6 +85,27 @@ function expandPackageScript(
   collectCommandEntrypoints(body, `package.json script "${scriptName}"`, scriptDirectory, context);
 }
 
+function recordNodeEntrypoint(
+  target: string,
+  label: string,
+  workingDirectory: string,
+  context: CommandEntrypointContext,
+): void {
+  if (target.includes("*")) {
+    recordDiscoveredToken(target, label, workingDirectory, context, true);
+    return;
+  }
+  const resolved = resolveLocalPreloadToken(target, workingDirectory, context.canonicalRoot);
+  if (!resolved.ok) {
+    context.problems.push(
+      `${label} uses disallowed node script target "${target}" (${resolved.reason})`,
+    );
+    return;
+  }
+  const baseDirectory = resolved.fromRoot ? context.canonicalRoot : workingDirectory;
+  recordDiscoveredToken(resolved.token, label, baseDirectory, context, true);
+}
+
 function inspectNodeInvocation(
   args: readonly string[],
   segment: ParsedCommandSegment,
@@ -107,13 +128,13 @@ function inspectNodeInvocation(
         context.problems.push(`${label} uses disallowed node script target "${target ?? ""}"`);
       } else {
         consumedIndices.add(index + 1);
-        recordDiscoveredToken(target, label, workingDirectory, context, true);
+        recordNodeEntrypoint(target, label, workingDirectory, context);
       }
       return;
     }
     if (!arg.startsWith("-")) {
       consumedIndices.add(index);
-      recordDiscoveredToken(arg, label, workingDirectory, context, true);
+      recordNodeEntrypoint(arg, label, workingDirectory, context);
       return;
     }
     if (arg === "-") {
@@ -270,6 +291,8 @@ function inspectPackageManagerInvocation(
   context: CommandEntrypointContext,
   consumedIndices: Set<number>,
 ): boolean {
+  let activeContext = context;
+  let activeWorkingDirectory = workingDirectory;
   let index = 0;
   while (index < args.length) {
     const arg = args[index]!;
@@ -279,13 +302,19 @@ function inspectPackageManagerInvocation(
       expandPackageScript(
         arg === "--run" ? (args[index + 1] ?? "") : arg.slice("--run=".length),
         label,
-        context,
+        activeContext,
       );
       return false;
     }
+    if (manager === "pnpm" && (arg === "-w" || arg === "--workspace-root")) {
+      consumedIndices.add(index);
+      activeContext = context.rootContext ?? context;
+      activeWorkingDirectory = context.canonicalRoot;
+      index += 1;
+      continue;
+    }
     if (
       PM_SAFE_BOOLEAN_FLAGS.has(arg) ||
-      (manager === "pnpm" && (arg === "-w" || arg === "--workspace-root")) ||
       (arg.startsWith("--loglevel=") && arg.length > "--loglevel=".length)
     ) {
       consumedIndices.add(index);
@@ -314,7 +343,7 @@ function inspectPackageManagerInvocation(
     if (hasIfPresent) consumedIndices.add(index + 1);
     const scriptIndex = hasIfPresent ? index + 2 : index + 1;
     if (args[scriptIndex] !== undefined) consumedIndices.add(scriptIndex);
-    expandPackageScript(args[scriptIndex] ?? "", label, context);
+    expandPackageScript(args[scriptIndex] ?? "", label, activeContext);
     return false;
   }
   if (
@@ -326,8 +355,8 @@ function inspectPackageManagerInvocation(
   ) {
     consumedIndices.add(index);
     const canonical = subcommand === "t" ? "test" : subcommand;
-    if (Object.hasOwn(context.rootScripts, canonical)) {
-      expandPackageScript(canonical, label, context);
+    if (Object.hasOwn(activeContext.rootScripts, canonical)) {
+      expandPackageScript(canonical, label, activeContext);
     }
     return false;
   }
@@ -339,12 +368,12 @@ function inspectPackageManagerInvocation(
       context.problems.push(`${label} uses disallowed package manager exec invocation`);
       return true;
     }
-    inspectCommandWords(rest, segment, label, workingDirectory, context);
+    inspectCommandWords(rest, segment, label, activeWorkingDirectory, activeContext);
     return true;
   }
-  if (manager === "pnpm" && Object.hasOwn(context.rootScripts, subcommand)) {
+  if (manager === "pnpm" && Object.hasOwn(activeContext.rootScripts, subcommand)) {
     consumedIndices.add(index);
-    expandPackageScript(subcommand, label, context);
+    expandPackageScript(subcommand, label, activeContext);
     return false;
   }
   context.problems.push(`${label} uses disallowed package manager subcommand "${subcommand}"`);

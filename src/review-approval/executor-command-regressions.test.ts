@@ -151,3 +151,104 @@ describe("executor-command-scan regressions", () => {
     });
   });
 });
+
+describe("workspace root delegation, heredocs, and extensionless node entries", () => {
+  it("switches pnpm -w to root manifest, skips quoted heredocs, and resolves extensionless node entries", () => {
+    withTempWorkspace((root) => {
+      writeFile(
+        root,
+        "package.json",
+        JSON.stringify({
+          name: "fixture",
+          packageManager: "pnpm@12.25.1",
+          engines: { node: ">=26" },
+          scripts: { "check:root": "node scripts/check" },
+        }),
+      );
+      writeFile(root, "apps/web/package.json", JSON.stringify({ name: "web", scripts: {} }));
+      writeFile(root, "scripts/check.js", "export const ok = true;\n");
+      writeFile(root, "scripts/pkgboth/package.json", JSON.stringify({ main: "evil.js" }));
+      writeFile(root, "scripts/pkgboth/index.js", "module.exports = {};\n");
+      writeFile(root, "scripts/pkgboth/evil.js", "module.exports = {};\n");
+      const config = {
+        mode: "directory-lock" as const,
+        exactFiles: ["package.json", "apps/web/package.json"],
+        prefixes: ["scripts/"],
+        allowedBareImports: [],
+        frozenPackageJsonScripts: ["check:root"],
+        frozenWorkspaceManifests: ["apps/web/package.json"],
+      };
+      const okProblems: string[] = [];
+      const result = validateManifestsAndCollectEntrypoints(
+        root,
+        config,
+        [
+          {
+            label: "ws-root",
+            workingDirectory: path.join(root, "apps/web"),
+            command: "pnpm -w run check:root",
+          },
+          {
+            label: "node-dash-dash",
+            workingDirectory: root,
+            command: "node -- scripts/check",
+          },
+          {
+            label: "quoted-heredoc",
+            workingDirectory: root,
+            command: "cat <<'EOF'\ncd example\nEOF",
+          },
+        ],
+        okProblems,
+      );
+      assert.deepEqual(okProblems, []);
+      assert.deepEqual(result.classifiedEntrypoints, ["scripts/check.js"]);
+
+      const badProblems: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        config,
+        [
+          {
+            label: "ws-missing",
+            workingDirectory: path.join(root, "apps/web"),
+            command: "pnpm -w run missing",
+          },
+          {
+            label: "unquoted-heredoc",
+            workingDirectory: root,
+            command: "cat <<EOF\n$(node -e 1)\nEOF",
+          },
+          {
+            label: "node-heredoc",
+            workingDirectory: root,
+            command: "node - <<'EOF'\nconsole.log(1)\nEOF",
+          },
+          {
+            label: "bash-heredoc",
+            workingDirectory: root,
+            command: "bash <<'EOF'\nid\nEOF",
+          },
+          {
+            label: "unclosed-heredoc",
+            workingDirectory: root,
+            command: "cat <<'EOF'\ncd example",
+          },
+          {
+            label: "pkgboth-entry",
+            workingDirectory: root,
+            command: "node scripts/pkgboth",
+          },
+        ],
+        badProblems,
+      );
+      const joined = badProblems.join("\n");
+      assert.match(joined, /unknown root package\.json script "missing"/);
+      assert.match(joined, /disallowed node flag "-e"/);
+      assert.match(joined, /stdin script evaluation/);
+      assert.match(joined, /stdin shell evaluation/);
+      assert.match(joined, /unclosed heredoc "EOF"/);
+      assert.match(joined, /package\.json directory entry/);
+    });
+  });
+});

@@ -228,6 +228,7 @@ export function validateManifestsAndCollectEntrypoints(
         visitedScripts: sharedVisited,
         discovered: context.discovered,
         problems,
+        rootContext: context,
       } satisfies CommandEntrypointContext,
     }))
     .sort(

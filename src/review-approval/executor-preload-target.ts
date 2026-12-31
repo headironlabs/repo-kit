@@ -47,7 +47,7 @@ function hasDirectoryPackageManifest(basePath: string, canonicalRoot: string): b
   }
 }
 
-function resolveLocalPreloadToken(
+export function resolveLocalPreloadToken(
   rawValue: string,
   workingDirectory: string,
   canonicalRoot: string,
