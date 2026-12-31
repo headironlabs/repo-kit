@@ -24,6 +24,7 @@ const PACKAGE_MANAGERS = new Set(["pnpm", "npm"]);
 const SHELL_FLAG_TOKEN_PATTERN = /^[+-][A-Za-z]+$/;
 const SHELL_OPTION_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
 const SHELL_BOOLEAN_CHARS = new Set(["e", "u", "x", "f", "C", "v", "n"]);
+const NODE_INFO_FLAGS = new Set(["-v", "--version", "-h", "--help"]);
 const NODE_BOOLEAN_FLAGS = new Set(
   "--test,--no-warnings,--preserve-symlinks,--preserve-symlinks-main,--enable-source-maps,--experimental-strip-types,--experimental-transform-types,--no-deprecation,--trace-warnings,--trace-uncaught,--check,-c".split(
     ",",
@@ -92,6 +93,10 @@ function inspectNodeInvocation(
   context: CommandEntrypointContext,
   consumedIndices: Set<number>,
 ): void {
+  if (args.length === 1 && NODE_INFO_FLAGS.has(args[0]!)) {
+    consumedIndices.add(0);
+    return;
+  }
   let inTestMode = false;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;

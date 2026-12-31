@@ -67,6 +67,10 @@ describe("executor-command-scan regressions", () => {
             workingDirectory: root,
             command: "node 0</dev/null scripts/check.js",
           },
+          { label: "node-v", workingDirectory: root, command: "node -v" },
+          { label: "node-version", workingDirectory: root, command: "node --version" },
+          { label: "node-h", workingDirectory: root, command: "node -h" },
+          { label: "node-help", workingDirectory: root, command: "node --help" },
           { label: "npm-ext", workingDirectory: root, command: "npm run check.js" },
           { label: "pnpm-ext", workingDirectory: root, command: "pnpm check.js" },
           { label: "bash-arg", workingDirectory: root, command: "bash scripts/check.sh run smoke" },
@@ -94,6 +98,12 @@ describe("executor-command-scan regressions", () => {
           { label: "stdin-dash", workingDirectory: root, command: "bash -" },
           { label: "stdin-fd-bash", workingDirectory: root, command: "bash 0</dev/null" },
           { label: "stdin-pipe-node", workingDirectory: root, command: "printf hi | node" },
+          { label: "node-v-eval", workingDirectory: root, command: "node -v -e 1" },
+          {
+            label: "node-version-import",
+            workingDirectory: root,
+            command: "node --version --import=data:text/javascript,1",
+          },
           {
             label: "explicit-local",
             workingDirectory: root,
@@ -107,7 +117,7 @@ describe("executor-command-scan regressions", () => {
         ],
         badProblems,
       );
-      assert.equal(badProblems.length, 5, badProblems.join("\n"));
+      assert.equal(badProblems.length, 8, badProblems.join("\n"));
     });
   });
 
