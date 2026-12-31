@@ -1,4 +1,4 @@
-import type { BranchAdmissionRule, RepoKitConfig } from "../config.ts";
+import type { RepoKitConfig } from "../config.ts";
 import { parseStrictIsoTimestamp } from "./approval-intent.ts";
 import {
   GITHUB_ACTIONS_APP_ID,
@@ -16,6 +16,11 @@ import {
   type CodexReviewState,
 } from "./provider-evidence.ts";
 import {
+  evaluateBranchTarget,
+  evaluateBranchTargetPolicy,
+  type PromotionProvenanceStatus,
+} from "./promotion-provenance.ts";
+import {
   evaluateReviewThreadDispositions,
   type ReviewProviderName,
   type ReviewThreadSummary,
@@ -23,6 +28,7 @@ import {
 
 export {
   GITHUB_ACTIONS_APP_ID,
+  evaluateBranchTarget,
   evaluateRequiredChecks,
   type CheckRunSummary,
   type RequiredCheck,
@@ -56,6 +62,7 @@ export interface EligibilityInput {
   readonly latestBaseChangeAt: string | null;
   readonly unresolvedThreads: number;
   readonly reviewThreads: readonly ReviewThreadSummary[];
+  readonly promotionProvenance?: PromotionProvenanceStatus;
 }
 
 export interface EligibilityOutcome {
@@ -137,59 +144,6 @@ export function parseNextLinkPath(linkHeader: string | null): string | null {
   return null;
 }
 
-function evaluateBranchTargetPolicy(
-  baseRef: string,
-  headRefName: string,
-  rules: readonly BranchAdmissionRule[],
-): { readonly reasons: string[]; readonly requireProviderReview: boolean } {
-  const baseRules = rules.filter((rule) => rule.base === baseRef);
-  if (baseRules.length === 0) {
-    const allowed = [...new Set(rules.map((rule) => rule.base))].join(", ");
-    return {
-      reasons: [`Base branch "${baseRef}" is not allowed (expected one of: ${allowed})`],
-      requireProviderReview: true,
-    };
-  }
-  const protectedBases = new Set(rules.map((rule) => rule.base));
-  const reasons: string[] = [];
-  const matched: BranchAdmissionRule[] = [];
-  for (const rule of baseRules) {
-    if (rule.allowedHeads.kind === "exact") {
-      if (headRefName === rule.allowedHeads.branch) matched.push(rule);
-      else
-        reasons.push(
-          `Pull requests targeting ${baseRef} must originate from branch "${rule.allowedHeads.branch}" (found "${headRefName || "empty"}")`,
-        );
-    } else if (!headRefName || protectedBases.has(headRefName)) {
-      reasons.push(
-        `Pull requests targeting ${baseRef} must originate from a non-protected branch (found "${headRefName || "empty"}")`,
-      );
-    } else {
-      const forbiddenPrefix = rule.allowedHeads.forbiddenPrefixes?.find((prefix) =>
-        headRefName.startsWith(prefix),
-      );
-      if (forbiddenPrefix !== undefined)
-        reasons.push(
-          `Head branch "${headRefName}" uses forbidden prefix "${forbiddenPrefix}" for base "${baseRef}"`,
-        );
-      else matched.push(rule);
-    }
-  }
-  if (matched.length === 0) return { reasons, requireProviderReview: true };
-  return {
-    reasons: [],
-    requireProviderReview: !matched.every((rule) => rule.requireProviderReview === false),
-  };
-}
-
-export function evaluateBranchTarget(
-  baseRef: string,
-  headRefName: string,
-  rules: readonly BranchAdmissionRule[],
-): string[] {
-  return evaluateBranchTargetPolicy(baseRef, headRefName, rules).reasons;
-}
-
 export function evaluateEligibility(
   config: Readonly<RepoKitConfig>,
   input: EligibilityInput,
@@ -221,6 +175,16 @@ export function evaluateEligibility(
     reviewApproval.targetBranches,
   );
   reasons.push(...branchPolicy.reasons);
+  if (branchPolicy.promotionRules.length > 0) {
+    if (input.promotionProvenance === undefined) {
+      reasons.push("Promotion pull request requires verified two-parent merge provenance");
+    } else {
+      reasons.push(...input.promotionProvenance.reasons);
+      if (!input.promotionProvenance.verified && input.promotionProvenance.reasons.length === 0) {
+        reasons.push("Promotion pull request provenance verification failed");
+      }
+    }
+  }
   if (!HEX_COMMIT_SHA_PATTERN.test(input.headSha)) {
     reasons.push(`Invalid pull request head SHA: ${input.headSha}`);
   }

@@ -5,6 +5,31 @@ const BARE_PACKAGE_PATTERN = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-
 const ENV_KEY_PATTERN = /^[A-Z][A-Z0-9_]*$/;
 const DOCS_EXTENSION_PATTERN = /^\.[a-z0-9]+$/i;
 const WORKFLOW_PATH_PATTERN = /^\.github\/workflows\/[^/]+\.ya?ml$/i;
+const SAFE_BRANCH_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
+
+function assertValidBranchName(value: unknown, label: string): asserts value is string {
+  assertCleanString(value, label);
+  assertValid(
+    SAFE_BRANCH_REF_PATTERN.test(value) &&
+      !value.includes("..") &&
+      !value.includes("//") &&
+      !value.endsWith("/") &&
+      !value.endsWith(".") &&
+      !value.endsWith(".lock"),
+    `${label} must be a valid Git branch name: ${value}`,
+  );
+}
+
+function assertValidBranchPrefix(value: unknown, label: string): asserts value is string {
+  assertCleanString(value, label);
+  assertValid(
+    SAFE_BRANCH_REF_PATTERN.test(value) &&
+      !value.includes("..") &&
+      !value.includes("//") &&
+      !value.endsWith(".lock"),
+    `${label} must be a valid Git branch prefix: ${value}`,
+  );
+}
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -332,6 +357,7 @@ export function validateReviewApproval(review: ReviewApprovalConfig): void {
     Array.isArray(review.targetBranches) && review.targetBranches.length > 0,
     "reviewApproval.targetBranches must be non-empty",
   );
+  const promotionPrefixesByBase = new Map<string, string[]>();
   for (const rule of review.targetBranches) {
     assertValid(isPlainObject(rule), "reviewApproval.targetBranches[] must be an object");
     assertCleanString(rule.base, "reviewApproval.targetBranches[].base");
@@ -350,6 +376,34 @@ export function validateReviewApproval(review: ReviewApprovalConfig): void {
           "reviewApproval.targetBranches[].allowedHeads.forbiddenPrefixes",
         );
       }
+    } else if (allowedHeads.kind === "promotion") {
+      assertValidBranchPrefix(
+        allowedHeads.prefix,
+        "reviewApproval.targetBranches[].allowedHeads.prefix",
+      );
+      assertValidBranchName(
+        allowedHeads.sourceBranch,
+        "reviewApproval.targetBranches[].allowedHeads.sourceBranch",
+      );
+      assertValid(
+        allowedHeads.sourceBranch !== rule.base,
+        "promotion sourceBranch must differ from base branch",
+      );
+      assertValid(
+        !allowedHeads.sourceBranch.startsWith(allowedHeads.prefix),
+        "promotion sourceBranch must not start with promotion prefix",
+      );
+      const existingPrefixes = promotionPrefixesByBase.get(rule.base) ?? [];
+      const overlappingPrefix = existingPrefixes.find(
+        (existing) =>
+          existing.startsWith(allowedHeads.prefix) || allowedHeads.prefix.startsWith(existing),
+      );
+      assertValid(
+        overlappingPrefix === undefined,
+        `overlapping promotion prefixes for base "${rule.base}": "${overlappingPrefix}" and "${allowedHeads.prefix}"`,
+      );
+      existingPrefixes.push(allowedHeads.prefix);
+      promotionPrefixesByBase.set(rule.base, existingPrefixes);
     } else {
       throw new Error(
         `Invalid RepoKitConfig: unsupported allowedHeads.kind: ${String((allowedHeads as { kind?: unknown }).kind)}`,
@@ -363,9 +417,13 @@ export function validateReviewApproval(review: ReviewApprovalConfig): void {
         "Invalid RepoKitConfig: reviewApproval.targetBranches[].requireProviderReview must be a boolean",
       );
     }
-    if (rule.requireProviderReview === false && allowedHeads.kind !== "exact") {
+    if (
+      rule.requireProviderReview === false &&
+      allowedHeads.kind !== "exact" &&
+      allowedHeads.kind !== "promotion"
+    ) {
       throw new Error(
-        'Invalid RepoKitConfig: reviewApproval.targetBranches[].requireProviderReview may only be false when allowedHeads.kind is "exact"',
+        'Invalid RepoKitConfig: reviewApproval.targetBranches[].requireProviderReview may only be false when allowedHeads.kind is "exact" or "promotion"',
       );
     }
   }

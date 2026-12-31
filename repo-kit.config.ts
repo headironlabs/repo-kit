@@ -35,11 +35,18 @@ export default defineRepoKitConfig({
     targetBranches: [
       {
         base: "dev",
-        allowedHeads: { kind: "non-protected" },
+        allowedHeads: {
+          kind: "non-protected",
+          forbiddenPrefixes: ["release/promote-"],
+        },
       },
       {
         base: "main",
-        allowedHeads: { kind: "exact", branch: "dev" },
+        allowedHeads: {
+          kind: "promotion",
+          prefix: "release/promote-",
+          sourceBranch: "dev",
+        },
         requireProviderReview: false,
       },
     ],

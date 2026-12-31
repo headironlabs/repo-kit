@@ -392,7 +392,7 @@ describe("AI-exempt exact-branch promotion rules", () => {
         buildPromotionConfig([
           { base: "dev", allowedHeads: { kind: "non-protected" }, requireProviderReview: false },
         ]),
-      /may only be false when allowedHeads\.kind is "exact"/,
+      /may only be false when allowedHeads\.kind is "exact" or "promotion"/,
     );
     assert.throws(
       () =>
