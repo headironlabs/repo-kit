@@ -1,11 +1,14 @@
 import path from "node:path";
-import { unwrapCommandSegment } from "./executor-shell-unwrap.ts";
-import { tokenizeShellEvents } from "./executor-shell.ts";
 import {
   isInsideCanonicalRoot,
   toPosixRelative,
   verifyCanonicalFrozenDirectory,
 } from "./executor-validator.ts";
+import {
+  advanceQuoteState,
+  hasDirectoryChangeBeforeActionPath,
+  type QuoteMode,
+} from "./executor-workflow-directory.ts";
 
 export interface LocalActionContext {
   readonly actionRelative: string;
@@ -19,8 +22,6 @@ export interface ExpressionFoldActionOptions {
   readonly prefixDotSlash: boolean;
 }
 
-type QuoteMode = "none" | "single" | "ansiSingle" | "double";
-
 const ACTION_PATH_EXPRESSION_PATTERN =
   /^github\s*(?:\.\s*action_path|\[\s*['"]action_path['"]\s*])$/i;
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
@@ -30,8 +31,6 @@ const BARE_ACTION_PATH_VAR = "$GITHUB_ACTION_PATH";
 const BRACED_ACTION_PATH_PREFIX = "${GITHUB_ACTION_PATH";
 const IMMUTABLE_COMMIT_SHA_PATTERN = /@[0-9a-f]{40}$/;
 const IMMUTABLE_IMAGE_DIGEST_PATTERN = /@sha256:[0-9a-f]{64}$/;
-const DIRECTORY_CHANGE_COMMANDS = new Set(["cd", "pushd", "popd", "source", "."]);
-const INLINE_DIR_CHANGE_PATTERN = /(?:^|[\s;&|(`])(?:cd|pushd|popd|source|\.)(?:\s|$)/;
 const WORKFLOW_DIRECTORY_PREFIX = ".github/workflows/";
 
 const failNull = (problems: string[], message: string): null => (problems.push(message), null);
@@ -159,68 +158,6 @@ function parseActionPathVariable(
     }
   }
   return { matched: false };
-}
-
-function hasDirectoryChangeBeforeActionPath(
-  markedText: string,
-  marker: string,
-  label: string,
-  problems: string[],
-): boolean {
-  let sawDirectoryChange = false;
-  for (const event of tokenizeShellEvents(markedText)) {
-    if (event.kind === "syntaxError") {
-      problems.push(`${label} shell syntax error near action path: ${event.message}`);
-      return true;
-    }
-    if (event.kind !== "segment") continue;
-    const unwrapped = unwrapCommandSegment(event.tokens);
-    const hasMarker = event.tokens.some((token) => token.value.includes(marker));
-    const hasInlineDirectoryChange = event.tokens.some(
-      (token) =>
-        token.hadDynamicExpansion &&
-        token.value.includes(marker) &&
-        INLINE_DIR_CHANGE_PATTERN.test(token.value),
-    );
-    if (hasMarker && (sawDirectoryChange || hasInlineDirectoryChange)) {
-      problems.push(`${label} must not reference github.action_path after changing directory`);
-      return true;
-    }
-    const commandName = unwrapped.tokens[0]?.value;
-    if (commandName !== undefined && DIRECTORY_CHANGE_COMMANDS.has(commandName)) {
-      sawDirectoryChange = true;
-    }
-  }
-  return false;
-}
-
-function advanceQuoteState(
-  rawText: string,
-  index: number,
-  state: { quoteMode: QuoteMode; escaped: boolean; inComment: boolean },
-): void {
-  const character = rawText[index]!;
-  if (state.inComment) {
-    if (character === "\n") state.inComment = false;
-  } else if (state.escaped) {
-    state.escaped = false;
-  } else if (state.quoteMode === "single") {
-    if (character === "'") state.quoteMode = "none";
-  } else if (state.quoteMode === "ansiSingle") {
-    if (character === "\\") state.escaped = true;
-    else if (character === "'") state.quoteMode = "none";
-  } else if (state.quoteMode === "double") {
-    if (character === "\\") state.escaped = true;
-    else if (character === '"') state.quoteMode = "none";
-  } else if (character === "\\") {
-    state.escaped = true;
-  } else if (character === "'") {
-    state.quoteMode = "single";
-  } else if (character === '"') {
-    state.quoteMode = "double";
-  } else if (character === "#" && (index === 0 || /[\s;&|()]/.test(rawText[index - 1]!))) {
-    state.inComment = true;
-  }
 }
 
 export function foldGitHubExpressions(

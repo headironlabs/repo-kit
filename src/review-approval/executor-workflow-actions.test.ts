@@ -244,23 +244,85 @@ describe("GitHub Actions expression folding", () => {
         'cd tools && node "${{ github.action_path }}/step.ts"',
         'pushd tools && node "$GITHUB_ACTION_PATH/step.ts"',
         'builtin cd tools; node "${{ github.action_path }}/step.ts"',
+        'env -C /tmp node "${{ github.action_path }}/step.ts"',
+        'env --chdir=/tmp node "${{ github.action_path }}/step.ts"',
+        '\\cd /tmp && node "${{ github.action_path }}/step.ts"',
+        "c'd' /tmp && node \"${{ github.action_path }}/step.ts\"",
+        '"cd" /tmp && node "${{ github.action_path }}/step.ts"',
+        'c""d /tmp && node "${{ github.action_path }}/step.ts"',
+        'eval "cd /tmp" && node "${{ github.action_path }}/step.ts"',
+        'cd$IFS/tmp && node "${{ github.action_path }}/step.ts"',
+        'env -iC /tmp node "${{ github.action_path }}/step.ts"',
+        'env -S "cd /tmp" node "${{ github.action_path }}/step.ts"',
+        "c$'\\x64' /tmp && node \"${{ github.action_path }}/step.ts\"",
+        "$'\\x63d' /tmp && node \"${{ github.action_path }}/step.ts\"",
+        "env $'\\x63d' /tmp && node \"${{ github.action_path }}/step.ts\"",
+        "FOO=bar c$'\\x64' /tmp && node \"${{ github.action_path }}/step.ts\"",
+        'command -v cd && cd tools && node "${{ github.action_path }}/step.ts"',
+        'command "-p" cd tools && node "${{ github.action_path }}/step.ts"',
+        'cd tools && cd "${{ github.action_path }}" && node step.ts',
+        'cd "${{ github.action_path }}" && cd tools && node "${{ github.action_path }}/step.ts"',
+        'cd /tmp "${{ github.action_path }}"',
+        'pushd /tmp "${{ github.action_path }}"',
+        'cd -e "${{ github.action_path }}"',
+        'cd -P /tmp "${{ github.action_path }}"',
+        'cd -P "/tmp/${{ github.action_path }}"',
+        'cd -- -P "${{ github.action_path }}"',
+        'pushd -P "${{ github.action_path }}"',
+        'pushd -n "${{ github.action_path }}"',
+        'env -C /tmp "${{ github.action_path }}/step.ts"',
+        'env -C "/tmp/${{ github.action_path }}" node step.ts',
+        'env --chdir=/tmp "${{ github.action_path }}/step.ts"',
+        'env --chdir="/tmp/${{ github.action_path }}" node step.ts',
+        'echo "$(cd tools && echo "${{ github.action_path }}")"',
+        'cd tools && node "${{ github.action_path }}/step.ts" # note',
       ]) {
         const problems: string[] = [];
         assert.equal(foldGitHubExpressions(command, "Step", problems, options), null, command);
         expectProblems(problems, ["after changing directory"]);
       }
 
-      const trailingCdProblems: string[] = [];
-      assert.equal(
-        foldGitHubExpressions(
-          'node "${{ github.action_path }}/step.ts" && cd tools',
-          "Step",
-          trailingCdProblems,
-          options,
-        ),
-        'node "./.github/actions/verify/step.ts" && cd tools',
-      );
-      assert.deepEqual(trailingCdProblems, []);
+      for (const command of [
+        'echo "Instructions; cd tools" && node "${{ github.action_path }}/step.ts"',
+        'MESSAGE="please cd tools" node "${{ github.action_path }}/step.ts"',
+        '# note; cd tools\nnode "${{ github.action_path }}/step.ts"',
+        'node "${{ github.action_path }}/step.ts" && cd tools',
+        'command -v cd; node "${{ github.action_path }}/step.ts"',
+        'command -pv cd; node "${{ github.action_path }}/step.ts"',
+        'command -V cd; node "${{ github.action_path }}/step.ts"',
+        'echo "# ok" && node "${{ github.action_path }}/step.ts"',
+        'node "${{ github.action_path }}/step.ts" && cd tools # ${{ github.action_path }}',
+        "cd tools && node x # ${{ github.action_path }}",
+        'cd "${{ github.action_path }}" && node step.ts',
+        'cd -P "${{ github.action_path }}" && node step.ts',
+        'cd -L "${{ github.action_path }}" && node step.ts',
+        'cd -LP "${{ github.action_path }}" && node step.ts',
+        'cd -PL -- "${{ github.action_path }}" && node step.ts',
+        'cd -- "${{ github.action_path }}" && node step.ts',
+        'pushd -- "${{ github.action_path }}" && node step.ts',
+        'env -C "${{ github.action_path }}" node step.ts',
+        'env --chdir="${{ github.action_path }}" node step.ts',
+        "# $'\\x41'\nnode \"${{ github.action_path }}/step.ts\"",
+        "echo $'\\x41'; node \"${{ github.action_path }}/step.ts\"",
+        "FOO=$'\\x41' node \"${{ github.action_path }}/step.ts\"",
+      ]) {
+        const trailingCdProblems: string[] = [];
+        assert.equal(
+          foldGitHubExpressions(command, "Step", trailingCdProblems, options),
+          command.replaceAll("${{ github.action_path }}", "./.github/actions/verify"),
+          command,
+        );
+        assert.deepEqual(trailingCdProblems, []);
+      }
+
+      for (const subCmd of [
+        'echo "$(cd tools)" && node "${{ github.action_path }}/step.ts"',
+        'echo "`cd tools`" && node "${{ github.action_path }}/step.ts"',
+      ]) {
+        const subProblems: string[] = [];
+        assert.equal(foldGitHubExpressions(subCmd, "Step", subProblems, options), null, subCmd);
+        expectProblems(subProblems, ["after changing directory"]);
+      }
 
       const unclosedProblems: string[] = [];
       assert.equal(foldGitHubExpressions('echo "${{ inputs.x"', "Step", unclosedProblems), null);
