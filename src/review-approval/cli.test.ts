@@ -191,6 +191,23 @@ describe("runCheckExecutorFreezeCli", () => {
         0,
       );
       assert.match(customCapture.stdout.join(""), /0 problems/);
+
+      writeFileSync(join(root, "tools/helper.ts"), "export const helper = 1;\n", "utf8");
+      writeFileSync(
+        join(root, "tools/check.ts"),
+        'import { helper } from "./helper.js";\nexport { helper };\n',
+        "utf8",
+      );
+      const closureCapture = createMemoryIo();
+      assert.equal(
+        await runCheckExecutorFreezeCli(["--root", root, "--print-closure"], closureCapture.io),
+        0,
+      );
+      assert.deepEqual(JSON.parse(closureCapture.stdout.join("")), [
+        "tools/check.ts",
+        "tools/helper.ts",
+      ]);
+      assert.equal(closureCapture.stderr.length, 0);
     }));
 
   it("exits 1 and prints deterministic diagnostics on freeze problems", () =>
@@ -221,6 +238,7 @@ describe("runCheckExecutorFreezeCli", () => {
         ["--config", "--root"],
         ["--root", root, "--root", root],
         ["--config", "a.ts", "--config", "b.ts"],
+        ["--print-closure", "--print-closure"],
         ["--root", "bad\0root"],
         ["unexpected-positional"],
       ]) {

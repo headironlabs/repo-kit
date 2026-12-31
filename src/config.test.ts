@@ -539,3 +539,105 @@ test("defineRepoKitConfig enforces strict normalization, cross-products, and clo
     /invalid package name/,
   );
 });
+
+test("defineRepoKitConfig validates executorFreeze.entrypointSeeds paths and duplicates", () => {
+  const cfg = baseConfig();
+  const valid = defineRepoKitConfig({
+    ...cfg,
+    reviewApproval: {
+      ...cfg.reviewApproval!,
+      executorFreeze: {
+        ...cfg.reviewApproval!.executorFreeze,
+        entrypointSeeds: ["scripts/entry.ts", "tools/check.mjs"],
+      },
+    },
+  });
+  assert.deepEqual(valid.reviewApproval?.executorFreeze.entrypointSeeds, [
+    "scripts/entry.ts",
+    "tools/check.mjs",
+  ]);
+  assert.equal(Object.isFrozen(valid.reviewApproval?.executorFreeze.entrypointSeeds), true);
+
+  for (const invalidSeeds of [
+    [""],
+    [" "],
+    ["/abs/entry.ts"],
+    ["../outside.ts"],
+    ["tools/../entry.ts"],
+    ["tools\\entry.ts"],
+    ["tools/entry.ts\n"],
+    ["tools/entry.ts", "tools/entry.ts"],
+    ["tools/Entry.ts", "tools/entry.ts"],
+  ]) {
+    assert.throws(
+      () =>
+        defineRepoKitConfig({
+          ...cfg,
+          reviewApproval: {
+            ...cfg.reviewApproval!,
+            executorFreeze: {
+              ...cfg.reviewApproval!.executorFreeze,
+              entrypointSeeds: invalidSeeds,
+            },
+          },
+        }),
+      /entrypointSeeds/,
+      `expected rejection for entrypointSeeds: ${JSON.stringify(invalidSeeds)}`,
+    );
+  }
+
+  for (const [label, freezeOverrides] of [
+    [
+      "entrypointSeeds overlap",
+      {
+        entrypointSeeds: ["tools/check.ts"],
+        entrypointPolicy: {
+          "tools/check.ts": { kind: "reviewed-check" as const, reason: "Reviewed check" },
+        },
+      },
+    ],
+    [
+      "entrypointSeeds case-folded overlap",
+      {
+        entrypointSeeds: ["Tools/Check.ts"],
+        entrypointPolicy: {
+          "tools/check.ts": { kind: "reviewed-check" as const, reason: "Reviewed check" },
+        },
+      },
+    ],
+    [
+      "exactFiles overlap",
+      {
+        exactFiles: ["pnpm-lock.yaml", "tools/check.ts"],
+        entrypointPolicy: {
+          "tools/check.ts": { kind: "reviewed-check" as const, reason: "Reviewed check" },
+        },
+      },
+    ],
+    [
+      "exactFiles case-folded overlap",
+      {
+        exactFiles: ["pnpm-lock.yaml", "Tools/Check.ts"],
+        entrypointPolicy: {
+          "tools/check.ts": { kind: "reviewed-check" as const, reason: "Reviewed check" },
+        },
+      },
+    ],
+  ] as const) {
+    assert.throws(
+      () =>
+        defineRepoKitConfig({
+          ...cfg,
+          reviewApproval: {
+            ...cfg.reviewApproval!,
+            executorFreeze: {
+              ...cfg.reviewApproval!.executorFreeze,
+              ...freezeOverrides,
+            },
+          },
+        }),
+      /reviewed-check entrypointPolicy/,
+      `expected conflict rejection for ${label}`,
+    );
+  }
+});

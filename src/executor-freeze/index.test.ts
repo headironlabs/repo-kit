@@ -63,6 +63,7 @@ describe("executor-freeze barrel", () => {
       "parseStrictJsonObject",
       "checkTransitiveClosure",
       "collectFrozenClosureRoots",
+      "deriveExecutorFreezePaths",
       "extractModuleSpecifiers",
       "checkWorkflowFiles",
       "parseStrictYamlObject",

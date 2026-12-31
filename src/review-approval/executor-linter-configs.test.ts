@@ -125,18 +125,13 @@ describe("Prettier implicit config discovery", () => {
     });
   });
 
-  it("blocks absent unfrozen config paths in entrypoint-closure mode unless --no-config is passed", () => {
+  it("accepts declaratively frozen absent config paths in entrypoint-closure mode while blocking globs", () => {
     withTempRepository((root) => {
       const closureConfig = createConfig({ mode: "entrypoint-closure", exactFiles: [] });
-      assert.ok(
-        runCommand(root, "prettier --check README.md", closureConfig).problems.some((item) =>
-          item.includes(".prettierrc.json"),
-        ),
-      );
-      assert.ok(
-        runCommand(root, "prettier --check -- --no-config README.md", closureConfig).problems.some(
-          (item) => item.includes(".prettierrc.json"),
-        ),
+      assert.deepEqual(runCommand(root, "prettier --check README.md", closureConfig).problems, []);
+      assert.deepEqual(
+        runCommand(root, "prettier --check -- --no-config README.md", closureConfig).problems,
+        [],
       );
       assert.deepEqual(
         runCommand(root, "prettier --no-config --check README.md", closureConfig).problems,
@@ -153,7 +148,7 @@ describe("Prettier implicit config discovery", () => {
           root,
           "prettier --print-width --no-config README.md",
           closureConfig,
-        ).problems.some((item) => item.includes(".prettierrc.json")),
+        ).problems.some((item) => item.includes('unlocked root "package.json"')),
       );
       assert.ok(
         runCommand(root, 'prettier --check "src/**/*.ts"', closureConfig).problems.some((item) =>
@@ -244,11 +239,7 @@ describe("markdownlint-cli2 implicit config discovery", () => {
       rmSync(path.join(root, "docs"), { recursive: true, force: true });
 
       const closureConfig = createConfig({ mode: "entrypoint-closure", exactFiles: [] });
-      assert.ok(
-        runCommand(root, "markdownlint-cli2 README.md", closureConfig).problems.some((item) =>
-          item.includes(".markdownlint-cli2.jsonc"),
-        ),
-      );
+      assert.deepEqual(runCommand(root, "markdownlint-cli2 README.md", closureConfig).problems, []);
     });
   });
 });

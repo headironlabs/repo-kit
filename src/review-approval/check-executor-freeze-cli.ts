@@ -3,6 +3,11 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadRepoKitConfig } from "../config-loader.ts";
+import {
+  collectFrozenClosureRoots,
+  deriveExecutorFreezePaths,
+  toPosixRelative,
+} from "./executor-validator.ts";
 import { validateExecutorFreeze } from "./executor-workflow.ts";
 
 export interface ExecutorFreezeCliIo {
@@ -13,6 +18,7 @@ export interface ExecutorFreezeCliIo {
 interface ParsedFreezeCliArguments {
   readonly root: string;
   readonly configPath: string;
+  readonly printClosure: boolean;
 }
 
 const DEFAULT_CLI_IO: ExecutorFreezeCliIo = {
@@ -46,9 +52,16 @@ function readRequiredFlagValue(
 function parseFreezeCliArguments(argumentsList: readonly string[]): ParsedFreezeCliArguments {
   let root = process.cwd();
   let configPath = "repo-kit.config.ts";
+  let printClosure = false;
   const seenFlags = new Set<string>();
   for (let index = 0; index < argumentsList.length; index += 1) {
     const token = argumentsList[index];
+    if (token === "--print-closure") {
+      if (seenFlags.has(token)) throw new Error(`Duplicate flag: ${token}`);
+      seenFlags.add(token);
+      printClosure = true;
+      continue;
+    }
     if (token !== "--root" && token !== "--config") {
       throw new Error(`Unknown or unexpected argument: ${String(token)}`);
     }
@@ -64,7 +77,7 @@ function parseFreezeCliArguments(argumentsList: readonly string[]): ParsedFreeze
     }
     index += 1;
   }
-  return { root, configPath };
+  return { root, configPath, printClosure };
 }
 
 function isDirectEntrypoint(entrypointPath: string | undefined, moduleUrl: string): boolean {
@@ -91,6 +104,16 @@ export async function runCheckExecutorFreezeCli(
     }
     const problems = validateExecutorFreeze(parsed.root, executorFreeze);
     if (problems.length === 0) {
+      if (parsed.printClosure) {
+        const canonicalRoot = realpathSync(parsed.root);
+        const seedProblems: string[] = [];
+        const roots = collectFrozenClosureRoots(canonicalRoot, executorFreeze, seedProblems);
+        if (seedProblems.length > 0) throw new Error(seedProblems.join("; "));
+        const seedPaths = roots.map((filePath) => toPosixRelative(canonicalRoot, filePath));
+        const closure = deriveExecutorFreezePaths(canonicalRoot, seedPaths);
+        io.writeStdout(`${JSON.stringify(closure, null, 2)}\n`);
+        return 0;
+      }
       io.writeStdout("Executor freeze passed with 0 problems.\n");
       return 0;
     }

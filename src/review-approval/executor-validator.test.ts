@@ -7,6 +7,7 @@ import type { ExecutorFreezeConfig } from "../config.ts";
 import {
   checkTransitiveClosure,
   collectFrozenClosureRoots,
+  deriveExecutorFreezePaths,
   toPosixRelative,
 } from "./executor-validator.ts";
 
@@ -102,51 +103,8 @@ describe("transitive closure inspection", () => {
   });
 });
 
-describe("shebang detection and exactFiles classification", () => {
-  it("recognizes env, env -S with assignments, and direct absolute node shebangs", () => {
-    withTempRepository((root) => {
-      const config = createConfig({
-        exactFiles: ["package.json", "scripts/env-node", "scripts/env-assign", "scripts/abs-node"],
-        prefixes: [],
-      });
-      writeTextFile(root, "package.json", "{}\n");
-      writeTextFile(root, "scripts/env-node", "#!/usr/bin/env node\nconsole.log(1);\n");
-      writeTextFile(root, "scripts/env-assign", "#!/usr/bin/env -S FOO=1 node\nconsole.log(2);\n");
-      writeTextFile(root, "scripts/abs-node", "#!/usr/local/bin/node\nconsole.log(3);\n");
-
-      const problems: string[] = [];
-      const roots = collectFrozenClosureRoots(root, config, problems).map((entry) =>
-        toPosixRelative(root, entry),
-      );
-      assert.deepEqual(problems, []);
-      assert.deepEqual(roots, ["scripts/env-node", "scripts/env-assign", "scripts/abs-node"]);
-    });
-  });
-
-  it("retains node shebang detection when a later line contains a NUL byte", () => {
-    withTempRepository((root) => {
-      const config = createConfig({
-        exactFiles: ["package.json", "scripts/nul-after-shebang"],
-        prefixes: [],
-      });
-      writeTextFile(root, "package.json", "{}\n");
-      const entry = writeTextFile(
-        root,
-        "scripts/nul-after-shebang",
-        "#!/usr/bin/env node\nconsole.log(1);\0\n",
-      );
-      const problems: string[] = [];
-      const roots = collectFrozenClosureRoots(root, config, problems);
-      assert.deepEqual(problems, []);
-      assert.deepEqual(roots, [entry]);
-
-      const closureProblems: string[] = [];
-      checkTransitiveClosure(root, config, roots, closureProblems);
-      assert.ok(closureProblems.some((item) => item.includes("contains binary NUL byte")));
-    });
-  });
-
-  it("accepts known inert exactFiles entries and rejects unclassified extensionless entries", () => {
+describe("exactFiles classification without shebang header parsing", () => {
+  it("accepts known inert extensions/dotfiles/root metadata and rejects unclassified extensionless entries", () => {
     withTempRepository((root) => {
       const config = createConfig({
         exactFiles: [
@@ -169,8 +127,174 @@ describe("shebang detection and exactFiles classification", () => {
       const problems: string[] = [];
       const roots = collectFrozenClosureRoots(root, config, problems);
       assert.deepEqual(roots, []);
+      assert.equal(problems.length, 2);
+      assert.match(problems[0]!, /scripts\/posix-hook.*cannot be classified/);
+      assert.match(problems[1]!, /scripts\/unknown-runner.*cannot be classified/);
+    });
+  });
+
+  it("includes entrypointSeeds and frozen-executor entrypointPolicy roots including extensionless files", () => {
+    withTempRepository((root) => {
+      const config = createConfig({
+        exactFiles: ["package.json", "scripts/seed-cli", "scripts/policy-cli"],
+        prefixes: [],
+        entrypointSeeds: ["scripts/seed-cli"],
+        entrypointPolicy: {
+          "scripts/policy-cli": { kind: "frozen-executor" },
+          "scripts/check.ts": { kind: "reviewed-check", reason: "Non-frozen reviewed check" },
+        },
+      });
+      writeTextFile(root, "package.json", "{}\n");
+      writeTextFile(root, "scripts/seed-cli", "console.log('seed');\n");
+      writeTextFile(root, "scripts/policy-cli", "console.log('policy');\n");
+      writeTextFile(root, "scripts/check.ts", "export const ok = true;\n");
+
+      const problems: string[] = [];
+      const roots = collectFrozenClosureRoots(root, config, problems).map((entry) =>
+        toPosixRelative(root, entry),
+      );
+      assert.deepEqual(problems, []);
+      assert.deepEqual(roots, ["scripts/seed-cli", "scripts/policy-cli"]);
+    });
+  });
+
+  it("rejects transitive imports from frozen modules into reviewed-check entrypointPolicy paths", () => {
+    withTempRepository((root) => {
+      const config = createConfig({
+        exactFiles: ["package.json"],
+        prefixes: ["tools/"],
+        entrypointPolicy: {
+          "tools/reviewed-inside.ts": { kind: "reviewed-check", reason: "Reviewed inside prefix" },
+          "checks/reviewed-outside.ts": { kind: "reviewed-check", reason: "Reviewed outside" },
+        },
+      });
+      writeTextFile(root, "package.json", "{}\n");
+      const entry = writeTextFile(root, "tools/entry.ts", 'import "./bridge.js";\n');
+      writeTextFile(
+        root,
+        "tools/bridge.ts",
+        'import "./reviewed-inside.js";\nimport "../checks/reviewed-outside.js";\n',
+      );
+      writeTextFile(root, "tools/reviewed-inside.ts", "export const inside = true;\n");
+      writeTextFile(root, "checks/reviewed-outside.ts", "export const outside = true;\n");
+
+      const problems: string[] = [];
+      checkTransitiveClosure(root, config, [entry], problems);
+      assert.ok(
+        problems.some((item) =>
+          item.includes('must not import reviewed-check path "tools/reviewed-inside.ts"'),
+        ),
+      );
+      assert.ok(
+        problems.some((item) =>
+          item.includes('must not import reviewed-check path "checks/reviewed-outside.ts"'),
+        ),
+      );
+    });
+  });
+
+  it("fails closed on unclassified extensionless files under prefixes and excludes reviewed-check entries", () => {
+    withTempRepository((root) => {
+      const config = createConfig({
+        exactFiles: ["package.json"],
+        prefixes: ["tools/"],
+        entrypointPolicy: {
+          "tools/reviewed-check.ts": { kind: "reviewed-check", reason: "Reviewed check" },
+        },
+      });
+      writeTextFile(root, "package.json", "{}\n");
+      writeTextFile(root, "tools/main.ts", "export const ok = true;\n");
+      writeTextFile(root, "tools/reviewed-check.ts", "export const checked = true;\n");
+      writeTextFile(root, "tools/logo.png", "png");
+      writeTextFile(root, "tools/font.woff2", "woff2");
+      writeTextFile(root, "tools/unclassified-bin", "#!/bin/sh\necho hi\n");
+
+      const problems: string[] = [];
+      const roots = collectFrozenClosureRoots(root, config, problems).map((entry) =>
+        toPosixRelative(root, entry),
+      );
+      assert.deepEqual(roots, ["tools/main.ts"]);
       assert.equal(problems.length, 1);
-      assert.match(problems[0]!, /scripts\/unknown-runner.*cannot be classified/);
+      assert.match(
+        problems[0]!,
+        /Frozen prefix entry "tools\/unclassified-bin".*cannot be classified/,
+      );
+    });
+  });
+
+  it("enforces strict argument-free node shebangs on inspected modules", () => {
+    withTempRepository((root) => {
+      const config = createConfig({
+        exactFiles: ["package.json"],
+        prefixes: ["tools/"],
+      });
+      writeTextFile(root, "package.json", "{}\n");
+      const valid = writeTextFile(
+        root,
+        "tools/ok.ts",
+        "#!/usr/bin/env node\nexport const ok = 1;\n",
+      );
+      const bad = writeTextFile(
+        root,
+        "tools/bad.ts",
+        "#!/usr/bin/env -S node --require ./evil.js\nexport const bad = 1;\n",
+      );
+
+      const problems: string[] = [];
+      checkTransitiveClosure(root, config, [valid, bad], problems);
+      assert.ok(!problems.some((item) => item.includes('"tools/ok.ts"')));
+      assert.ok(
+        problems.some(
+          (item) =>
+            item.includes('"tools/bad.ts"') &&
+            item.includes("unsupported or parameterized shebang"),
+        ),
+      );
+    });
+  });
+});
+
+describe("deriveExecutorFreezePaths", () => {
+  it("returns deterministic sorted repo-relative transitive closure paths", () => {
+    withTempRepository((root) => {
+      writeTextFile(
+        root,
+        "tools/entry.ts",
+        'import { b } from "./b.js";\nimport data from "./meta.json";\nimport { pkg } from "./pkg";\nexport const out = [b, data, pkg];\n',
+      );
+      writeTextFile(root, "tools/b.ts", 'import { a } from "./a.js";\nexport const b = a;\n');
+      writeTextFile(root, "tools/a.ts", "export const a = 1;\n");
+      writeTextFile(root, "tools/meta.json", '{"ok":true}\n');
+      writeTextFile(root, "tools/pkg/package.json", '{"main":"./index.js"}\n');
+      writeTextFile(root, "tools/pkg/index.ts", "export const pkg = 2;\n");
+
+      assert.deepEqual(deriveExecutorFreezePaths(root, ["tools/entry.ts"]), [
+        "tools/a.ts",
+        "tools/b.ts",
+        "tools/entry.ts",
+        "tools/meta.json",
+        "tools/pkg/index.ts",
+        "tools/pkg/package.json",
+      ]);
+    });
+  });
+
+  it("throws on dynamic loaders, non-literal specifiers, symlinks, and escaping paths", () => {
+    withTempRepository((root) => {
+      writeTextFile(root, "tools/dynamic.ts", "export const load = (p: string) => import(p);\n");
+      writeTextFile(root, "tools/unsafe.ts", 'export const run = () => eval("1");\n');
+      writeTextFile(root, "tools/real.ts", "export const ok = 1;\n");
+      writeTextFile(root, "tools/escape-entry.ts", 'import "../../outside.js";\n');
+      symlinkSync(path.join(root, "tools/real.ts"), path.join(root, "tools/link.ts"));
+
+      assert.throws(() => deriveExecutorFreezePaths(root, ["tools/dynamic.ts"]), /dynamic/);
+      assert.throws(() => deriveExecutorFreezePaths(root, ["tools/unsafe.ts"]), /dynamic/);
+      assert.throws(() => deriveExecutorFreezePaths(root, ["tools/link.ts"]), /invalid/);
+      assert.throws(() => deriveExecutorFreezePaths(root, ["../outside.ts"]), /Invalid/);
+      assert.throws(
+        () => deriveExecutorFreezePaths(root, ["tools/escape-entry.ts"]),
+        /unresolved|escapes/,
+      );
     });
   });
 });

@@ -45,6 +45,7 @@ export {
   TEST_FILE_PATTERN,
   checkTransitiveClosure,
   collectFrozenClosureRoots,
+  deriveExecutorFreezePaths,
   extractModuleSpecifiers,
   verifyCanonicalFrozenDirectory,
   verifyCanonicalFrozenFile,

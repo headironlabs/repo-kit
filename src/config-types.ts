@@ -120,6 +120,7 @@ export interface ExecutorFreezeConfig {
   readonly privilegedWorkflowSecrets?: Readonly<Record<string, readonly string[]>>;
   readonly nonPullRequestWorkflows?: readonly string[];
   readonly entrypointPolicy?: Readonly<Record<string, ExecutorEntrypointRule>>;
+  readonly entrypointSeeds?: readonly string[];
   readonly allowedRootFiles?: readonly string[];
   readonly allowedSubdirectoryRoots?: readonly string[];
   readonly protectedRootExact?: readonly string[];

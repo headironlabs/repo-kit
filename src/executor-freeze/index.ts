@@ -9,6 +9,7 @@ export {
   checkTransitiveClosure,
   collectFrozenClosureRoots,
   collectRegularDirectoryFiles,
+  deriveExecutorFreezePaths,
   extractBarePackageName,
   extractModuleSpecifiers,
   hasCanonicalRegularStat,

@@ -1,6 +1,7 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import path from "node:path";
 import type { ExecutorFreezeConfig } from "../config.ts";
+import { assertNormalizedRelativeFilePath } from "../config-validators.ts";
 import { readRegularFileBytesNoFollow } from "../fs-security.ts";
 import { isFrozenExecutorPath } from "./executor-policy.ts";
 import {
@@ -37,7 +38,9 @@ export const TEST_FILE_PATTERN = /\.test\.[cm]?[jt]sx?$/i;
 
 const BINARY_EXTENSION_PATTERN = /\.(?:node|wasm)$/i;
 const INERT_EXTENSION_PATTERN =
-  /\.(?:json|jsonc|ya?ml|toml|lock|md|txt|sh|bash|zsh|sql|css|html|svg)$/i;
+  /\.(?:json|jsonc|ya?ml|toml|lock|md|txt|sh|bash|zsh|sql|css|html|svg|png|jpe?g|webp|otf|woff2?)$/i;
+const STRICT_NODE_SHEBANG_PATTERN =
+  /^#!\s*(?:\/usr\/bin\/env\s+node|\/(?:usr\/)?(?:local\/)?bin\/node)\s*$/;
 const ROOT_METADATA_BASENAMES = new Set([
   "LICENSE",
   "NOTICE",
@@ -46,82 +49,110 @@ const ROOT_METADATA_BASENAMES = new Set([
   "Dockerfile",
   "Procfile",
 ]);
-const POSIX_SHELL_SHEBANG_PATTERN =
-  /^#!(?:\s*\/usr\/bin\/env(?:\s+-S)?\s+|\s*\/(?:[^/\s]+\/)*)(?:sh|bash|zsh|dash)(?:\s|$)/;
-const ENV_VALUE_OPTIONS = new Set(["-u", "--unset", "-C", "--chdir"]);
-const ASSIGNMENT_PREFIX_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const OPEN_NO_FOLLOW_FLAGS =
-  constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+const MAX_SOURCE_BYTES = 2 * 1024 * 1024;
+const DISCOVERY_FREEZE_CONFIG: ExecutorFreezeConfig = {
+  mode: "directory-lock",
+  exactFiles: [],
+  prefixes: [],
+  allowedBareImports: [],
+  frozenPackageJsonScripts: [],
+  allowedRootFiles: [],
+  allowedSubdirectoryRoots: [],
+};
 
-function readFileHeader(filePath: string): string {
-  let descriptor: number | null = null;
-  try {
-    const expected = lstatSync(filePath);
-    if (expected.isSymbolicLink() || !expected.isFile() || expected.nlink > 1) return "";
-    descriptor = openSync(filePath, OPEN_NO_FOLLOW_FLAGS);
-    const opened = fstatSync(descriptor);
-    if (
-      !opened.isFile() ||
-      opened.nlink > 1 ||
-      opened.dev !== expected.dev ||
-      opened.ino !== expected.ino
-    ) {
-      return "";
-    }
-    const buffer = Buffer.alloc(512);
-    const bytesRead = readSync(descriptor, buffer, 0, buffer.length, 0);
-    return buffer.subarray(0, bytesRead).toString("utf8");
-  } catch {
-    return "";
-  } finally {
-    if (descriptor !== null) closeSync(descriptor);
-  }
+function compareCodePoints(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 
-function readFirstHeaderLine(filePath: string): string {
-  const header = readFileHeader(filePath);
-  if (!header) return "";
-  const newlineIndex = header.search(/[\r\n]/);
-  const firstLine = newlineIndex === -1 ? header : header.slice(0, newlineIndex);
-  return firstLine.includes("\0") ? "" : firstLine;
-}
-
-function isNodeShebangLine(firstLine: string): boolean {
-  if (!firstLine.startsWith("#!") || firstLine.includes("\0")) return false;
-  const tokens = firstLine.slice(2).trim().split(/\s+/).filter(Boolean);
-  const executable = tokens[0];
-  if (!executable?.startsWith("/")) return false;
-  const executableName = path.posix.basename(executable);
-  if (executableName === "node") return true;
-  if (executableName !== "env") return false;
-  let afterSeparator = false;
-  for (let index = 1; index < tokens.length; index += 1) {
-    const token = tokens[index]!;
-    if (!afterSeparator && token === "--") afterSeparator = true;
-    else if (!afterSeparator && ENV_VALUE_OPTIONS.has(token)) index += 1;
-    else if (!afterSeparator && (token.startsWith("-") || ASSIGNMENT_PREFIX_PATTERN.test(token))) {
-      continue;
-    } else return path.posix.basename(token) === "node";
-  }
-  return false;
-}
-
-export function hasNodeShebang(filePath: string): boolean {
-  return isNodeShebangLine(readFirstHeaderLine(filePath));
-}
-
-function hasPosixShellShebang(filePath: string): boolean {
-  return POSIX_SHELL_SHEBANG_PATTERN.test(readFirstHeaderLine(filePath));
-}
-
-function isInertFrozenFile(canonicalRoot: string, filePath: string): boolean {
+function hasInertExtensionOrMetadata(canonicalRoot: string, filePath: string): boolean {
   if (INERT_EXTENSION_PATTERN.test(filePath)) return true;
   const baseName = path.basename(filePath);
   if (baseName.startsWith(".")) return true;
-  if (path.dirname(filePath) === canonicalRoot && ROOT_METADATA_BASENAMES.has(baseName)) {
-    return true;
+  return path.dirname(filePath) === canonicalRoot && ROOT_METADATA_BASENAMES.has(baseName);
+}
+
+function readAndExtractSpecifiers(
+  filePath: string,
+  relativePath: string,
+):
+  | { readonly ok: true; readonly extracted: ExtractedModuleSpecifiers }
+  | { readonly ok: false; readonly reason: string } {
+  let rawBuffer: Buffer;
+  try {
+    rawBuffer = readRegularFileBytesNoFollow(filePath, {
+      maxBytes: MAX_SOURCE_BYTES,
+      disallowHardLinks: true,
+      label: relativePath,
+    });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return { ok: false, reason: `cannot be read: ${detail}` };
   }
-  return hasPosixShellShebang(filePath);
+  if (rawBuffer.includes(0)) {
+    return { ok: false, reason: "contains binary NUL byte" };
+  }
+  const sourceText = rawBuffer.toString("utf8");
+  if (sourceText.startsWith("#!")) {
+    const newlineIndex = sourceText.search(/[\r\n]/);
+    const firstLine = newlineIndex === -1 ? sourceText : sourceText.slice(0, newlineIndex);
+    if (!STRICT_NODE_SHEBANG_PATTERN.test(firstLine)) {
+      return { ok: false, reason: "has unsupported or parameterized shebang" };
+    }
+  }
+  return { ok: true, extracted: extractModuleSpecifiers(filePath, sourceText) };
+}
+
+function collectReviewedCheckPaths(config: ExecutorFreezeConfig): Set<string> {
+  const reviewed = new Set<string>();
+  for (const [entryPath, rule] of Object.entries(config.entrypointPolicy ?? {})) {
+    if (rule.kind === "reviewed-check") reviewed.add(entryPath.toLowerCase());
+  }
+  return reviewed;
+}
+
+export function deriveExecutorFreezePaths(
+  repositoryRoot: string,
+  seeds: readonly string[],
+): string[] {
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = realpathSync(repositoryRoot);
+  } catch {
+    throw new Error(`Cannot resolve repository root "${repositoryRoot}"`);
+  }
+  const problems: string[] = [];
+  const rootFiles: string[] = [];
+  const discovered = new Set<string>();
+  for (const seed of seeds) {
+    if (
+      typeof seed !== "string" ||
+      seed.trim().length === 0 ||
+      seed !== seed.trim() ||
+      /[\x00-\x1f\x7f]/.test(seed)
+    ) {
+      throw new Error(`Invalid executor freeze seed path "${String(seed)}"`);
+    }
+    try {
+      assertNormalizedRelativeFilePath(seed, "executor freeze seed");
+    } catch {
+      throw new Error(`Invalid executor freeze seed path "${seed}"`);
+    }
+    const candidate = path.resolve(canonicalRoot, seed);
+    const check = hasCanonicalRegularStat(canonicalRoot, candidate, "file");
+    if (!check.ok) {
+      throw new Error(`Executor freeze seed "${seed}" is invalid (${check.reason})`);
+    }
+    if (BINARY_EXTENSION_PATTERN.test(candidate)) {
+      throw new Error(
+        `Executor freeze seed is uninspectable binary module "${check.relativePath}"`,
+      );
+    }
+    discovered.add(check.relativePath);
+    rootFiles.push(candidate);
+  }
+  walkTransitiveClosure(canonicalRoot, DISCOVERY_FREEZE_CONFIG, rootFiles, problems, discovered);
+  if (problems.length > 0) throw new Error(problems.join("; "));
+  return [...discovered].sort(compareCodePoints);
 }
 
 export function checkTransitiveClosure(
@@ -130,8 +161,20 @@ export function checkTransitiveClosure(
   initialRoots: readonly string[],
   problems: string[],
 ): void {
+  walkTransitiveClosure(canonicalRoot, config, initialRoots, problems);
+}
+
+function walkTransitiveClosure(
+  canonicalRoot: string,
+  config: ExecutorFreezeConfig,
+  initialRoots: readonly string[],
+  problems: string[],
+  discovered?: Set<string>,
+): void {
   if (!verifyCanonicalRoot(canonicalRoot, problems)) return;
+  const checkBareImports = discovered === undefined;
   const allowedBareImports = new Set(config.allowedBareImports);
+  const reviewedCheckPaths = collectReviewedCheckPaths(config);
   const allowedDynamicImportFiles = new Set<string>();
   for (const allowedFile of config.allowedDynamicImportFiles ?? []) {
     if (!isFrozenExecutorPath(allowedFile, config)) {
@@ -166,23 +209,12 @@ export function checkTransitiveClosure(
     const check = hasCanonicalRegularStat(canonicalRoot, currentFile, "file");
     if (!check.ok) continue;
     visited.add(currentFile);
-    let rawBuffer: Buffer;
-    try {
-      rawBuffer = readRegularFileBytesNoFollow(currentFile, {
-        maxBytes: 2 * 1024 * 1024,
-        disallowHardLinks: true,
-        label: check.relativePath,
-      });
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      problems.push(`Frozen module "${check.relativePath}" cannot be read: ${detail}`);
+    const inspected = readAndExtractSpecifiers(currentFile, check.relativePath);
+    if (!inspected.ok) {
+      problems.push(`Frozen module "${check.relativePath}" ${inspected.reason}`);
       continue;
     }
-    if (rawBuffer.includes(0)) {
-      problems.push(`Frozen module "${check.relativePath}" contains binary NUL byte`);
-      continue;
-    }
-    const extracted = extractModuleSpecifiers(currentFile, rawBuffer.toString("utf8"));
+    const { extracted } = inspected;
     const dynamicImportAllowed =
       allowedDynamicImportFiles.has(check.relativePath) && !extracted.hasUnsafeLoaderReference;
     if (
@@ -196,12 +228,14 @@ export function checkTransitiveClosure(
     for (const invalid of extracted.invalidSpecifiers) {
       problems.push(`Frozen module "${check.relativePath}" uses invalid specifier "${invalid}"`);
     }
-    for (const specifier of extracted.bareSpecifiers) {
-      const packageName = extractBarePackageName(specifier)!;
-      if (!allowedBareImports.has(packageName)) {
-        problems.push(
-          `Frozen module "${check.relativePath}" imports unallowlisted package "${packageName}"`,
-        );
+    if (checkBareImports) {
+      for (const specifier of extracted.bareSpecifiers) {
+        const packageName = extractBarePackageName(specifier)!;
+        if (!allowedBareImports.has(packageName)) {
+          problems.push(
+            `Frozen module "${check.relativePath}" imports unallowlisted package "${packageName}"`,
+          );
+        }
       }
     }
     for (const specifier of extracted.localSpecifiers) {
@@ -220,15 +254,31 @@ export function checkTransitiveClosure(
         continue;
       }
       for (const candidate of existing) {
+        const candidateRelative = toPosixRelative(canonicalRoot, candidate);
+        if (reviewedCheckPaths.has(candidateRelative.toLowerCase())) {
+          verifyCanonicalRegularFile(
+            canonicalRoot,
+            canonicalRoot,
+            candidateRelative,
+            `Frozen module "${check.relativePath}"`,
+            problems,
+          );
+          problems.push(
+            `Frozen module "${check.relativePath}" must not import reviewed-check path "${candidateRelative}"`,
+          );
+          continue;
+        }
         const verified = verifyCanonicalFrozenFile(
           canonicalRoot,
           canonicalRoot,
-          toPosixRelative(canonicalRoot, candidate),
+          candidateRelative,
           `Frozen module "${check.relativePath}"`,
           config,
           problems,
         );
-        if (!verified || verified.toLowerCase().endsWith(".json")) continue;
+        if (!verified) continue;
+        discovered?.add(candidateRelative);
+        if (verified.toLowerCase().endsWith(".json")) continue;
         if (BINARY_EXTENSION_PATTERN.test(verified)) {
           problems.push(
             `Frozen module "${check.relativePath}" imports uninspectable binary module "${toPosixRelative(canonicalRoot, verified)}"`,
@@ -246,6 +296,29 @@ export function checkTransitiveClosure(
   }
 }
 
+function classifyFrozenEntry(
+  canonicalRoot: string,
+  verified: string,
+  relativePath: string,
+  sourceLabel: string,
+  handledExplicit: ReadonlySet<string>,
+  closureRoots: string[],
+  problems: string[],
+): void {
+  if (SOURCE_FILE_PATTERN.test(verified)) {
+    if (!closureRoots.includes(verified)) closureRoots.push(verified);
+  } else if (
+    handledExplicit.has(verified) ||
+    hasInertExtensionOrMetadata(canonicalRoot, verified)
+  ) {
+    return;
+  } else {
+    problems.push(
+      `Frozen ${sourceLabel} entry "${relativePath}" cannot be classified as an inspectable JavaScript/TypeScript entrypoint or known inert file`,
+    );
+  }
+}
+
 export function collectFrozenClosureRoots(
   canonicalRoot: string,
   config: ExecutorFreezeConfig,
@@ -258,7 +331,13 @@ export function collectFrozenClosureRoots(
   const addClosureRoot = (filePath: string): void => {
     if (!closureRoots.includes(filePath)) closureRoots.push(filePath);
   };
-  for (const relativePath of explicitEntrypoints) {
+  const reviewedCheckPaths = collectReviewedCheckPaths(config);
+  const configuredRoots = new Set<string>(explicitEntrypoints);
+  for (const seedPath of config.entrypointSeeds ?? []) configuredRoots.add(seedPath);
+  for (const [entryPath, rule] of Object.entries(config.entrypointPolicy ?? {})) {
+    if (rule.kind === "frozen-executor") configuredRoots.add(entryPath);
+  }
+  for (const relativePath of configuredRoots) {
     const verified = verifyCanonicalFrozenFile(
       canonicalRoot,
       canonicalRoot,
@@ -287,15 +366,15 @@ export function collectFrozenClosureRoots(
       problems,
     );
     if (!verified) continue;
-    if (SOURCE_FILE_PATTERN.test(verified) || hasNodeShebang(verified)) {
-      addClosureRoot(verified);
-    } else if (handledExplicit.has(verified) || isInertFrozenFile(canonicalRoot, verified)) {
-      continue;
-    } else {
-      problems.push(
-        `Frozen exactFiles entry "${relativePath}" cannot be classified as an inspectable JavaScript/TypeScript entrypoint or known inert file`,
-      );
-    }
+    classifyFrozenEntry(
+      canonicalRoot,
+      verified,
+      relativePath,
+      "exactFiles",
+      handledExplicit,
+      closureRoots,
+      problems,
+    );
   }
   for (const prefix of config.prefixes) {
     const directoryPath = verifyCanonicalFrozenDirectory(
@@ -307,12 +386,19 @@ export function collectFrozenClosureRoots(
     );
     if (!directoryPath) continue;
     for (const filePath of collectRegularDirectoryFiles(canonicalRoot, directoryPath, problems)) {
-      if (
-        (SOURCE_FILE_PATTERN.test(filePath) && !TEST_FILE_PATTERN.test(filePath)) ||
-        hasNodeShebang(filePath)
-      ) {
-        addClosureRoot(filePath);
+      const relativePath = toPosixRelative(canonicalRoot, filePath);
+      if (TEST_FILE_PATTERN.test(filePath) || reviewedCheckPaths.has(relativePath.toLowerCase())) {
+        continue;
       }
+      classifyFrozenEntry(
+        canonicalRoot,
+        filePath,
+        relativePath,
+        "prefix",
+        handledExplicit,
+        closureRoots,
+        problems,
+      );
     }
   }
   return closureRoots;
