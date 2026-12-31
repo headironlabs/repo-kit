@@ -147,7 +147,7 @@ describe("executor-command-scan regressions", () => {
         [{ label: "glob", workingDirectory: root, command: `node --test "${repeated}"` }],
         problems,
       );
-      assert.deepEqual(problems, []);
+      assert.match(problems.join("\n"), /test glob outside frozen directory/);
     });
   });
 });

@@ -3,6 +3,7 @@ import {
   ENV_ASSIGNMENT_PATTERN,
   EXPORT_DECLARATION_COMMANDS,
   FALLBACK_URL_SCHEME_PATTERN,
+  GLOB_META_PATTERN,
   SCRIPT_TOKEN_PATTERN,
   checkInlineEnvAssignment,
   isCleanSystemBinary,
@@ -13,6 +14,7 @@ import {
   type CommandEntrypointContext,
   type ParsedCommandSegment,
 } from "./executor-command-words.ts";
+import { validateBareCommand } from "./executor-bare-commands.ts";
 import { REPO_ROOT_ACTION_PREFIX } from "./executor-workflow-expressions.ts";
 import { resolveLocalPreloadToken, validateLoaderOperand } from "./executor-preload-target.ts";
 
@@ -91,7 +93,7 @@ function recordNodeEntrypoint(
   workingDirectory: string,
   context: CommandEntrypointContext,
 ): void {
-  if (target.includes("*")) {
+  if (GLOB_META_PATTERN.test(target)) {
     recordDiscoveredToken(target, label, workingDirectory, context, true);
     return;
   }
@@ -392,10 +394,9 @@ function inspectCommandWords(
   const commandName = words[0]!;
   const commandBase = posix.basename(commandName).toLowerCase();
   const args = words.slice(1);
-  if (
-    (commandName.includes("/") || commandName.includes("\\")) &&
-    !isCleanSystemBinary(commandName)
-  ) {
+  const isLocalExecutable =
+    (commandName.includes("/") || commandName.includes("\\")) && !isCleanSystemBinary(commandName);
+  if (isLocalExecutable) {
     recordDiscoveredToken(commandName, label, workingDirectory, context, true);
   }
   const consumedIndices = new Set<number>();
@@ -425,6 +426,16 @@ function inspectCommandWords(
     for (const arg of args) {
       if (ENV_ASSIGNMENT_PATTERN.test(arg)) checkInlineEnvAssignment(arg, label, context.problems);
     }
+  } else {
+    validateBareCommand(
+      commandName,
+      commandBase,
+      args,
+      isLocalExecutable,
+      label,
+      workingDirectory,
+      context,
+    );
   }
   if (skipFallback) return;
   for (let index = 0; index < args.length; index += 1) {

@@ -3,6 +3,7 @@ import { isBuiltin } from "node:module";
 import path from "node:path";
 import { posix } from "node:path";
 import {
+  GLOB_META_PATTERN,
   SCRIPT_TOKEN_PATTERN,
   URL_SCHEME_PATTERN,
   recordDiscoveredToken,
@@ -108,6 +109,7 @@ export function validateLoaderOperand(
   if (
     !value ||
     value.includes("$") ||
+    GLOB_META_PATTERN.test(value) ||
     URL_SCHEME_PATTERN.test(value) ||
     value.split(/[\\/]/).includes("..")
   ) {

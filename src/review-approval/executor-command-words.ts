@@ -34,6 +34,7 @@ export const EXPORT_DECLARATION_COMMANDS = new Set(["export", "declare", "typese
 export const SCRIPT_TOKEN_PATTERN =
   /^[A-Za-z0-9_.*@+-]+(?:\/[A-Za-z0-9_.*@+-]+)*\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|sh)$/i;
 export const FALLBACK_URL_SCHEME_PATTERN = /^(?:file|data):/i;
+export const GLOB_META_PATTERN = /[*?[]/;
 
 function hasTestOrSpecMarker(filePath: string): boolean {
   const lastSlashIndex = filePath.lastIndexOf("/");
@@ -41,6 +42,16 @@ function hasTestOrSpecMarker(filePath: string): boolean {
     lastSlashIndex === -1 ? filePath : filePath.slice(lastSlashIndex + 1)
   ).toLowerCase();
   return (baseName.includes(".test.") || baseName.includes(".spec.")) && !baseName.endsWith(".");
+}
+
+function extractStaticGlobDirectory(normalizedToken: string): string {
+  const parts = normalizedToken.split("/");
+  const staticParts: string[] = [];
+  for (const part of parts) {
+    if (GLOB_META_PATTERN.test(part)) break;
+    staticParts.push(part);
+  }
+  return staticParts.join("/");
 }
 export const URL_SCHEME_PATTERN = /^(?:file|data|https?):/i;
 const SYSTEM_BINARY_PATH_PATTERN = /^\/(?:usr\/(?:local\/)?)?bin\/[A-Za-z0-9._+-]+$/;
@@ -116,6 +127,22 @@ const FIND_EXEC_FLAGS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
 const SAFE_ENV_BOOLEAN_FLAGS = new Set(["-i", "--ignore-environment", "-0", "--null"]);
 const SAFE_ENV_VALUE_FLAGS = new Set(["-u", "--unset"]);
 
+function hasGroupAfterPipe(command: string, pipeIndex: number): boolean {
+  let probe = pipeIndex + 1;
+  while (" \t".includes(command[probe] ?? "\0")) probe += 1;
+  return "({".includes(command[probe] ?? "\0");
+}
+
+function isDoubleQuoteEscapable(nextCharacter: string | undefined): boolean {
+  return (
+    nextCharacter === "$" ||
+    nextCharacter === "`" ||
+    nextCharacter === '"' ||
+    nextCharacter === "\\" ||
+    nextCharacter === "\n"
+  );
+}
+
 export function splitCommandSegments(
   command: string,
   label: string,
@@ -135,8 +162,7 @@ export function splitCommandSegments(
   const flushWord = (): void => {
     if (!hasWord) return;
     words.push(current);
-    current = "";
-    hasWord = false;
+    [current, hasWord] = ["", false];
   };
   const dropDescriptorOrFlushWord = (): void => {
     if (hasWord && /^[0-9]+$/.test(current)) [current, hasWord] = ["", false];
@@ -145,9 +171,7 @@ export function splitCommandSegments(
   const flushSegment = (nextPipedIn: boolean): void => {
     flushWord();
     if (words.length > 0 || hasStdinInput) segments.push({ words, pipedIn, hasStdinInput });
-    words = [];
-    pipedIn = nextPipedIn;
-    hasStdinInput = false;
+    [words, pipedIn, hasStdinInput] = [[], nextPipedIn, false];
   };
 
   for (let index = 0; index < command.length; index += 1) {
@@ -173,10 +197,14 @@ export function splitCommandSegments(
     }
     if (quote === "double") {
       if (character === "\\") {
-        escaped = true;
+        if (isDoubleQuoteEscapable(command[index + 1])) escaped = true;
+        else current += character;
       } else if (character === '"') {
         quote = "none";
       } else {
+        if (character === "`" || (character === "$" && command[index + 1] === "(")) {
+          problems.push(`${label} uses disallowed command substitution`);
+        }
         current += character;
       }
       continue;
@@ -199,35 +227,39 @@ export function splitCommandSegments(
       flushWord();
       continue;
     }
-    if ("\n;)".includes(character) || character === "`") {
+    if (character === "`" || ("$<>".includes(character) && command[index + 1] === "(")) {
+      problems.push(`${label} uses disallowed command substitution`);
       flushSegment(false);
-      if (character === "\n") {
-        index = finishHeredocLine(command, index, heredocState, label, problems);
-      }
       continue;
     }
-    if (
-      character === "(" ||
-      ((character === "{" || character === "}") && !words.length && !hasWord)
-    ) {
+    if ("\n;)".includes(character)) {
+      flushSegment(false);
+      if (character === "\n")
+        index = finishHeredocLine(command, index, heredocState, label, problems);
+      continue;
+    }
+    if (character === "(" || ("{}".includes(character) && !words.length && !hasWord)) {
       flushSegment(character === "}" ? false : pipedIn);
       continue;
     }
+    if (character === "&" && command[index + 1] === ">") {
+      flushWord();
+      index = skipRedirectionTarget(
+        command,
+        index + (command[index + 2] === ">" ? 3 : 2),
+        label,
+        problems,
+      );
+      continue;
+    }
     if (character === "&") {
-      if (command[index + 1] === ">") {
-        flushWord();
-        index += 1;
-        if (command[index + 1] === ">") index += 1;
-        index = skipRedirectionTarget(command, index + 1, label, problems);
-        continue;
-      }
       if (command[index + 1] === "&") index += 1;
       flushSegment(false);
       continue;
     }
     if (character === ">") {
       dropDescriptorOrFlushWord();
-      if (command[index + 1] === ">" || command[index + 1] === "&") index += 1;
+      if (">&".includes(command[index + 1] ?? "\0")) index += 1;
       index = skipRedirectionTarget(command, index + 1, label, problems);
       continue;
     }
@@ -236,9 +268,7 @@ export function splitCommandSegments(
         index += 1;
         flushSegment(false);
       } else {
-        let probe = index + 1;
-        while (command[probe] === " " || command[probe] === "\t") probe += 1;
-        if (command[probe] === "(" || command[probe] === "{") {
+        if (hasGroupAfterPipe(command, index)) {
           problems.push(`${label} uses disallowed pipeline into group or subshell`);
         }
         flushSegment(true);
@@ -420,14 +450,22 @@ export function recordDiscoveredToken(
     return;
   }
   const normalizedToken = resolved.normalized;
-  if (rawToken.includes("*")) {
+  if (GLOB_META_PATTERN.test(rawToken)) {
     const isSafeTestGlob =
       hasTestOrSpecMarker(normalizedToken) &&
       !path.isAbsolute(normalizedToken) &&
       !normalizedToken.startsWith("../") &&
       !normalizedToken.includes("/../");
     if (!isSafeTestGlob) {
-      context.problems.push(`${label} uses unsupported wildcard script token "${rawToken}"`);
+      context.problems.push(`${label} uses disallowed wildcard path "${rawToken}"`);
+      return;
+    }
+    const staticDirectory = extractStaticGlobDirectory(normalizedToken);
+    if (
+      !staticDirectory ||
+      !isFrozenTestWorkingDirectory(path.resolve(workingDirectory, staticDirectory), context)
+    ) {
+      context.problems.push(`${label} uses test glob outside frozen directory: "${rawToken}"`);
     }
     return;
   }
