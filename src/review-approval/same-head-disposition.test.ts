@@ -68,7 +68,7 @@ function makeSummaryBody(options?: {
   };
 }): string {
   const codeCompletedAt = options?.codeCompletedAt ?? "2026-12-27T01:00:00Z";
-  const secAt = options?.securityReview?.completedAt ?? "2026-12-27T01:00:00Z";
+  const securityCompletedAt = options?.securityReview?.completedAt ?? "2026-12-27T01:00:00Z";
   const payload = {
     code_review: {
       commit_sha: HEAD_SHA,
@@ -93,7 +93,7 @@ function makeSummaryBody(options?: {
     `| 📝 **Code Review** | ✅ **Completed** <relative-time datetime="${codeCompletedAt}">${codeCompletedAt}</relative-time> |`,
     ...(options?.securityReview
       ? [
-          `| 🔒 **Security Review** | ✅ **Completed** <relative-time datetime="${secAt}">${secAt}</relative-time> |`,
+          `| 🔒 **Security Review** | ✅ **Completed** <relative-time datetime="${securityCompletedAt}">${securityCompletedAt}</relative-time> |`,
         ]
       : []),
   ].join("\n");
@@ -212,13 +212,13 @@ describe("same-head Codex code review disposition acceptance", () => {
       `**Reviewed commit:** \`${SHORT_HEAD}\``,
     ].join("\n");
     const oldSha = "b".repeat(40);
-    const oldSecReview = makeHeadReview({ id: "PRR_old_sec", commitOid: oldSha });
-    const oldSecThread = makeThread({
-      id: "PRRT_old_sec",
+    const oldSecurityReview = makeHeadReview({ id: "PRR_old_security", commitOid: oldSha });
+    const oldSecurityThread = makeThread({
+      id: "PRRT_old_security",
       comments: [
         makeComment({
-          id: "PRRC_old_sec",
-          pullRequestReviewId: "PRR_old_sec",
+          id: "PRRC_old_security",
+          pullRequestReviewId: "PRR_old_security",
           body: "<!-- codex-security-review-finding:v1 -->\nHistorical finding",
         }),
         makeReply({ id: "PRRC_old_reply" }),
@@ -234,12 +234,12 @@ describe("same-head Codex code review disposition acceptance", () => {
           commentBody: makeSummaryBody(),
           operatorActorIds: [OPERATOR_ID],
           headReviews: [
-            oldSecReview,
+            oldSecurityReview,
             makeHeadReview(),
-            makeHeadReview({ id: "PRR_sec", body: cleanSecurityBody, commentsTotalCount: 0 }),
+            makeHeadReview({ id: "PRR_security", body: cleanSecurityBody, commentsTotalCount: 0 }),
           ],
           headThreads: [
-            oldSecThread,
+            oldSecurityThread,
             makeThread({}, { body: "Deferred to the follow-up boundary cleanup slice." }),
           ],
         },
@@ -276,7 +276,7 @@ describe("same-head Codex code review security and actor rejections", () => {
             id: "PRRT_unlinked_security",
             comments: [
               makeComment({
-                id: "PRRC_sec",
+                id: "PRRC_security",
                 pullRequestReviewId: null,
                 body: "<!-- codex-security-review-finding:v1 -->\nUnlinked finding",
               }),
@@ -288,7 +288,7 @@ describe("same-head Codex code review security and actor rejections", () => {
         headReviews: [
           makeHeadReview(),
           makeHeadReview({
-            id: "PRR_sec",
+            id: "PRR_security",
             body: cleanSecurityBody,
             commentsTotalCount: 0,
             includesCreatedEdit: true,
@@ -299,7 +299,7 @@ describe("same-head Codex code review security and actor rejections", () => {
         headReviews: [
           makeHeadReview(),
           makeHeadReview({
-            id: "PRR_sec",
+            id: "PRR_security",
             body: cleanSecurityBody,
             commentsTotalCount: 0,
             state: "CHANGES_REQUESTED",
@@ -309,14 +309,14 @@ describe("same-head Codex code review security and actor rejections", () => {
       {
         headReviews: [
           makeHeadReview(),
-          makeHeadReview({ id: "PRR_sec", body: cleanSecurityBody, commentsTotalCount: 1 }),
+          makeHeadReview({ id: "PRR_security", body: cleanSecurityBody, commentsTotalCount: 1 }),
         ],
       },
       {
         headReviews: [
           makeHeadReview(),
           makeHeadReview({
-            id: "PRR_sec",
+            id: "PRR_security",
             body: `${cleanSecurityBody}\nExtra prose`,
             commentsTotalCount: 0,
           }),
@@ -326,7 +326,7 @@ describe("same-head Codex code review security and actor rejections", () => {
         headReviews: [
           makeHeadReview({ id: "PRR_other", commitOid: COLLIDING_OTHER_SHA }),
           makeHeadReview(),
-          makeHeadReview({ id: "PRR_sec", body: cleanSecurityBody, commentsTotalCount: 0 }),
+          makeHeadReview({ id: "PRR_security", body: cleanSecurityBody, commentsTotalCount: 0 }),
         ],
       },
     ]);
