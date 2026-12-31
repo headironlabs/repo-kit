@@ -78,6 +78,7 @@ describe("entrypoint-closure security hardening", () => {
         ["prettier-plugin", "prettier --plugin ./evil.js", /disallowed prettier config or plugin/],
         ["md-config", "markdownlint-cli2 --ConfigPointer x", /disallowed markdownlint-cli2 config/],
         ["tsc-build", "tsc -b", /disallowed tsc flag/],
+        ["tsc-build-eq", "tsc --build=true", /disallowed tsc flag/],
         ["sub-double", 'VALUE="$(node mutable.js)" node scripts/frozen.js', /command substitution/],
         ["sub-tick", 'VALUE="`node mutable.js`" node scripts/frozen.js', /command substitution/],
         ["sub-bare", "VALUE=$(node mutable.js) node scripts/frozen.js", /command substitution/],

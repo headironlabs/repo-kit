@@ -178,7 +178,13 @@ function validateTypeScriptCompiler(
       context.problems.push(`${label} uses disallowed tsc argument "${arg}"`);
       return;
     }
-    if (arg === "-b" || arg === "--build" || arg === "--init") {
+    if (
+      arg === "-b" ||
+      arg === "--build" ||
+      arg.startsWith("--build=") ||
+      arg === "--init" ||
+      arg.startsWith("--init=")
+    ) {
       context.problems.push(`${label} uses disallowed tsc flag "${arg}"`);
       return;
     }
