@@ -1,3 +1,8 @@
+import {
+  fetchCodexSameHeadEvidence,
+  matchesHeadPrefix,
+  shouldFetchSameHeadEvidence,
+} from "./codex-same-head-evidence.ts";
 import * as gh from "./github-client.ts";
 import {
   isUneditedComment,
@@ -6,7 +11,15 @@ import {
   type CodexReceiptEvidence,
 } from "./provider-codex.ts";
 import type { CubicCheckRunEvidence, CubicReviewReportEvidence } from "./provider-cubic.ts";
-import { CODEX_BOT_USER_ID, CUBIC_APP_ID, CUBIC_BOT_USER_ID } from "./thread-policy.ts";
+import {
+  CODEX_BOT_USER_ID,
+  CUBIC_APP_ID,
+  CUBIC_BOT_USER_ID,
+  type CodexHeadReviewEvidence,
+  type CodexHeadThreadEvidence,
+} from "./thread-policy.ts";
+
+export { fetchCodexSameHeadEvidence, shouldFetchSameHeadEvidence };
 
 type JsonObject = Record<string, unknown>;
 type Options = gh.GitHubRequestOptions;
@@ -16,6 +29,8 @@ export interface ProviderEvidenceSnapshot {
     readonly commentBody: string | null;
     readonly codeReceipt: CodexReceiptEvidence | null;
     readonly securityReceipt: CodexReceiptEvidence | null;
+    readonly headReviews?: readonly CodexHeadReviewEvidence[];
+    readonly headThreads?: readonly CodexHeadThreadEvidence[];
   };
   readonly cubic: {
     readonly checkRun: CubicCheckRunEvidence | null;
@@ -123,11 +138,7 @@ function selectReceipt(
   list: readonly CodexReceiptEvidence[],
   headSha: string,
 ): CodexReceiptEvidence | null {
-  const matches = list.filter((receipt) =>
-    receipt.commitPrefix.length === 40
-      ? receipt.commitPrefix === headSha
-      : headSha.startsWith(receipt.commitPrefix),
-  );
+  const matches = list.filter((receipt) => matchesHeadPrefix(receipt.commitPrefix, headSha));
   return matches.length > 0
     ? (matches.find((receipt) => receipt.edited === true) ?? matches[matches.length - 1]!)
     : (list[list.length - 1] ?? null);
@@ -305,6 +316,16 @@ export async function fetchProviderEvidence(
       edited,
     });
   }
+  const selectedCodeReceipt = selectReceipt(codeReceipts, headSha);
+  const fetchSameHead = shouldFetchSameHeadEvidence(
+    commentBody,
+    selectedCodeReceipt,
+    reviews.items,
+    headSha,
+  );
+  const sameHead = fetchSameHead
+    ? await fetchCodexSameHeadEvidence(repository, pullRequestNumber, options)
+    : null;
   const cubicRuns = checkRuns.filter(
     (run) =>
       run.appId === CUBIC_APP_ID &&
@@ -324,12 +345,10 @@ export async function fetchProviderEvidence(
   return {
     codex: {
       commentBody,
-      codeReceipt: selectReceipt(codeReceipts, headSha),
+      codeReceipt: selectedCodeReceipt,
       securityReceipt: selectReceipt(securityReceipts, headSha),
+      ...(sameHead ?? {}),
     },
-    cubic: {
-      checkRun: cubicRuns[cubicRuns.length - 1] ?? null,
-      reviewReport,
-    },
+    cubic: { checkRun: cubicRuns[cubicRuns.length - 1] ?? null, reviewReport },
   };
 }
