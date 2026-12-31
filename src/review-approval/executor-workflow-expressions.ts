@@ -1,37 +1,18 @@
 import path from "node:path";
-import { unwrapCommandSegment } from "./executor-shell-unwrap.ts";
-import { tokenizeShellEvents } from "./executor-shell.ts";
-import {
-  isInsideCanonicalRoot,
-  toPosixRelative,
-  verifyCanonicalFrozenDirectory,
-} from "./executor-validator.ts";
+import { isInsideCanonicalRoot, verifyCanonicalFrozenDirectory } from "./executor-validator.ts";
 
 export interface LocalActionContext {
   readonly actionRelative: string;
   readonly actionDirectory: string;
 }
 
-export interface ExpressionFoldActionOptions {
-  readonly canonicalRoot: string;
-  readonly stepDirectory: string;
-  readonly actionContext: LocalActionContext;
-  readonly prefixDotSlash: boolean;
-}
-
-type QuoteMode = "none" | "single" | "ansiSingle" | "double";
-
 const ACTION_PATH_EXPRESSION_PATTERN =
   /^github\s*(?:\.\s*action_path|\[\s*['"]action_path['"]\s*])$/i;
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
 const UNSAFE_RELATIVE_TARGET_PATTERN = /[\x00-\x1f\x7f\\?#%]/;
 const SAFE_SUBSTITUTED_PATH_PATTERN = /^[A-Za-z0-9._/@:+-]+$/;
-const BARE_ACTION_PATH_VAR = "$GITHUB_ACTION_PATH";
-const BRACED_ACTION_PATH_PREFIX = "${GITHUB_ACTION_PATH";
 const IMMUTABLE_COMMIT_SHA_PATTERN = /@[0-9a-f]{40}$/;
 const IMMUTABLE_IMAGE_DIGEST_PATTERN = /@sha256:[0-9a-f]{64}$/;
-const DIRECTORY_CHANGE_COMMANDS = new Set(["cd", "pushd", "popd", "source", "."]);
-const INLINE_DIR_CHANGE_PATTERN = /(?:^|[\s;&|(`])(?:cd|pushd|popd|source|\.)(?:\s|$)/;
 const WORKFLOW_DIRECTORY_PREFIX = ".github/workflows/";
 
 const failNull = (problems: string[], message: string): null => (problems.push(message), null);
@@ -93,29 +74,6 @@ export function validateUsesValue(
   return relativePath ? { kind: "local", relativePath } : null;
 }
 
-function computeSubstitutedActionPath(
-  canonicalRoot: string,
-  baseDirectory: string,
-  actionContext: LocalActionContext,
-  prefixDotSlash: boolean,
-): string | null {
-  const baseRelative = toPosixRelative(canonicalRoot, baseDirectory);
-  const rawRelative = baseRelative
-    ? path.posix.relative(baseRelative, actionContext.actionRelative)
-    : actionContext.actionRelative;
-  const normalized = rawRelative || ".";
-  if (!SAFE_SUBSTITUTED_PATH_PATTERN.test(normalized)) return null;
-  if (
-    !prefixDotSlash ||
-    normalized === "." ||
-    normalized.startsWith("./") ||
-    normalized.startsWith("../")
-  ) {
-    return normalized;
-  }
-  return `./${normalized}`;
-}
-
 export function findBalancedExpressionEnd(source: string, startIndex: number): number {
   let inSingleQuote = false;
   for (let index = startIndex; index < source.length; index += 1) {
@@ -133,190 +91,38 @@ export function findBalancedExpressionEnd(source: string, startIndex: number): n
   return -1;
 }
 
-function parseActionPathVariable(
-  source: string,
-  index: number,
-  label: string,
-  problems: string[],
-): { readonly matched: true; readonly nextIndex: number } | { readonly matched: false } | null {
-  if (source.startsWith(BRACED_ACTION_PATH_PREFIX, index)) {
-    const afterCharacter = source[index + BRACED_ACTION_PATH_PREFIX.length];
-    if (afterCharacter === "}") {
-      return { matched: true, nextIndex: index + BRACED_ACTION_PATH_PREFIX.length };
-    }
-    if (afterCharacter !== undefined && /[A-Za-z0-9_]/.test(afterCharacter)) {
-      return { matched: false };
-    }
-    return failNull(
-      problems,
-      `${label} uses unsupported parameter expansion on GITHUB_ACTION_PATH`,
-    );
-  }
-  if (source.startsWith(BARE_ACTION_PATH_VAR, index)) {
-    const afterCharacter = source[index + BARE_ACTION_PATH_VAR.length];
-    if (afterCharacter === undefined || !/[A-Za-z0-9_]/.test(afterCharacter)) {
-      return { matched: true, nextIndex: index + BARE_ACTION_PATH_VAR.length - 1 };
-    }
-  }
-  return { matched: false };
-}
-
-function hasDirectoryChangeBeforeActionPath(
-  markedText: string,
-  marker: string,
-  label: string,
-  problems: string[],
-): boolean {
-  let sawDirectoryChange = false;
-  for (const event of tokenizeShellEvents(markedText)) {
-    if (event.kind === "syntaxError") {
-      problems.push(`${label} shell syntax error near action path: ${event.message}`);
-      return true;
-    }
-    if (event.kind !== "segment") continue;
-    const unwrapped = unwrapCommandSegment(event.tokens);
-    const hasMarker = event.tokens.some((token) => token.value.includes(marker));
-    const hasInlineDirectoryChange = event.tokens.some(
-      (token) =>
-        token.hadDynamicExpansion &&
-        token.value.includes(marker) &&
-        INLINE_DIR_CHANGE_PATTERN.test(token.value),
-    );
-    if (hasMarker && (sawDirectoryChange || hasInlineDirectoryChange)) {
-      problems.push(`${label} must not reference github.action_path after changing directory`);
-      return true;
-    }
-    const commandName = unwrapped.tokens[0]?.value;
-    if (commandName !== undefined && DIRECTORY_CHANGE_COMMANDS.has(commandName)) {
-      sawDirectoryChange = true;
-    }
-  }
-  return false;
-}
-
-function advanceQuoteState(
+export function substituteActionPathExpressions(
   rawText: string,
-  index: number,
-  state: { quoteMode: QuoteMode; escaped: boolean; inComment: boolean },
-): void {
-  const character = rawText[index]!;
-  if (state.inComment) {
-    if (character === "\n") state.inComment = false;
-  } else if (state.escaped) {
-    state.escaped = false;
-  } else if (state.quoteMode === "single") {
-    if (character === "'") state.quoteMode = "none";
-  } else if (state.quoteMode === "ansiSingle") {
-    if (character === "\\") state.escaped = true;
-    else if (character === "'") state.quoteMode = "none";
-  } else if (state.quoteMode === "double") {
-    if (character === "\\") state.escaped = true;
-    else if (character === '"') state.quoteMode = "none";
-  } else if (character === "\\") {
-    state.escaped = true;
-  } else if (character === "'") {
-    state.quoteMode = "single";
-  } else if (character === '"') {
-    state.quoteMode = "double";
-  } else if (character === "#" && (index === 0 || /[\s;&|()]/.test(rawText[index - 1]!))) {
-    state.inComment = true;
-  }
-}
-
-export function foldGitHubExpressions(
-  rawText: string,
+  actionContext: LocalActionContext,
   label: string,
   problems: string[],
-  actionOptions?: ExpressionFoldActionOptions,
 ): string | null {
-  let actionReplacement: string | null = null;
-  if (actionOptions) {
-    actionReplacement = computeSubstitutedActionPath(
-      actionOptions.canonicalRoot,
-      actionOptions.stepDirectory,
-      actionOptions.actionContext,
-      actionOptions.prefixDotSlash,
-    );
-    if (actionReplacement === null) {
-      return failNull(problems, `${label} local action path contains unsupported shell characters`);
-    }
+  const actionReplacement = actionContext.actionRelative || ".";
+  if (!SAFE_SUBSTITUTED_PATH_PATTERN.test(actionReplacement)) {
+    return failNull(problems, `${label} local action path contains unsupported characters`);
   }
-  let marker = "__GHA_ACTION_PATH_MARKER__";
-  while (rawText.includes(marker)) marker += "_X";
   let output = "";
-  let markedOutput = "";
-  let usedActionPath = false;
-  const quoteState: { quoteMode: QuoteMode; escaped: boolean; inComment: boolean } = {
-    quoteMode: "none",
-    escaped: false,
-    inComment: false,
-  };
   for (let index = 0; index < rawText.length; index += 1) {
-    const character = rawText[index]!;
     if (rawText.startsWith("${{", index)) {
       const endIndex = findBalancedExpressionEnd(rawText, index + 3);
       if (endIndex === -1) {
         return failNull(problems, `${label} contains unclosed GitHub Actions expression`);
       }
       const innerExpression = rawText.slice(index + 3, endIndex).trim();
-      const inSingleQuote =
-        quoteState.quoteMode === "single" || quoteState.quoteMode === "ansiSingle";
-      if (actionReplacement !== null && ACTION_PATH_EXPRESSION_PATTERN.test(innerExpression)) {
-        output += actionReplacement;
-        markedOutput += marker;
-        usedActionPath = true;
-      } else if (inSingleQuote && !quoteState.inComment) {
+      if (innerExpression.includes("${{")) {
+        return failNull(problems, `${label} contains nested GitHub Actions expression`);
+      }
+      if (!ACTION_PATH_EXPRESSION_PATTERN.test(innerExpression)) {
         return failNull(
           problems,
-          `${label} embeds dynamic GitHub Actions expression inside single quotes`,
+          `${label} uses disallowed GitHub Actions expression "${innerExpression}"`,
         );
-      } else {
-        output += "$__GHA_EXPR__";
-        markedOutput += "$__GHA_EXPR__";
       }
+      output += actionReplacement;
       index = endIndex + 1;
-      quoteState.escaped = false;
       continue;
     }
-    const inAnySingle = quoteState.quoteMode === "single" || quoteState.quoteMode === "ansiSingle";
-    if (
-      actionReplacement !== null &&
-      !inAnySingle &&
-      !quoteState.inComment &&
-      !quoteState.escaped
-    ) {
-      const parsedVariable = parseActionPathVariable(rawText, index, label, problems);
-      if (parsedVariable === null) return null;
-      if (parsedVariable.matched) {
-        output += actionReplacement;
-        markedOutput += marker;
-        usedActionPath = true;
-        index = parsedVariable.nextIndex;
-        continue;
-      }
-    }
-    if (
-      quoteState.quoteMode === "none" &&
-      !quoteState.inComment &&
-      !quoteState.escaped &&
-      rawText.startsWith("$'", index)
-    ) {
-      output += "$'";
-      markedOutput += "$'";
-      quoteState.quoteMode = "ansiSingle";
-      index += 1;
-      continue;
-    }
-    output += character;
-    markedOutput += character;
-    advanceQuoteState(rawText, index, quoteState);
-  }
-  if (
-    usedActionPath &&
-    actionOptions?.prefixDotSlash &&
-    hasDirectoryChangeBeforeActionPath(markedOutput, marker, label, problems)
-  ) {
-    return null;
+    output += rawText[index]!;
   }
   return output;
 }
@@ -338,12 +144,7 @@ export function resolveWorkingDirectory(
   }
   let candidate = rawDirectory;
   if (actionContext) {
-    const substituted = foldGitHubExpressions(candidate, label, problems, {
-      canonicalRoot,
-      stepDirectory: canonicalRoot,
-      actionContext,
-      prefixDotSlash: false,
-    });
+    const substituted = substituteActionPathExpressions(candidate, actionContext, label, problems);
     if (substituted === null) return null;
     candidate = substituted;
   }

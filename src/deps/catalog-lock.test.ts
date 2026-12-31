@@ -7,17 +7,9 @@ import test from "node:test";
 import { MANAGED_TOOLS, resolveHostRelease, resolveToolSpec } from "./catalog.ts";
 import { assertRegularDirectory, withInstallLock } from "./install-lock.ts";
 
-test("MANAGED_TOOLS pins 7 tools with 56 valid SHA-256 digests", () => {
+test("MANAGED_TOOLS pins 6 tools with 48 valid SHA-256 digests", () => {
   const names = Object.keys(MANAGED_TOOLS).sort();
-  assert.deepEqual(names, [
-    "actionlint",
-    "gitleaks",
-    "lychee",
-    "pnpm",
-    "shellcheck",
-    "shfmt",
-    "zizmor",
-  ]);
+  assert.deepEqual(names, ["actionlint", "gitleaks", "lychee", "pnpm", "shellcheck", "zizmor"]);
   let digestCount = 0;
   for (const spec of Object.values(MANAGED_TOOLS)) {
     const archiveFormat = spec.archiveFormat ?? "tar.gz";
@@ -38,7 +30,7 @@ test("MANAGED_TOOLS pins 7 tools with 56 valid SHA-256 digests", () => {
       digestCount += 2;
     }
   }
-  assert.equal(digestCount, 56);
+  assert.equal(digestCount, 48);
 });
 
 test("resolveToolSpec, resolveHostRelease, and matchVersion validate inputs strictly", () => {
@@ -60,9 +52,6 @@ test("resolveToolSpec, resolveHostRelease, and matchVersion validate inputs stri
   assert.equal(MANAGED_TOOLS.pnpm.matchVersion("12.24.0\n", "12.25.1"), false);
   assert.equal(MANAGED_TOOLS.actionlint.matchVersion("1.7.12\nbuilt with go\n", "1.7.12"), true);
   assert.equal(MANAGED_TOOLS.lychee.matchVersion("lychee 0.24.2\n", "0.24.2"), true);
-  assert.equal(MANAGED_TOOLS.shfmt.matchVersion("v3.15.0\n", "3.15.0"), true);
-  assert.equal(MANAGED_TOOLS.shfmt.matchVersion("v3.15.0-rc1\n", "3.15.0"), false);
-  assert.equal(MANAGED_TOOLS.shfmt.matchVersion("v3.14.0\n", "3.15.0"), false);
 });
 
 test("assertRegularDirectory rejects symlinks and regular files", () => {

@@ -17,7 +17,6 @@ import {
 import {
   checkEnvironmentMapping,
   compareDeterministicNames,
-  foldGitHubExpressions,
   inspectLocalAction,
   isLocalWorkflowUsesPath,
   readStrictYamlFile,
@@ -406,31 +405,14 @@ function validateStepList(
     ) {
       continue;
     }
-    if (
-      !validateCanonicalRunCommand(
-        state,
-        rawStep.run,
-        stepDirectory,
-        stepLabel,
-        actionContext,
-        requiresRecursiveCheck,
-        new Set(),
-      )
-    ) {
-      continue;
-    }
-    foldGitHubExpressions(
+    validateCanonicalRunCommand(
+      state,
       rawStep.run,
+      stepDirectory,
       stepLabel,
-      state.problems,
-      actionContext
-        ? {
-            canonicalRoot: state.canonicalRoot,
-            stepDirectory,
-            actionContext,
-            prefixDotSlash: true,
-          }
-        : undefined,
+      actionContext,
+      requiresRecursiveCheck,
+      new Set(),
     );
   }
 }
