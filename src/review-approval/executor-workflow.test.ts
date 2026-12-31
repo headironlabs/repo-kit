@@ -585,7 +585,23 @@ jobs:
             frozenPackageJsonScripts: ["check:preflight"],
           }),
         ),
-        ['without "package.json" in exactFiles'],
+        ['without "package.json" in exactFiles', "zero mutable code directories"],
+      );
+      expectProblems(
+        validateExecutorFreeze(
+          root,
+          createConfiguration({
+            mode: "directory-lock",
+            allowedSubdirectoryRoots: ["src"],
+            exactFiles: ["package.json"],
+            prefixes: [".github/", "scripts/", "tools/"],
+            frozenPackageJsonScripts: ["check:preflight"],
+          }),
+        ),
+        [
+          'step #1 must use canonical "node <frozen-script>", "node --run=<frozen-package-script>", or (in directory-lock mode with zero mutable code directories)',
+          'step #2 must use canonical "node <frozen-script>", "node --run=<frozen-package-script>", or (in directory-lock mode with zero mutable code directories)',
+        ],
       );
       writeTextFile(
         root,

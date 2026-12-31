@@ -57,7 +57,7 @@ const PNPM_WRAPPER_INSTALL_PATTERN =
 const PNPM_WRAPPER_RUN_PATTERN = /^bash ([A-Za-z0-9_./-]+\/pnpm\.sh) run ([A-Za-z0-9:_-]+)$/;
 const UBUNTU_RUNNER_PATTERN = /^ubuntu-/i;
 const CANONICAL_RUN_ERROR =
-  'must use canonical "node <frozen-script>", "node --run=<frozen-package-script>", or (in directory-lock mode) "bash <frozen-prefix>/pnpm.sh install|run ..."';
+  'must use canonical "node <frozen-script>", "node --run=<frozen-package-script>", or (in directory-lock mode with zero mutable code directories) "bash <frozen-prefix>/pnpm.sh install|run ..."';
 
 function isSafeRelativeEntrypoint(target: string): boolean {
   if (!target || target.startsWith("/") || target.endsWith("/")) return false;
@@ -82,20 +82,14 @@ function hasZeroMutableCodeDirectories(config: ExecutorFreezeConfig): boolean {
   });
   if (!covered) return false;
   const rootFiles = config.allowedRootFiles ?? DEFAULT_ALLOWED_ROOT_FILES;
-  const protectedExact = new Set([
-    "package.json",
-    "LICENSE",
-    "NOTICE",
-    ...config.exactFiles,
-    ...(config.protectedRootExact ?? []),
-  ]);
   return rootFiles.every((fileName) => {
     const lower = fileName.toLowerCase();
     return (
-      protectedExact.has(fileName) ||
+      fileName === "LICENSE" ||
+      fileName === "NOTICE" ||
       lower.endsWith(".md") ||
       lower.endsWith(".txt") ||
-      (config.protectedRootPrefixes ?? []).some((prefix) => fileName.startsWith(prefix))
+      isFrozenExecutorPath(fileName, config)
     );
   });
 }
@@ -253,7 +247,7 @@ function validateCanonicalRunCommand(
       );
       return;
     }
-    if (state.config.mode === "directory-lock") {
+    if (hasZeroMutableCodeDirectories(state.config)) {
       const installMatch = PNPM_WRAPPER_INSTALL_PATTERN.exec(trimmed);
       if (installMatch) {
         verifyFrozenWrapperScript(state, stepDirectory, installMatch[1]!, stepLabel);
