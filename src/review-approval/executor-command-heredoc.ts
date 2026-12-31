@@ -108,3 +108,72 @@ export function finishHeredocLine(
     ? skipLiteralHeredocLines(command, newlineIndex + 1, state.pending, label, problems)
     : newlineIndex;
 }
+
+const FD_DUPLICATION_PATTERN = /^(?:\d+|-)$/;
+
+export function skipRedirectionTarget(
+  command: string,
+  startIndex: number,
+  label: string,
+  problems: string[],
+  mode: "stdin" | "output" | "output-dup" = "stdin",
+): number {
+  let cursor = startIndex;
+  while (command[cursor] === " " || command[cursor] === "\t") cursor += 1;
+  let quote: "none" | "single" | "double" = "none";
+  let escaped = false;
+  let sawSubstitution = false;
+  let sawBackslash = false;
+  let target = "";
+  while (cursor < command.length) {
+    const character = command[cursor]!;
+    if (escaped) {
+      target += character;
+      escaped = false;
+    } else if (quote === "single") {
+      if (character === "'") quote = "none";
+      else target += character;
+    } else if (quote === "double") {
+      if (character === "\\") {
+        sawBackslash = true;
+        escaped = true;
+      } else if (character === '"') {
+        quote = "none";
+      } else {
+        if (character === "`" || (character === "$" && command[cursor + 1] === "(")) {
+          sawSubstitution = true;
+        }
+        target += character;
+      }
+    } else if (character === "\\") {
+      sawBackslash = true;
+      escaped = true;
+    } else if (character === "'") {
+      quote = "single";
+    } else if (character === '"') {
+      quote = "double";
+    } else if (character === "`" || (character === "$" && command[cursor + 1] === "(")) {
+      sawSubstitution = true;
+      break;
+    } else if (" \t\r\n;&|(){}<>".includes(character)) {
+      break;
+    } else {
+      target += character;
+    }
+    cursor += 1;
+  }
+  if (sawSubstitution) {
+    problems.push(`${label} uses disallowed command substitution in redirection target`);
+  }
+  if (quote !== "none") {
+    problems.push(`${label} contains unclosed quote in redirection target`);
+  }
+  if (mode !== "stdin" && !sawSubstitution && quote === "none") {
+    const isNullSink = !sawBackslash && target === "/dev/null";
+    const isFdDup = mode === "output-dup" && !sawBackslash && FD_DUPLICATION_PATTERN.test(target);
+    if (!isNullSink && !isFdDup) {
+      problems.push(`${label} uses disallowed output redirection target "${target}"`);
+    }
+  }
+  return cursor - 1;
+}

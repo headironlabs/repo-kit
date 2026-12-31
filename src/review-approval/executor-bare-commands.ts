@@ -2,6 +2,7 @@ import { lstatSync } from "node:fs";
 import path from "node:path";
 import type { ExecutorFreezeConfig } from "../config.ts";
 import type { CommandEntrypointContext } from "./executor-command-words.ts";
+import { findDisallowedStaticLinterConfig } from "./executor-config-plugins.ts";
 import { isInsideCanonicalRoot } from "./executor-resolver.ts";
 import {
   SOURCE_FILE_PATTERN,
@@ -364,6 +365,15 @@ function validateConfigTool(
       );
       if (dynamicConfig) {
         context.problems.push(`${label} found dynamic prettier config "${dynamicConfig}"`);
+        return;
+      }
+      const staticViolation = findDisallowedStaticLinterConfig(
+        "prettier",
+        workingDirectory,
+        context.canonicalRoot,
+      );
+      if (staticViolation) {
+        context.problems.push(`${label} found disallowed prettier config: ${staticViolation}`);
       }
     }
     return;
@@ -379,6 +389,15 @@ function validateConfigTool(
   );
   if (dynamicConfig) {
     context.problems.push(`${label} found dynamic markdownlint-cli2 config "${dynamicConfig}"`);
+    return;
+  }
+  const staticViolation = findDisallowedStaticLinterConfig(
+    "markdownlint-cli2",
+    workingDirectory,
+    context.canonicalRoot,
+  );
+  if (staticViolation) {
+    context.problems.push(`${label} found disallowed markdownlint-cli2 config: ${staticViolation}`);
   }
 }
 

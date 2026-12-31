@@ -345,7 +345,7 @@ describe("executor-command-scan workspace delegation, redirections, and preloads
           {
             label: "append-redirect",
             workingDirectory: root,
-            command: "node scripts/check.ts >> /tmp/out",
+            command: "node scripts/check.ts >> /dev/null",
           },
           { label: "dup-redirect", workingDirectory: root, command: "node scripts/check.ts >&2" },
           {

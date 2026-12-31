@@ -43,6 +43,18 @@ const NODE_LOADER_FLAGS = new Set(
 const PM_SAFE_BOOLEAN_FLAGS = new Set(
   "-s,--silent,-q,--quiet,--frozen-lockfile,--ignore-scripts,--ignore-pnpmfile".split(","),
 );
+const PM_SAFE_INSTALL_FLAGS = new Set([
+  "--frozen-lockfile",
+  "--ignore-scripts",
+  "--ignore-pnpmfile",
+  "--offline",
+  "--prefer-offline",
+  "--no-progress",
+  "--silent",
+  "-s",
+  "--quiet",
+  "-q",
+]);
 
 function expandPackageScript(
   scriptName: string,
@@ -337,6 +349,17 @@ function inspectPackageManagerInvocation(
   }
   if (subcommand === "install" || subcommand === "i" || subcommand === "ci") {
     consumedIndices.add(index);
+    for (let installIndex = index + 1; installIndex < args.length; installIndex += 1) {
+      const installArg = args[installIndex]!;
+      consumedIndices.add(installIndex);
+      const allowedFlag =
+        PM_SAFE_INSTALL_FLAGS.has(installArg) ||
+        (installArg.startsWith("--loglevel=") && installArg.length > "--loglevel=".length);
+      if (!allowedFlag) {
+        context.problems.push(`${label} uses disallowed ${subcommand} argument "${installArg}"`);
+        return false;
+      }
+    }
     return false;
   }
   if (subcommand === "run" || subcommand === "run-script") {
@@ -357,9 +380,16 @@ function inspectPackageManagerInvocation(
   ) {
     consumedIndices.add(index);
     const canonical = subcommand === "t" ? "test" : subcommand;
-    if (Object.hasOwn(activeContext.rootScripts, canonical)) {
-      expandPackageScript(canonical, label, activeContext);
+    if (
+      !Object.hasOwn(activeContext.rootScripts, canonical) ||
+      typeof activeContext.rootScripts[canonical] !== "string"
+    ) {
+      context.problems.push(
+        `${label} invokes "${subcommand}" without an explicit "${canonical}" script in package.json`,
+      );
+      return false;
     }
+    expandPackageScript(canonical, label, activeContext);
     return false;
   }
   if (subcommand === "exec") {

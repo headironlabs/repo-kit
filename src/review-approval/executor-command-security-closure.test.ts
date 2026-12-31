@@ -166,4 +166,85 @@ describe("bare command edge regressions", () => {
       assert.match(rejectedProblems.join("\n"), /tsconfig\.json/);
     });
   });
+
+  it("blocks non-null redirects, implicit npm fallbacks, dynamic installs, and linter plugins", () => {
+    withTempWorkspace((root) => {
+      makeManifest(root);
+      writeFile(root, "repo-kit.config.ts", "export default {};\n");
+      writeFile(root, "scripts/frozen.js", "export const ok = true;\n");
+      const directoryLockConfig: ExecutorFreezeConfig = {
+        mode: "directory-lock",
+        exactFiles: ["package.json", "repo-kit.config.ts"],
+        prefixes: ["scripts/"],
+        allowedBareImports: [],
+        frozenPackageJsonScripts: [],
+      };
+      const okProblems: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        directoryLockConfig,
+        [
+          {
+            label: "null-sink",
+            workingDirectory: root,
+            command: "node scripts/frozen.js >/dev/null",
+          },
+          { label: "fd-dup", workingDirectory: root, command: "node scripts/frozen.js 2>&1" },
+          {
+            label: "safe-install",
+            workingDirectory: root,
+            command: "pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile",
+          },
+        ],
+        okProblems,
+      );
+      assert.deepEqual(okProblems, []);
+
+      for (const [label, command, pattern] of [
+        [
+          "redirect-frozen",
+          'printf "%s" "$PAYLOAD" > scripts/frozen.js && node scripts/frozen.js',
+          /disallowed output redirection target/,
+        ],
+        ["redirect-file-digit", "echo hi > 2", /disallowed output redirection target/],
+        ["redirect-env", 'echo X=1 >> "$GITHUB_ENV"', /disallowed output redirection target/],
+        ["npm-start-implicit", "npm start", /without an explicit "start" script/],
+        ["npm-restart-implicit", "npm restart", /without an explicit "restart" script/],
+        ["npm-install-dynamic", 'npm install "$PACKAGE"', /disallowed install argument/],
+        ["npm-ci-extra", "npm ci evil-pkg", /disallowed ci argument/],
+      ] as const) {
+        const badProblems: string[] = [];
+        validateManifestsAndCollectEntrypoints(
+          root,
+          directoryLockConfig,
+          [{ label, workingDirectory: root, command }],
+          badProblems,
+        );
+        assert.match(badProblems.join("\n"), pattern, `${label}: ${badProblems.join("\n")}`);
+      }
+
+      writeFile(root, ".prettierrc.json", JSON.stringify({ plugins: ["./scripts/plugin.js"] }));
+      writeFile(root, ".markdownlint-cli2.jsonc", '// rule\n{"customRules":["./scripts/r.js"]}\n');
+      const pluginProblems: string[] = [];
+      validateManifestsAndCollectEntrypoints(
+        root,
+        directoryLockConfig,
+        [
+          {
+            label: "prettier-static-plugin",
+            workingDirectory: root,
+            command: "prettier --check .",
+          },
+          {
+            label: "md-static-rule",
+            workingDirectory: root,
+            command: "markdownlint-cli2 README.md",
+          },
+        ],
+        pluginProblems,
+      );
+      assert.match(pluginProblems.join("\n"), /declares prettier plugins/);
+      assert.match(pluginProblems.join("\n"), /disallowed markdownlint key "customRules"/);
+    });
+  });
 });

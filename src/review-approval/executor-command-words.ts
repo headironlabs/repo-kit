@@ -6,6 +6,7 @@ import {
   consumeHeredocOperator,
   createHeredocLineState,
   finishHeredocLine,
+  skipRedirectionTarget,
 } from "./executor-command-heredoc.ts";
 import { hasCanonicalRegularStat } from "./executor-resolver.ts";
 import { REPO_ROOT_ACTION_PREFIX } from "./executor-workflow-expressions.ts";
@@ -55,68 +56,6 @@ function extractStaticGlobDirectory(normalizedToken: string): string {
 }
 export const URL_SCHEME_PATTERN = /^(?:file|data|https?):/i;
 const SYSTEM_BINARY_PATH_PATTERN = /^\/(?:usr\/(?:local\/)?)?bin\/[A-Za-z0-9._+-]+$/;
-
-function skipRedirectionTarget(
-  command: string,
-  startIndex: number,
-  label: string,
-  problems: string[],
-): number {
-  let cursor = startIndex;
-  while (command[cursor] === " " || command[cursor] === "\t") cursor += 1;
-  let quote: "none" | "single" | "double" = "none";
-  let escaped = false;
-  let sawSubstitution = false;
-  while (cursor < command.length) {
-    const character = command[cursor]!;
-    if (escaped) {
-      escaped = false;
-    } else if (quote === "single") {
-      if (character === "'") quote = "none";
-    } else if (quote === "double") {
-      if (character === "\\") {
-        escaped = true;
-      } else if (character === '"') {
-        quote = "none";
-      } else if (character === "`" || (character === "$" && command[cursor + 1] === "(")) {
-        sawSubstitution = true;
-      }
-    } else if (character === "\\") {
-      escaped = true;
-    } else if (character === "'") {
-      quote = "single";
-    } else if (character === '"') {
-      quote = "double";
-    } else if (character === "`" || (character === "$" && command[cursor + 1] === "(")) {
-      sawSubstitution = true;
-      break;
-    } else if (
-      character === " " ||
-      character === "\t" ||
-      character === "\r" ||
-      character === "\n" ||
-      character === ";" ||
-      character === "&" ||
-      character === "|" ||
-      character === "(" ||
-      character === ")" ||
-      character === "{" ||
-      character === "}" ||
-      character === "<" ||
-      character === ">"
-    ) {
-      break;
-    }
-    cursor += 1;
-  }
-  if (sawSubstitution) {
-    problems.push(`${label} uses disallowed command substitution in redirection target`);
-  }
-  if (quote !== "none") {
-    problems.push(`${label} contains unclosed quote in redirection target`);
-  }
-  return cursor - 1;
-}
 
 const DISALLOWED_LEADING_COMMANDS = new Set(
   "cd,pushd,popd,source,eval,.,{,},!,then,do,else,elif,builtin,time,nice,nohup,timeout,stdbuf,setsid,python,python2,python3,perl,ruby,php,lua,deno,bun,npx,pnpx,corepack,xargs".split(
@@ -244,12 +183,8 @@ export function splitCommandSegments(
     }
     if (character === "&" && command[index + 1] === ">") {
       flushWord();
-      index = skipRedirectionTarget(
-        command,
-        index + (command[index + 2] === ">" ? 3 : 2),
-        label,
-        problems,
-      );
+      const operatorWidth = command[index + 2] === ">" ? 3 : 2;
+      index = skipRedirectionTarget(command, index + operatorWidth, label, problems, "output");
       continue;
     }
     if (character === "&") {
@@ -259,8 +194,9 @@ export function splitCommandSegments(
     }
     if (character === ">") {
       dropDescriptorOrFlushWord();
+      const redirectionMode = command[index + 1] === "&" ? "output-dup" : "output";
       if (">&".includes(command[index + 1] ?? "\0")) index += 1;
-      index = skipRedirectionTarget(command, index + 1, label, problems);
+      index = skipRedirectionTarget(command, index + 1, label, problems, redirectionMode);
       continue;
     }
     if (character === "|") {
