@@ -65,6 +65,7 @@ export default defineRepoKitConfig({
         ".prettierrc.json",
         ".tool-versions",
         "cubic.yaml",
+        "package.json",
         "pnpm-lock.yaml",
         "pnpm-workspace.yaml",
         "repo-kit.config.ts",

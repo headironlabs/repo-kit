@@ -9,6 +9,7 @@ import {
 import {
   DEFAULT_ALLOWED_ROOT_FILES,
   DEFAULT_ALLOWED_SUBDIRECTORY_ROOTS,
+  isFrozenExecutorPath,
 } from "./executor-policy.ts";
 import {
   checkTransitiveClosure,
@@ -54,9 +55,6 @@ const NODE_RUN_SCRIPT_PATTERN = /^node --run(?:=| )([A-Za-z0-9:_-]+)$/;
 const PNPM_WRAPPER_INSTALL_PATTERN =
   /^bash ([A-Za-z0-9_./-]+\/pnpm\.sh) install --frozen-lockfile --ignore-scripts --ignore-pnpmfile$/;
 const PNPM_WRAPPER_RUN_PATTERN = /^bash ([A-Za-z0-9_./-]+\/pnpm\.sh) run ([A-Za-z0-9:_-]+)$/;
-const DELEGATED_NODE_RUN_PATTERN = /\bnode\s+--run(?:=|\s+)([A-Za-z0-9:_-]+)/g;
-const DELEGATED_PNPM_WRAPPER_RUN_PATTERN =
-  /\bbash\s+([A-Za-z0-9_./-]+\/pnpm\.sh)\s+run\s+([A-Za-z0-9:_-]+)/g;
 const UBUNTU_RUNNER_PATTERN = /^ubuntu-/i;
 const CANONICAL_RUN_ERROR =
   'must use canonical "node <frozen-script>", "node --run=<frozen-package-script>", or (in directory-lock mode) "bash <frozen-prefix>/pnpm.sh install|run ..."';
@@ -138,12 +136,9 @@ function validateManifestScriptDelegation(
   requiresRecursiveCheck: boolean,
   seenScripts: Set<string>,
 ): void {
-  if (
-    state.config.mode === "entrypoint-closure" &&
-    !state.config.exactFiles.includes("package.json")
-  ) {
+  if (!isFrozenExecutorPath("package.json", state.config)) {
     state.problems.push(
-      `${stepLabel} in entrypoint-closure mode uses "node --run=${scriptName}" without "package.json" in exactFiles`,
+      `${stepLabel} uses package.json script "${scriptName}" without "package.json" in exactFiles`,
     );
     return;
   }
@@ -178,54 +173,14 @@ function validateManifestScriptDelegation(
     return;
   }
   const scriptCommand = scripts[scriptName];
-  const scriptLabel = `${stepLabel} (package.json script "${scriptName}")`;
-  if (!requiresRecursiveCheck) {
-    for (const segment of scriptCommand.split("&&")) {
-      const trimmedSegment = segment.trim();
-      const directMatch = DIRECT_NODE_COMMAND_PATTERN.exec(trimmedSegment);
-      if (directMatch && !trimmedSegment.includes("\r") && !trimmedSegment.includes("\n")) {
-        const target = directMatch[1]!;
-        if (!isSafeRelativeEntrypoint(target)) {
-          state.problems.push(`${scriptLabel} uses invalid or unsafe entrypoint path "${target}"`);
-          return;
-        }
-        registerFrozenNodeEntrypoint(
-          state.canonicalRoot,
-          state.canonicalRoot,
-          target,
-          scriptLabel,
-          state.config,
-          state.explicitEntrypoints,
-          state.problems,
-        );
-      }
-    }
-    const delegatedScripts = new Set<string>();
-    for (const match of scriptCommand.matchAll(DELEGATED_NODE_RUN_PATTERN)) {
-      delegatedScripts.add(match[1]!);
-    }
-    for (const match of scriptCommand.matchAll(DELEGATED_PNPM_WRAPPER_RUN_PATTERN)) {
-      if (verifyFrozenWrapperScript(state, state.canonicalRoot, match[1]!, scriptLabel)) {
-        delegatedScripts.add(match[2]!);
-      }
-    }
-    seenScripts.add(scriptName);
-    try {
-      for (const delegated of delegatedScripts) {
-        validateManifestScriptDelegation(state, delegated, scriptLabel, false, seenScripts);
-      }
-    } finally {
-      seenScripts.delete(scriptName);
-    }
-    return;
-  }
+  if (!requiresRecursiveCheck) return;
   seenScripts.add(scriptName);
   try {
     validateCanonicalRunCommand(
       state,
       scriptCommand,
       state.canonicalRoot,
-      scriptLabel,
+      `${stepLabel} (package.json script "${scriptName}")`,
       undefined,
       true,
       seenScripts,
@@ -245,7 +200,7 @@ function validateCanonicalRunCommand(
   seenScripts: Set<string>,
 ): void {
   const trimmed = rawCommand.trim();
-  if (!trimmed || rawCommand.includes("\r") || rawCommand.includes("\n")) {
+  if (!trimmed || trimmed.includes("\r") || trimmed.includes("\n")) {
     state.problems.push(`${stepLabel} ${CANONICAL_RUN_ERROR}`);
     return;
   }

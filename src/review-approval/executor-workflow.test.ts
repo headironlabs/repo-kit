@@ -533,6 +533,7 @@ jobs:
 
     withTemporaryRepository((root) => {
       writeTextFile(root, "scripts/pnpm.sh", "#!/usr/bin/env bash\nexit 0\n");
+      writeTextFile(root, "tools/check.ts", "export const ok = true;\n");
       writeTextFile(
         root,
         "package.json",
@@ -540,9 +541,7 @@ jobs:
           packageManager: "pnpm@12.25.1",
           engines: { node: ">=26 <27" },
           scripts: {
-            test: "node --test",
-            build: "tsc -p tsconfig.build.json",
-            "check:preflight": "node --run test && node --run build",
+            "check:preflight": "node --run test && npm run build",
           },
         }),
       );
@@ -557,6 +556,9 @@ jobs:
     steps:
       - run: bash scripts/pnpm.sh install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
       - run: bash scripts/pnpm.sh run check:preflight
+      - run: node --run=check:preflight
+      - run: |
+          node tools/check.ts
 `,
       );
       assert.deepEqual(
@@ -566,8 +568,8 @@ jobs:
             mode: "directory-lock",
             allowedSubdirectoryRoots: [],
             exactFiles: ["package.json"],
-            prefixes: [".github/", "scripts/"],
-            frozenPackageJsonScripts: ["check:preflight", "test", "build"],
+            prefixes: [".github/", "scripts/", "tools/"],
+            frozenPackageJsonScripts: ["check:preflight"],
           }),
         ),
         [],
@@ -578,25 +580,26 @@ jobs:
           createConfiguration({
             mode: "directory-lock",
             allowedSubdirectoryRoots: [],
-            exactFiles: ["package.json"],
-            prefixes: [".github/", "scripts/"],
+            exactFiles: [],
+            prefixes: [".github/", "scripts/", "tools/"],
             frozenPackageJsonScripts: ["check:preflight"],
           }),
         ),
-        ['uses unfrozen package.json script "test"', 'uses unfrozen package.json script "build"'],
+        ['without "package.json" in exactFiles'],
       );
       writeTextFile(
         root,
-        "package.json",
-        JSON.stringify({
-          packageManager: "pnpm@12.25.1",
-          engines: { node: ">=26 <27" },
-          scripts: {
-            test: "node --test",
-            evil: "echo hijacked",
-            "check:preflight": "node --run test; node --run evil",
-          },
-        }),
+        ".github/workflows/ci.yml",
+        `name: CI
+on: pull_request
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          node tools/check.ts
+          node tools/check.ts
+`,
       );
       expectProblems(
         validateExecutorFreeze(
@@ -605,11 +608,11 @@ jobs:
             mode: "directory-lock",
             allowedSubdirectoryRoots: [],
             exactFiles: ["package.json"],
-            prefixes: [".github/", "scripts/"],
-            frozenPackageJsonScripts: ["check:preflight", "test"],
+            prefixes: [".github/", "scripts/", "tools/"],
+            frozenPackageJsonScripts: ["check:preflight"],
           }),
         ),
-        ['uses unfrozen package.json script "evil"'],
+        ['must use canonical "node <frozen-script>"'],
       );
     });
   });
