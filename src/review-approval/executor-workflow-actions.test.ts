@@ -229,7 +229,9 @@ describe("GitHub Actions expression folding", () => {
       expectProblems(paramProblems, ["unsupported parameter expansion on GITHUB_ACTION_PATH"]);
     });
   });
+});
 
+describe("GitHub Actions directory-change guards", () => {
   it("rejects cd/pushd before github.action_path and unclosed expressions", () => {
     withTemporaryRepository((root) => {
       const actionDirectory = path.join(root, ".github/actions/verify");
@@ -275,6 +277,9 @@ describe("GitHub Actions expression folding", () => {
         'env --chdir=/tmp "${{ github.action_path }}/step.ts"',
         'env --chdir="/tmp/${{ github.action_path }}" node step.ts',
         'echo "$(cd tools && echo "${{ github.action_path }}")"',
+        'echo "$(cd tools)/source" && node "${{ github.action_path }}/step.ts"',
+        'cat <<EOF\n$(cd tools)\nEOF\nnode "${{ github.action_path }}/step.ts"',
+        'env -iCu NODE_OPTIONS node "${{ github.action_path }}/step.ts"',
         'cd tools && node "${{ github.action_path }}/step.ts" # note',
       ]) {
         const problems: string[] = [];
@@ -302,6 +307,14 @@ describe("GitHub Actions expression folding", () => {
         'pushd -- "${{ github.action_path }}" && node step.ts',
         'env -C "${{ github.action_path }}" node step.ts',
         'env --chdir="${{ github.action_path }}" node step.ts',
+        'env -uNODE_OPTIONS node "${{ github.action_path }}/step.ts"',
+        'env -iu NODE_OPTIONS node "${{ github.action_path }}/step.ts"',
+        'env -i0uNODE_OPTIONS node "${{ github.action_path }}/step.ts"',
+        'echo "$(pwd)/source" && node "${{ github.action_path }}/step.ts"',
+        'echo "`pwd`/source" && node "${{ github.action_path }}/step.ts"',
+        "cat <<'EOF'\ncd tools\n$(cd tools)\nEOF\nnode \"${{ github.action_path }}/step.ts\"",
+        'cat <<-EOF\n\tcd tools\n\tEOF\nnode "${{ github.action_path }}/step.ts"',
+        "cat <<'EOF'\ncd tools\nEOF\nnode \"${{ github.action_path }}/step.ts\"",
         "# $'\\x41'\nnode \"${{ github.action_path }}/step.ts\"",
         "echo $'\\x41'; node \"${{ github.action_path }}/step.ts\"",
         "FOO=$'\\x41' node \"${{ github.action_path }}/step.ts\"",

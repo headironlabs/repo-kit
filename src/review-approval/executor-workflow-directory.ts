@@ -120,7 +120,11 @@ function hasDisallowedDirectorySegment(segment: string, isMarkerSegment: boolean
           index += 1;
         } else if (SAFE_ENV_VALUE_FLAGS.has(flag)) {
           index += 2;
-        } else if (flag.startsWith("--unset=")) {
+        } else if (flag.startsWith("--unset=") || /^-[i0]+$/.test(flag)) {
+          index += 1;
+        } else if (/^-[i0]*u$/.test(flag)) {
+          index += 2;
+        } else if (/^-[i0]*u.+$/.test(flag)) {
           index += 1;
         } else if (flag === "-C" || flag === "--chdir") {
           return !(isMarkerSegment && isMarkerOperand(index));
@@ -153,14 +157,146 @@ function hasDisallowedDirectorySegment(segment: string, isMarkerSegment: boolean
   return false;
 }
 
+interface HeredocDelimiter {
+  readonly delimiter: string;
+  readonly stripTabs: boolean;
+  readonly quoted: boolean;
+}
+
+function parseHeredocDelimiter(
+  text: string,
+  operatorIndex: number,
+): { readonly spec: HeredocDelimiter; readonly endIndex: number } | null {
+  if (text[operatorIndex] !== "<" || text[operatorIndex + 1] !== "<") return null;
+  if (text[operatorIndex + 2] === "<") return null;
+  let cursor = operatorIndex + 2;
+  let stripTabs = false;
+  if (text[cursor] === "-") {
+    stripTabs = true;
+    cursor += 1;
+  }
+  while (cursor < text.length && (text[cursor] === " " || text[cursor] === "\t")) cursor += 1;
+  let delimiter = "";
+  let quoted = false;
+  let quoteMode: "none" | "single" | "double" = "none";
+  while (cursor < text.length) {
+    const ch = text[cursor]!;
+    if (quoteMode === "single") {
+      if (ch === "'") quoteMode = "none";
+      else delimiter += ch;
+      cursor += 1;
+      continue;
+    }
+    if (quoteMode === "double") {
+      if (ch === "\\" && cursor + 1 < text.length) {
+        delimiter += text[cursor + 1]!;
+        cursor += 2;
+      } else if (ch === '"') {
+        quoteMode = "none";
+        cursor += 1;
+      } else {
+        delimiter += ch;
+        cursor += 1;
+      }
+      continue;
+    }
+    if (/[\s;&|<>()]/.test(ch)) break;
+    if (ch === "\\") {
+      quoted = true;
+      delimiter += text[cursor + 1] ?? "";
+      cursor += cursor + 1 < text.length ? 2 : 1;
+    } else if (ch === "'") {
+      quoted = true;
+      quoteMode = "single";
+      cursor += 1;
+    } else if (ch === '"') {
+      quoted = true;
+      quoteMode = "double";
+      cursor += 1;
+    } else {
+      delimiter += ch;
+      cursor += 1;
+    }
+  }
+  return delimiter ? { spec: { delimiter, stripTabs, quoted }, endIndex: cursor - 1 } : null;
+}
+
+function skipHeredocLines(
+  text: string,
+  startIndex: number,
+  pendingHeredocs: HeredocDelimiter[],
+  onUnquotedLine?: (line: string) => void,
+): number {
+  let cursor = startIndex;
+  while (pendingHeredocs.length > 0 && cursor < text.length) {
+    const active = pendingHeredocs.shift()!;
+    while (cursor < text.length) {
+      const newlineIndex = text.indexOf("\n", cursor);
+      const lineEnd = newlineIndex === -1 ? text.length : newlineIndex;
+      const rawLine = text.slice(cursor, lineEnd).replace(/\r$/, "");
+      const candidate = active.stripTabs ? rawLine.replace(/^\t+/, "") : rawLine;
+      cursor = newlineIndex === -1 ? text.length : newlineIndex + 1;
+      if (candidate === active.delimiter) break;
+      if (!active.quoted && onUnquotedLine) onUnquotedLine(rawLine);
+    }
+  }
+  return cursor - 1;
+}
+
+function extractCommandSubstitutions(line: string): string[] {
+  const bodies: string[] = [];
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (ch === "$" && line[i + 1] === "(") {
+      let depth = 1;
+      const start = i + 2;
+      let j = start;
+      const innerState: { quoteMode: QuoteMode; escaped: boolean; inComment: boolean } = {
+        quoteMode: "none",
+        escaped: false,
+        inComment: false,
+      };
+      while (j < line.length && depth > 0) {
+        if (!innerState.escaped && innerState.quoteMode === "none") {
+          if (line[j] === "(") depth += 1;
+          else if (line[j] === ")") depth -= 1;
+        }
+        if (depth > 0) advanceQuoteState(line, j, innerState);
+        j += 1;
+      }
+      if (depth === 0) {
+        bodies.push(line.slice(start, j - 1));
+        i = j - 1;
+      }
+    } else if (ch === "`") {
+      let j = i + 1;
+      while (j < line.length && line[j] !== "`") {
+        if (line[j] === "\\") j += 1;
+        j += 1;
+      }
+      if (j < line.length) {
+        bodies.push(line.slice(i + 1, j));
+        i = j;
+      }
+    }
+  }
+  return bodies;
+}
+
 function splitDirectoryCheckSegments(prefix: string): {
   readonly priorSegments: string[];
   readonly currentSegment: string;
 } {
   const priorSegments: string[] = [];
+  const pendingHeredocs: HeredocDelimiter[] = [];
   const quoteFrames: Array<{
     readonly kind: "paren" | "backtick";
     readonly outerQuote: QuoteMode;
+    readonly outerCurrent: string | null;
   }> = [];
   let current = "";
   const state: { quoteMode: QuoteMode; escaped: boolean; inComment: boolean } = {
@@ -172,26 +308,49 @@ function splitDirectoryCheckSegments(prefix: string): {
     if (current.trim()) priorSegments.push(current);
     current = "";
   };
+  const scanUnquotedLine = (line: string): void => {
+    for (const substitution of extractCommandSubstitutions(line)) {
+      const nested = splitDirectoryCheckSegments(substitution);
+      priorSegments.push(...nested.priorSegments);
+      if (nested.currentSegment.trim()) priorSegments.push(nested.currentSegment);
+    }
+  };
   for (let i = 0; i < prefix.length; i += 1) {
     const ch = prefix[i]!;
     if (state.inComment) {
-      if (ch === "\n") state.inComment = false;
+      if (ch === "\n") {
+        state.inComment = false;
+        if (pendingHeredocs.length > 0) {
+          i = skipHeredocLines(prefix, i + 1, pendingHeredocs, scanUnquotedLine);
+        }
+      }
       continue;
     }
     if (!state.escaped && (state.quoteMode === "double" || state.quoteMode === "none")) {
       if (ch === "$" && prefix[i + 1] === "(") {
-        flush();
-        quoteFrames.push({ kind: "paren", outerQuote: state.quoteMode });
+        quoteFrames.push({
+          kind: "paren",
+          outerQuote: state.quoteMode,
+          outerCurrent: current,
+        });
+        current = "";
         state.quoteMode = "none";
         i += 1;
         continue;
       }
       if (ch === "`") {
-        flush();
         if (quoteFrames.at(-1)?.kind === "backtick") {
-          state.quoteMode = quoteFrames.pop()!.outerQuote;
+          flush();
+          const frame = quoteFrames.pop()!;
+          state.quoteMode = frame.outerQuote;
+          current = frame.outerCurrent === null ? "" : `${frame.outerCurrent}_`;
         } else {
-          quoteFrames.push({ kind: "backtick", outerQuote: state.quoteMode });
+          quoteFrames.push({
+            kind: "backtick",
+            outerQuote: state.quoteMode,
+            outerCurrent: current,
+          });
+          current = "";
           state.quoteMode = "none";
         }
         continue;
@@ -203,19 +362,36 @@ function splitDirectoryCheckSegments(prefix: string): {
         state.inComment = true;
         continue;
       }
+      if (ch === "<" && prefix[i + 1] === "<") {
+        const parsed = parseHeredocDelimiter(prefix, i);
+        if (parsed) {
+          pendingHeredocs.push(parsed.spec);
+          i = parsed.endIndex;
+          continue;
+        }
+      }
       if (ch === "(") {
         flush();
-        quoteFrames.push({ kind: "paren", outerQuote: "none" });
+        quoteFrames.push({ kind: "paren", outerQuote: "none", outerCurrent: null });
         continue;
       }
       if (ch === ")") {
         flush();
         if (quoteFrames.at(-1)?.kind === "paren") {
-          state.quoteMode = quoteFrames.pop()!.outerQuote;
+          const frame = quoteFrames.pop()!;
+          state.quoteMode = frame.outerQuote;
+          current = frame.outerCurrent === null ? "" : `${frame.outerCurrent}_`;
         }
         continue;
       }
-      if (";\n&|{".includes(ch)) {
+      if (ch === "\n") {
+        flush();
+        if (pendingHeredocs.length > 0) {
+          i = skipHeredocLines(prefix, i + 1, pendingHeredocs, scanUnquotedLine);
+        }
+        continue;
+      }
+      if (";&|{".includes(ch)) {
         flush();
         continue;
       }
@@ -234,6 +410,7 @@ function splitDirectoryCheckSegments(prefix: string): {
 
 function findLastNonCommentMarkerIndex(markedText: string, marker: string): number {
   let lastIndex = -1;
+  const pendingHeredocs: HeredocDelimiter[] = [];
   const state: { quoteMode: QuoteMode; escaped: boolean; inComment: boolean } = {
     quoteMode: "none",
     escaped: false,
@@ -242,13 +419,32 @@ function findLastNonCommentMarkerIndex(markedText: string, marker: string): numb
   for (let i = 0; i < markedText.length; i += 1) {
     const ch = markedText[i]!;
     if (state.inComment) {
-      if (ch === "\n") state.inComment = false;
+      if (ch === "\n") {
+        state.inComment = false;
+        if (pendingHeredocs.length > 0) {
+          i = skipHeredocLines(markedText, i + 1, pendingHeredocs);
+        }
+      }
       continue;
     }
-    if (!state.escaped && state.quoteMode === "none" && ch === "#") {
-      const prev = markedText[i - 1];
-      if (prev === undefined || /[\s;&|()]/.test(prev)) {
-        state.inComment = true;
+    if (!state.escaped && state.quoteMode === "none") {
+      if (ch === "#") {
+        const prev = markedText[i - 1];
+        if (prev === undefined || /[\s;&|()]/.test(prev)) {
+          state.inComment = true;
+          continue;
+        }
+      }
+      if (ch === "<" && markedText[i + 1] === "<") {
+        const parsed = parseHeredocDelimiter(markedText, i);
+        if (parsed) {
+          pendingHeredocs.push(parsed.spec);
+          i = parsed.endIndex;
+          continue;
+        }
+      }
+      if (ch === "\n" && pendingHeredocs.length > 0) {
+        i = skipHeredocLines(markedText, i + 1, pendingHeredocs);
         continue;
       }
     }
