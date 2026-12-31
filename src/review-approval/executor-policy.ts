@@ -315,3 +315,27 @@ export function evaluateExecutorChanges(input: ExecutorChangeInput): string[] {
   }
   return reasons;
 }
+
+export function hasZeroMutableCodeDirectories(config: ExecutorFreezeConfig): boolean {
+  if (config.mode !== "directory-lock") return false;
+  const subdirectoryRoots = config.allowedSubdirectoryRoots ?? DEFAULT_ALLOWED_SUBDIRECTORY_ROOTS;
+  const covered = subdirectoryRoots.every((entry) => {
+    const normalizedEntry = entry.endsWith("/") ? entry : `${entry}/`;
+    return config.prefixes.some((prefix) => {
+      const normalizedPrefix = prefix.endsWith("/") ? prefix : `${prefix}/`;
+      return normalizedEntry === normalizedPrefix || normalizedEntry.startsWith(normalizedPrefix);
+    });
+  });
+  if (!covered) return false;
+  const rootFiles = config.allowedRootFiles ?? DEFAULT_ALLOWED_ROOT_FILES;
+  return rootFiles.every((fileName) => {
+    const lower = fileName.toLowerCase();
+    return (
+      fileName === "LICENSE" ||
+      fileName === "NOTICE" ||
+      lower.endsWith(".md") ||
+      lower.endsWith(".txt") ||
+      isFrozenExecutorPath(fileName, config)
+    );
+  });
+}

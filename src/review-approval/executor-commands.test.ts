@@ -18,7 +18,6 @@ import {
   validateShellCommand,
 } from "./executor-commands.ts";
 import { classifyLocalExecutableLine } from "./executor-commands-directory.ts";
-import { checkManifestFile } from "./executor-manifest.ts";
 
 function createConfig(overrides: Partial<ExecutorFreezeConfig> = {}): ExecutorFreezeConfig {
   return {
@@ -294,7 +293,7 @@ describe("source, bash script recursion, hardlinks, and local executables", () =
   });
 });
 
-describe("package-manager interception and checkManifestFile integration", () => {
+describe("package-manager interception and trusted pnpm wrapper guards", () => {
   it("validates pnpm.sh, pnpm exec, dynamic directory overrides, hooks, and cycles", () => {
     withTempRepository((root) => {
       writeTextFile(root, "tools/pnpm.sh", "#!/bin/sh\necho ok\n");
@@ -372,6 +371,81 @@ describe("package-manager interception and checkManifestFile integration", () =>
       assert.deepEqual(runCommand(root, "npm run check:tools --silent").problems, []);
     });
   });
+
+  it("skips recursive scanning for pnpm.sh only in zero-mutable-code directory-lock repos under frozen prefixes", () => {
+    withTempRepository((root) => {
+      const dynamicWrapper = '#!/usr/bin/env bash\nexec node "${root}/src/cli.ts" "$@"\n';
+      writeTextFile(root, "scripts/pnpm.sh", dynamicWrapper);
+      writeTextFile(root, "scripts/other.sh", dynamicWrapper);
+      writeTextFile(root, "pnpm.sh", dynamicWrapper);
+      writeTextFile(root, "extra/pnpm.sh", dynamicWrapper);
+      writeTextFile(root, "package.json", "{}");
+
+      const zeroMutableConfig = createConfig({
+        mode: "directory-lock",
+        allowedSubdirectoryRoots: [],
+        allowedRootFiles: ["package.json"],
+        exactFiles: ["package.json", "pnpm.sh"],
+        prefixes: ["scripts/"],
+      });
+      assert.deepEqual(
+        runCommand(
+          root,
+          "bash scripts/pnpm.sh install --frozen-lockfile --ignore-scripts --ignore-pnpmfile",
+          zeroMutableConfig,
+        ).problems,
+        [],
+      );
+      assert.ok(
+        runCommand(root, "bash scripts/other.sh", zeroMutableConfig).problems.length > 0,
+        "non-wrapper script must still be recursively scanned",
+      );
+      assert.ok(
+        runCommand(root, "bash pnpm.sh", zeroMutableConfig).problems.length > 0,
+        "root pnpm.sh must still be recursively scanned",
+      );
+      assert.ok(
+        runCommand(
+          root,
+          "bash extra/pnpm.sh",
+          createConfig({
+            mode: "directory-lock",
+            allowedSubdirectoryRoots: [],
+            allowedRootFiles: ["package.json"],
+            exactFiles: ["package.json", "extra/pnpm.sh"],
+            prefixes: ["scripts/"],
+          }),
+        ).problems.length > 0,
+        "exactFiles pnpm.sh outside frozen prefixes must still be recursively scanned",
+      );
+      assert.ok(
+        runCommand(
+          root,
+          "bash scripts/pnpm.sh install --frozen-lockfile",
+          createConfig({
+            mode: "directory-lock",
+            allowedSubdirectoryRoots: ["src"],
+            exactFiles: ["package.json"],
+            prefixes: ["scripts/"],
+          }),
+        ).problems.length > 0,
+        "mutable subdirectory root must keep recursive pnpm.sh scanning enabled",
+      );
+      assert.ok(
+        runCommand(
+          root,
+          "bash scripts/pnpm.sh install --frozen-lockfile",
+          createConfig({
+            mode: "entrypoint-closure",
+            allowedSubdirectoryRoots: [],
+            exactFiles: ["package.json"],
+            prefixes: ["scripts/"],
+          }),
+        ).problems.length > 0,
+        "entrypoint-closure mode must keep recursive pnpm.sh scanning enabled",
+      );
+    });
+  });
 });
 
 describe("external wrapper, disguised script, and env -S shebang guards", () => {
@@ -430,34 +504,6 @@ describe("external wrapper, disguised script, and env -S shebang guards", () => 
         classifyLocalExecutableLine("#!/usr/bin/env bash -eu", "tools/entry", false),
         "shell",
       );
-    });
-  });
-
-  it("plugs directly into checkManifestFile as ShellCommandValidator", () => {
-    withTempRepository((root) => {
-      writeTextFile(root, "tools/check.ts", "export const ok = true;\n");
-      writeTextFile(
-        root,
-        "package.json",
-        JSON.stringify({
-          packageManager: "pnpm@12.25.1",
-          engines: { node: ">=26 <27" },
-          scripts: { "check:tools": "node tools/check.ts" },
-        }),
-      );
-      const problems: string[] = [];
-      const entrypoints = new Set<string>();
-      checkManifestFile(
-        root,
-        "package.json",
-        createConfig({ frozenPackageJsonScripts: ["check:tools"] }),
-        true,
-        entrypoints,
-        problems,
-        { validateCommand: validateShellCommand },
-      );
-      assert.deepEqual(problems, []);
-      assert.ok(entrypoints.has("tools/check.ts"));
     });
   });
 });

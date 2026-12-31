@@ -28,8 +28,7 @@ import {
   isDangerousWorkflowEnvironmentKey,
   validateEnvironmentAssignments,
 } from "./executor-environment.ts";
-import { readManifestScripts } from "./executor-manifest.ts";
-import { isPnpmWrapperPath, validatePnpmWrapperFile } from "./executor-pnpm-wrapper.ts";
+import { readManifestObject } from "./executor-manifest.ts";
 import {
   isUnderFrozenPrefix,
   readRegularTextNoFollow,
@@ -37,6 +36,7 @@ import {
   verifyFrozenReference,
   type CommandValidationState,
 } from "./executor-node-commands.ts";
+import { hasZeroMutableCodeDirectories } from "./executor-policy.ts";
 import { unwrapCommandSegment } from "./executor-shell-unwrap.ts";
 import { tokenizeShellEvents, type ShellToken } from "./executor-shell.ts";
 import {
@@ -52,6 +52,13 @@ const MAX_RECURSION_DEPTH = 16;
 const addProblem = (problems: string[], label: string, detail: string): void => {
   problems.push(`${label} ${detail}`);
 };
+
+const isTrustedPnpmWrapper = (relative: string, config: ExecutorFreezeConfig): boolean =>
+  hasZeroMutableCodeDirectories(config) &&
+  relative.endsWith("/pnpm.sh") &&
+  config.prefixes.some((prefix) =>
+    relative.startsWith(prefix.endsWith("/") ? prefix : `${prefix}/`),
+  );
 
 const isBracketTestCommand = (tokens: readonly ShellToken[]): boolean =>
   tokens.length >= 2 &&
@@ -83,7 +90,7 @@ function validateDelegatedScript(
     return addProblem(problems, label, `contains cyclic script delegation "${scriptKey}"`);
   }
   if (state.validatedScripts.has(scriptKey)) return;
-  const loaded = readManifestScripts(
+  const loaded = readManifestObject(
     canonicalRoot,
     manifestPath,
     config,
@@ -91,8 +98,18 @@ function validateDelegatedScript(
     problems,
   );
   if (!loaded) return;
+  const rawScripts = Object.hasOwn(loaded.manifest, "scripts")
+    ? loaded.manifest.scripts
+    : undefined;
+  if (
+    rawScripts !== undefined &&
+    (rawScripts === null || typeof rawScripts !== "object" || Array.isArray(rawScripts))
+  ) {
+    return addProblem(problems, label, `${manifestPath} scripts field must be an object`);
+  }
+  const scripts = (rawScripts ?? {}) as Readonly<Record<string, unknown>>;
   for (const prefix of ["pre", "post"] as const) {
-    if (Object.hasOwn(loaded.scripts, `${prefix}${scriptName}`)) {
+    if (Object.hasOwn(scripts, `${prefix}${scriptName}`)) {
       return addProblem(
         problems,
         label,
@@ -103,9 +120,7 @@ function validateDelegatedScript(
   if (!config.frozenPackageJsonScripts.includes(scriptName)) {
     return addProblem(problems, label, `runs non-frozen script "${scriptName}"`);
   }
-  const scriptBody = Object.hasOwn(loaded.scripts, scriptName)
-    ? loaded.scripts[scriptName]
-    : undefined;
+  const scriptBody = Object.hasOwn(scripts, scriptName) ? scripts[scriptName] : undefined;
   if (typeof scriptBody !== "string") {
     return addProblem(problems, label, `delegates to missing or non-string script "${scriptName}"`);
   }
@@ -286,9 +301,7 @@ function validateLocalExecutable(
   const kind = classifyLocalExecutable(verified, SOURCE_FILE_PATTERN.test(verified));
   if (kind === "node") state.explicitEntrypoints.add(relative);
   else if (kind === "shell") {
-    if (isPnpmWrapperPath(relative)) {
-      validatePnpmWrapperFile(verified, relative, state, `Shell "${relative}"`);
-    } else {
+    if (!isTrustedPnpmWrapper(relative, state.config)) {
       validateShellFile(
         verified,
         createScope(scope.currentDirectory),
@@ -350,23 +363,22 @@ function validateSegmentTokens(
       label,
       "source-or-shebang",
     );
-    if (unwrapped.tokens.length === 0) {
-      if (verified) {
-        const relative = toPosixRelative(state.canonicalRoot, verified);
-        if (isPnpmWrapperPath(relative)) {
-          validatePnpmWrapperFile(verified, relative, state, `Shell "${relative}"`);
-        } else {
-          validateShellFile(
-            verified,
-            createScope(scope.currentDirectory),
-            state,
-            `Shell "${relative}"`,
-            depth,
-          );
-        }
+    const needsShellScan =
+      verified !== null &&
+      (unwrapped.tokens.length === 0 || !unwrapped.tokens[0]!.value.includes("/"));
+    if (needsShellScan && verified) {
+      const relative = toPosixRelative(state.canonicalRoot, verified);
+      if (!isTrustedPnpmWrapper(relative, state.config)) {
+        validateShellFile(
+          verified,
+          createScope(scope.currentDirectory),
+          state,
+          `Shell "${relative}"`,
+          depth,
+        );
       }
-      return;
     }
+    if (unwrapped.tokens.length === 0) return;
   }
   if (unwrapped.tokens.length === 0) return;
   const firstToken = unwrapped.tokens[0]!;

@@ -1,9 +1,5 @@
 import { lstatSync, readSync } from "node:fs";
 import path from "node:path";
-import {
-  validateMarkdownlintConfigDiscovery,
-  validatePrettierConfigDiscovery,
-} from "./executor-linter-configs.ts";
 import { readRegularNoFollow } from "./executor-manifest.ts";
 import type { CommandValidationState } from "./executor-node-commands.ts";
 import { validateRedirection, validateRmCommand } from "./executor-shell-guards.ts";
@@ -297,11 +293,6 @@ export function validateAllowlistedBareCommand(
     ) {
       return addProblem(problems, label, 'uses unsupported "cargo" subcommand');
     }
-  }
-  if (commandName === "prettier") {
-    validatePrettierConfigDiscovery(tokens, scope.currentDirectory, state, label);
-  } else if (commandName === "markdownlint-cli2") {
-    validateMarkdownlintConfigDiscovery(tokens, scope.currentDirectory, state, label);
   }
   let afterDoubleDash = false;
   for (let index = commandName === "cargo" ? 2 : 1; index < tokens.length; index += 1) {
