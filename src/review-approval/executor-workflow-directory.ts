@@ -170,48 +170,25 @@ function parseHeredocDelimiter(
   if (text[operatorIndex] !== "<" || text[operatorIndex + 1] !== "<") return null;
   if (text[operatorIndex + 2] === "<") return null;
   let cursor = operatorIndex + 2;
-  let stripTabs = false;
-  if (text[cursor] === "-") {
-    stripTabs = true;
-    cursor += 1;
-  }
-  while (cursor < text.length && (text[cursor] === " " || text[cursor] === "\t")) cursor += 1;
+  const stripTabs = text[cursor] === "-";
+  if (stripTabs) cursor += 1;
+  while (text[cursor] === " " || text[cursor] === "\t") cursor += 1;
   let delimiter = "";
   let quoted = false;
   let quoteMode: "none" | "single" | "double" = "none";
   while (cursor < text.length) {
     const ch = text[cursor]!;
-    if (quoteMode === "single") {
-      if (ch === "'") quoteMode = "none";
-      else delimiter += ch;
-      cursor += 1;
-      continue;
-    }
-    if (quoteMode === "double") {
-      if (ch === "\\" && cursor + 1 < text.length) {
-        delimiter += text[cursor + 1]!;
-        cursor += 2;
-      } else if (ch === '"') {
-        quoteMode = "none";
-        cursor += 1;
-      } else {
-        delimiter += ch;
-        cursor += 1;
-      }
-      continue;
-    }
-    if (/[\s;&|<>()]/.test(ch)) break;
-    if (ch === "\\") {
-      quoted = true;
+    if (quoteMode === "none" && /[\s;&|<>()]/.test(ch)) break;
+    if (ch === "\\" && quoteMode !== "single") {
+      if (quoteMode === "none") quoted = true;
       delimiter += text[cursor + 1] ?? "";
       cursor += cursor + 1 < text.length ? 2 : 1;
-    } else if (ch === "'") {
+    } else if (quoteMode === "none" && (ch === "'" || ch === '"')) {
       quoted = true;
-      quoteMode = "single";
+      quoteMode = ch === "'" ? "single" : "double";
       cursor += 1;
-    } else if (ch === '"') {
-      quoted = true;
-      quoteMode = "double";
+    } else if ((quoteMode === "single" && ch === "'") || (quoteMode === "double" && ch === '"')) {
+      quoteMode = "none";
       cursor += 1;
     } else {
       delimiter += ch;
@@ -297,8 +274,10 @@ function splitDirectoryCheckSegments(prefix: string): {
     readonly kind: "paren" | "backtick";
     readonly outerQuote: QuoteMode;
     readonly outerCurrent: string | null;
+    readonly outerParameterDepth: number;
   }> = [];
   let current = "";
+  let parameterExpansionDepth = 0;
   const state: { quoteMode: QuoteMode; escaped: boolean; inComment: boolean } = {
     quoteMode: "none",
     escaped: false,
@@ -307,6 +286,22 @@ function splitDirectoryCheckSegments(prefix: string): {
   const flush = (): void => {
     if (current.trim()) priorSegments.push(current);
     current = "";
+  };
+  const pushFrame = (kind: "paren" | "backtick", outerCurrent: string | null): void => {
+    quoteFrames.push({
+      kind,
+      outerQuote: state.quoteMode,
+      outerCurrent,
+      outerParameterDepth: parameterExpansionDepth,
+    });
+    parameterExpansionDepth = 0;
+    state.quoteMode = "none";
+  };
+  const popFrame = (): void => {
+    const frame = quoteFrames.pop()!;
+    state.quoteMode = frame.outerQuote;
+    parameterExpansionDepth = frame.outerParameterDepth;
+    current = frame.outerCurrent === null ? "" : `${frame.outerCurrent}_`;
   };
   const scanUnquotedLine = (line: string): void => {
     for (const substitution of extractCommandSubstitutions(line)) {
@@ -328,35 +323,34 @@ function splitDirectoryCheckSegments(prefix: string): {
     }
     if (!state.escaped && (state.quoteMode === "double" || state.quoteMode === "none")) {
       if (ch === "$" && prefix[i + 1] === "(") {
-        quoteFrames.push({
-          kind: "paren",
-          outerQuote: state.quoteMode,
-          outerCurrent: current,
-        });
+        pushFrame("paren", current);
         current = "";
-        state.quoteMode = "none";
         i += 1;
         continue;
       }
       if (ch === "`") {
         if (quoteFrames.at(-1)?.kind === "backtick") {
           flush();
-          const frame = quoteFrames.pop()!;
-          state.quoteMode = frame.outerQuote;
-          current = frame.outerCurrent === null ? "" : `${frame.outerCurrent}_`;
+          popFrame();
         } else {
-          quoteFrames.push({
-            kind: "backtick",
-            outerQuote: state.quoteMode,
-            outerCurrent: current,
-          });
+          pushFrame("backtick", current);
           current = "";
-          state.quoteMode = "none";
         }
         continue;
       }
     }
     if (!state.escaped && state.quoteMode === "none") {
+      if (ch === "$" && prefix[i + 1] === "{") {
+        parameterExpansionDepth += 1;
+        current += "${";
+        i += 1;
+        continue;
+      }
+      if (ch === "}" && parameterExpansionDepth > 0) {
+        parameterExpansionDepth -= 1;
+        current += ch;
+        continue;
+      }
       if (ch === "#" && (!current || /\s$/.test(current))) {
         flush();
         state.inComment = true;
@@ -372,16 +366,12 @@ function splitDirectoryCheckSegments(prefix: string): {
       }
       if (ch === "(") {
         flush();
-        quoteFrames.push({ kind: "paren", outerQuote: "none", outerCurrent: null });
+        pushFrame("paren", null);
         continue;
       }
       if (ch === ")") {
         flush();
-        if (quoteFrames.at(-1)?.kind === "paren") {
-          const frame = quoteFrames.pop()!;
-          state.quoteMode = frame.outerQuote;
-          current = frame.outerCurrent === null ? "" : `${frame.outerCurrent}_`;
-        }
+        if (quoteFrames.at(-1)?.kind === "paren") popFrame();
         continue;
       }
       if (ch === "\n") {
@@ -391,7 +381,7 @@ function splitDirectoryCheckSegments(prefix: string): {
         }
         continue;
       }
-      if (";&|{".includes(ch)) {
+      if (";&|".includes(ch) || (ch === "{" && parameterExpansionDepth === 0)) {
         flush();
         continue;
       }

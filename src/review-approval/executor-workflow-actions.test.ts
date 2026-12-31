@@ -280,6 +280,8 @@ describe("GitHub Actions directory-change guards", () => {
         'echo "$(cd tools)/source" && node "${{ github.action_path }}/step.ts"',
         'cat <<EOF\n$(cd tools)\nEOF\nnode "${{ github.action_path }}/step.ts"',
         'env -iCu NODE_OPTIONS node "${{ github.action_path }}/step.ts"',
+        '{ cd tools; } && node "${{ github.action_path }}/step.ts"',
+        'echo ${FOO:-$(cd tools)} && node "${{ github.action_path }}/step.ts"',
         'cd tools && node "${{ github.action_path }}/step.ts" # note',
       ]) {
         const problems: string[] = [];
@@ -312,6 +314,8 @@ describe("GitHub Actions directory-change guards", () => {
         'env -i0uNODE_OPTIONS node "${{ github.action_path }}/step.ts"',
         'echo "$(pwd)/source" && node "${{ github.action_path }}/step.ts"',
         'echo "`pwd`/source" && node "${{ github.action_path }}/step.ts"',
+        'echo ${HOME}/source && node "${{ github.action_path }}/step.ts"',
+        'echo "${HOME}/source" && node "${{ github.action_path }}/step.ts"',
         "cat <<'EOF'\ncd tools\n$(cd tools)\nEOF\nnode \"${{ github.action_path }}/step.ts\"",
         'cat <<-EOF\n\tcd tools\n\tEOF\nnode "${{ github.action_path }}/step.ts"',
         "cat <<'EOF'\ncd tools\nEOF\nnode \"${{ github.action_path }}/step.ts\"",
