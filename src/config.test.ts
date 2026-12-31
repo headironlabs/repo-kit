@@ -86,6 +86,70 @@ test("defineRepoKitConfig validates, populates defaults, and deeply freezes a va
   });
   assert.equal(defaulted.guardrails.limits.maxFileLines, 500);
   assert.equal(defaulted.guardrails.limits.maxFunctionLines, 150);
+  assert.equal(defaulted.guardrails.limits.warnFileLines, undefined);
+  assert.equal(defaulted.guardrails.limits.warnFunctionLines, undefined);
+
+  const withSoftLimits = defineRepoKitConfig({
+    ...raw,
+    guardrails: {
+      ...raw.guardrails,
+      limits: { mode: "zero-debt", warnFileLines: 499, warnFunctionLines: 149 },
+    },
+  });
+  assert.equal(withSoftLimits.guardrails.limits.warnFileLines, 499);
+  assert.equal(withSoftLimits.guardrails.limits.warnFunctionLines, 149);
+});
+
+test("defineRepoKitConfig validates warnFileLines and warnFunctionLines", () => {
+  const cfg = baseConfig();
+  for (const invalid of [0, -5, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 500, 501]) {
+    assert.throws(
+      () =>
+        defineRepoKitConfig({
+          ...cfg,
+          guardrails: {
+            ...cfg.guardrails,
+            limits: { mode: "zero-debt", warnFileLines: invalid },
+          },
+        }),
+      /warnFileLines/,
+    );
+  }
+  for (const invalid of [0, -1, 2.2, Number.NaN, Number.POSITIVE_INFINITY, 150, 151]) {
+    assert.throws(
+      () =>
+        defineRepoKitConfig({
+          ...cfg,
+          guardrails: {
+            ...cfg.guardrails,
+            limits: { mode: "zero-debt", warnFunctionLines: invalid },
+          },
+        }),
+      /warnFunctionLines/,
+    );
+  }
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        guardrails: {
+          ...cfg.guardrails,
+          limits: { mode: "zero-debt", maxFileLines: 800, warnFileLines: 800 },
+        },
+      }),
+    /strictly less than maxFileLines \(800\)/,
+  );
+  assert.throws(
+    () =>
+      defineRepoKitConfig({
+        ...cfg,
+        guardrails: {
+          ...cfg.guardrails,
+          limits: { mode: "zero-debt", maxFunctionLines: 220, warnFunctionLines: 220 },
+        },
+      }),
+    /strictly less than maxFunctionLines \(220\)/,
+  );
 });
 
 test("defineRepoKitConfig rejects invalid repository, actor, and cross-product limit configs", () => {

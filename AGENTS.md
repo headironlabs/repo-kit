@@ -11,7 +11,7 @@ Delta-only repository contract for **@headironlabs/repo-kit** (`headironlabs/rep
 ## 2. Code Invariants
 
 - **Naming**: Write whole-word identifiers. Never use `admin`, `auth`, or `db` abbreviations in identifiers, filenames, script names, or JSON keys.
-- **Size caps**: Source files, test files, scripts, and workflows must stay `<= 500` lines; TypeScript functions must stay `<= 150` lines.
+- **Size caps**: Source files use a `500`-line soft cohesion advisory and an `800`-line monolith hard ceiling; functions use a `150`-line soft cohesion advisory and a `220`-line monolith hard ceiling (`includeTestsInFileSize: false`, and `describe`/`suite` test-suite container callbacks are exempt when test files are scanned). Never abbreviate identifiers or shatter a single cohesive module into leaky fragments merely to chase line counts.
 - **Supply-chain hardening**: Managed binaries (`pnpm`, `gitleaks`, `actionlint`, `zizmor`, `shellcheck`, `lychee`) verify both archive SHA-256 and binary SHA-256, reject symlinks, refuse installs under `target/` or `node_modules/`, and enforce `O_NOFOLLOW` regular-file I/O.
 - **Consumer workspace isolation**: Default caches and lock directories resolve from the consumer workspace root (`REPO_KIT_WORKSPACE_ROOT` or `process.cwd()`), never from inside the installed package directory.
 

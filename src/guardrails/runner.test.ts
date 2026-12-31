@@ -5,7 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { defineRepoKitConfig } from "../config.ts";
-import { collectTrackedRepositoryFiles, runCoreGuardrails } from "./index.ts";
+import {
+  collectTrackedRepositoryFiles,
+  runCoreGuardrails,
+  runCoreGuardrailsReport,
+} from "./index.ts";
 
 function makeConfig() {
   return defineRepoKitConfig({
@@ -358,6 +362,40 @@ test("runCoreGuardrails applies scanRoots to code checks and excludePaths unifor
         ["src/big.ts", "file-size-limit"],
       ],
     );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("runCoreGuardrailsReport separates soft warnings from blocking violations", () => {
+  const root = initTempGitRepo("repo-kit-soft-warnings-");
+  try {
+    writeFileSync(join(root, "advisory.ts"), "export const value = 1;\n".repeat(7), "utf8");
+    execFileSync("git", ["add", "."], { cwd: root });
+    const config = defineRepoKitConfig({
+      identity: {
+        repository: "acme/ledger",
+        repositoryId: 1,
+        organizationId: 2,
+        operatorActorIds: [3],
+      },
+      guardrails: {
+        limits: {
+          mode: "zero-debt",
+          warnFileLines: 5,
+          maxFileLines: 10,
+          warnFunctionLines: 5,
+          maxFunctionLines: 10,
+        },
+      },
+    });
+    const report = runCoreGuardrailsReport({ repoRoot: root, config });
+    assert.deepEqual(report.violations, []);
+    assert.deepEqual(
+      report.warnings.map((entry) => [entry.file, entry.rule]),
+      [["advisory.ts", "file-size-warning"]],
+    );
+    assert.deepEqual(runCoreGuardrails({ repoRoot: root, config }), []);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

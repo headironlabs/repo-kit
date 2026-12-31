@@ -81,6 +81,20 @@ function validateLimits(limits: GuardrailLimitsConfig): void {
     Number.isInteger(maxFunctionLines) && maxFunctionLines >= 1 && maxFunctionLines <= 1000,
     "guardrails.limits.maxFunctionLines must be an integer between 1 and 1000",
   );
+  if (limits.warnFileLines !== undefined) {
+    assertPositiveSafeInt(limits.warnFileLines, "guardrails.limits.warnFileLines");
+    assertValid(
+      limits.warnFileLines < maxFileLines,
+      `guardrails.limits.warnFileLines must be strictly less than maxFileLines (${maxFileLines})`,
+    );
+  }
+  if (limits.warnFunctionLines !== undefined) {
+    assertPositiveSafeInt(limits.warnFunctionLines, "guardrails.limits.warnFunctionLines");
+    assertValid(
+      limits.warnFunctionLines < maxFunctionLines,
+      `guardrails.limits.warnFunctionLines must be strictly less than maxFunctionLines (${maxFunctionLines})`,
+    );
+  }
   if (limits.mode === "zero-debt") {
     assertValid(
       limits.fileSizeBaselinePath === undefined && limits.functionLengthBaselinePath === undefined,

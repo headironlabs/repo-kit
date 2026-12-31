@@ -7,7 +7,7 @@ import { readStaticRepoKitConfigWithSpans, type StaticConfigSourceSpan } from ".
 import { checkForbiddenRepoTerms, type TrackedRawFile } from "./naming.ts";
 import {
   collectTrackedRepositoryFiles,
-  evaluateCoreGuardrails,
+  evaluateCoreGuardrailsReport,
   matchesAnyScopePrefix,
 } from "./runner.ts";
 import { compareViolations, formatViolations } from "./scanners.ts";
@@ -134,7 +134,7 @@ export async function runGuardrailsCli(
             },
           }
         : config;
-    const violations = evaluateCoreGuardrails(files, scanConfig, {
+    const { violations, warnings } = evaluateCoreGuardrailsReport(files, scanConfig, {
       repoRoot: files.repoRoot,
       writeBaseline: parsed.writeBaseline,
       initBaseline: parsed.initBaseline,
@@ -154,12 +154,15 @@ export async function runGuardrailsCli(
       violations.push(...checkForbiddenRepoTerms(maskedFiles, forbiddenTerms));
       violations.sort(compareViolations);
     }
+    for (const line of formatViolations(warnings)) io.writeStdout(`[advisory] ${line}\n`);
     if (violations.length === 0) {
-      io.writeStdout("Guardrails passed with 0 violations.\n");
+      const suffix = warnings.length > 0 ? ` (${warnings.length} advisory warning(s))` : "";
+      io.writeStdout(`Guardrails passed with 0 violations${suffix}.\n`);
       return 0;
     }
     for (const line of formatViolations(violations)) io.writeStdout(`${line}\n`);
-    io.writeStderr(`Guardrails failed with ${violations.length} violation(s).\n`);
+    const warningSuffix = warnings.length > 0 ? ` and ${warnings.length} advisory warning(s)` : "";
+    io.writeStderr(`Guardrails failed with ${violations.length} violation(s)${warningSuffix}.\n`);
     return 1;
   } catch (error) {
     io.writeStderr(`${formatSingleLineError(error)}\n`);

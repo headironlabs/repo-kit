@@ -17,7 +17,9 @@ export interface RepositoryIdentityConfig {
 
 export interface GuardrailLimitsConfig {
   readonly mode: "zero-debt" | "ratchet";
+  readonly warnFileLines?: number;
   readonly maxFileLines?: number;
+  readonly warnFunctionLines?: number;
   readonly maxFunctionLines?: number;
   readonly includeTestsInFileSize?: boolean;
   readonly fileSizeBaselinePath?: string;

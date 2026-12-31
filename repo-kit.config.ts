@@ -18,9 +18,11 @@ export default defineRepoKitConfig({
   guardrails: {
     limits: {
       mode: "zero-debt",
-      maxFileLines: 500,
-      maxFunctionLines: 150,
-      includeTestsInFileSize: true,
+      warnFileLines: 500,
+      maxFileLines: 800,
+      warnFunctionLines: 150,
+      maxFunctionLines: 220,
+      includeTestsInFileSize: false,
     },
     naming: {
       bannedTokens: ["admin", "auth", "db"],

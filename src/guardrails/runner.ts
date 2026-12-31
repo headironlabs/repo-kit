@@ -5,8 +5,8 @@ import type { RepoKitConfig } from "../config.ts";
 import { assertExistingAncestorDirectories, readRegularFileBytesNoFollow } from "../fs-security.ts";
 import {
   checkClippyThreshold,
-  checkFileLineLimits,
-  checkFunctionLineLimits,
+  evaluateFileLineLimits,
+  evaluateFunctionLineLimits,
   type LimitCheckOptions,
 } from "./limits.ts";
 import { checkForbiddenRepoTerms, checkIdentifierNaming, type TrackedRawFile } from "./naming.ts";
@@ -29,6 +29,11 @@ export interface CoreGuardrailOptions extends LimitCheckOptions {
 export interface CoreGuardrailRunOptions extends CoreGuardrailOptions {
   readonly config: Readonly<RepoKitConfig>;
   readonly repoRoot: string;
+}
+
+export interface GuardrailsRunResult {
+  readonly violations: GuardrailViolation[];
+  readonly warnings: GuardrailViolation[];
 }
 
 const NON_BINARY_SOURCE_EXTENSIONS: ReadonlySet<string> = new Set([
@@ -250,11 +255,11 @@ export function matchesAnyScopePrefix(relPath: string, prefixes: readonly string
   return false;
 }
 
-export function evaluateCoreGuardrails(
+export function evaluateCoreGuardrailsReport(
   files: TrackedRepositoryFiles,
   config: Readonly<RepoKitConfig>,
   options: CoreGuardrailOptions = {},
-): GuardrailViolation[] {
+): GuardrailsRunResult {
   const effectiveOptions: LimitCheckOptions = {
     ...options,
     repoRoot: options.repoRoot ?? files.repoRoot,
@@ -341,9 +346,22 @@ export function evaluateCoreGuardrails(
           (file) => matchesAnyScopePrefix(file.path, scanRoots) || file.path === "clippy.toml",
         )
       : scannedTextFiles;
+  const fileLimitResult = evaluateFileLineLimits(
+    codeTextFiles,
+    guardrails.limits,
+    effectiveOptions,
+  );
+  const functionLimitResult = evaluateFunctionLineLimits(
+    codeTextFiles,
+    guardrails.limits,
+    effectiveOptions,
+  );
+  const warnings = [...fileLimitResult.warnings, ...functionLimitResult.warnings].sort(
+    compareViolations,
+  );
   violations.push(
-    ...checkFileLineLimits(codeTextFiles, guardrails.limits, effectiveOptions),
-    ...checkFunctionLineLimits(codeTextFiles, guardrails.limits, effectiveOptions),
+    ...fileLimitResult.violations,
+    ...functionLimitResult.violations,
     ...checkClippyThreshold(clippyTextFiles, guardrails.limits.maxFunctionLines),
     ...checkIdentifierNaming(codeTextFiles, guardrails.naming),
   );
@@ -367,13 +385,25 @@ export function evaluateCoreGuardrails(
       violations.push(hit);
     }
   }
-  return violations.sort(compareViolations);
+  return { violations: violations.sort(compareViolations), warnings };
 }
 
-export function runCoreGuardrails(options: CoreGuardrailRunOptions): GuardrailViolation[] {
+export function evaluateCoreGuardrails(
+  files: TrackedRepositoryFiles,
+  config: Readonly<RepoKitConfig>,
+  options: CoreGuardrailOptions = {},
+): GuardrailViolation[] {
+  return evaluateCoreGuardrailsReport(files, config, options).violations;
+}
+
+export function runCoreGuardrailsReport(options: CoreGuardrailRunOptions): GuardrailsRunResult {
   const files = collectTrackedRepositoryFiles(options.repoRoot);
-  return evaluateCoreGuardrails(files, options.config, {
+  return evaluateCoreGuardrailsReport(files, options.config, {
     ...options,
     repoRoot: files.repoRoot,
   });
+}
+
+export function runCoreGuardrails(options: CoreGuardrailRunOptions): GuardrailViolation[] {
+  return runCoreGuardrailsReport(options).violations;
 }
